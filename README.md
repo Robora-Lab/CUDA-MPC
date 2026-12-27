@@ -111,7 +111,7 @@ Closed-loop simulations from [`examples/`](examples/) (C++) and [`python/example
 You need an NVIDIA GPU (compute capability 7.0+), CUDA Toolkit 11.8+, CMake 3.18+ and a C++17 compiler. The Python bindings also need Python 3.8+, `numpy` and `nvcc` on `PATH`.
 
 ```bash
-git clone https://github.com/BabakAkbari/CUDA-MPC.git cuda_mpc && cd cuda_mpc
+git clone https://github.com/Robora-Lab/CUDA-MPC.git cuda_mpc && cd cuda_mpc
 cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=native && cmake --build build -j   # C++ examples
 pip install -e python                                                              # Python package
 ```

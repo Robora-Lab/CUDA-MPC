@@ -7,7 +7,13 @@ name = "cuda_mpc"
 version = "1.0.0"
 description = "Python bindings for the header-only CUDA MPC solver library (arbitrary dynamics & composite constraints)"
 requires-python = ">=3.8"
+authors = [{ name = "Babak Akbari" }, { name = "Melissa Greeff" }]
+license = { text = "MIT License with Citation Requirement (see LICENSE)" }
 dependencies = ["numpy>=1.19"]
+
+[project.urls]
+Homepage = "https://github.com/Robora-Lab/CUDA-MPC"
+Paper = "https://arxiv.org/abs/2608.03051"
 
 [tool.setuptools.packages.find]
 where = ["."]

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # CUDA MPC: A GPU-Native Solver for Model Predictive Control
-# https://github.com/BabakAkbari/CUDA-MPC
+# https://github.com/Robora-Lab/CUDA-MPC
 # Copyright (c) 2026 Babak Akbari and Melissa Greeff
 # Licensed under the MIT License with Citation Requirement (see LICENSE). Any public work that uses
 # this code must cite: B. Akbari and M. Greeff, "CUDA MPC: A GPU-Native Solver for Model Predictive
@@ -8,7 +8,7 @@
 
 """Animation script for the articulated truck + trailer examples (CUDA MPC): truck, and with
 --name truck_parking --config examples/truck_parking/config.yaml, the loading-bay parking with obstacles.
-Adapted from truck_ws/plot_mpc.py (2-column animation + vel/steer/beta3/beta2/freq plots).
+Layout: 2-column animation + vel/steer/beta3/beta2/freq plots.
 """
 
 import argparse

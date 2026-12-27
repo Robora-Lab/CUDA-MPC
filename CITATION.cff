@@ -7,8 +7,8 @@ authors:
     given-names: Babak
   - family-names: Greeff
     given-names: Melissa
-repository-code: "https://github.com/BabakAkbari/CUDA-MPC"
-license-url: "https://github.com/BabakAkbari/CUDA-MPC/blob/main/LICENSE"
+repository-code: "https://github.com/Robora-Lab/CUDA-MPC"
+license-url: "https://github.com/Robora-Lab/CUDA-MPC/blob/main/LICENSE"
 preferred-citation:
   type: article
   title: "CUDA MPC: A GPU-Native Solver for Model Predictive Control"

@@ -1,13 +1,13 @@
 #!/usr/bin/env python3
 # CUDA MPC: A GPU-Native Solver for Model Predictive Control
-# https://github.com/BabakAkbari/CUDA-MPC
+# https://github.com/Robora-Lab/CUDA-MPC
 # Copyright (c) 2026 Babak Akbari and Melissa Greeff
 # Licensed under the MIT License with Citation Requirement (see LICENSE). Any public work that uses
 # this code must cite: B. Akbari and M. Greeff, "CUDA MPC: A GPU-Native Solver for Model Predictive
 # Control," arXiv:2608.03051, 2026.
 
 """Animation script for Inverted Pendulum Swing-Up (CUDA MPC).
-Adapted from pendulum_ws/plot_mpc.py (2-column animation + state/control/frequency plots).
+Layout: 2-column animation + state/control/frequency plots.
 """
 
 import argparse
