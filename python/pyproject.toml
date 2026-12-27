@@ -1,0 +1,15 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cuda_mpc"
+version = "1.0.0"
+description = "Python bindings for the header-only CUDA MPC solver library (arbitrary dynamics & composite constraints)"
+requires-python = ">=3.8"
+dependencies = ["numpy>=1.19"]
+
+[tool.setuptools.packages.find]
+where = ["."]
+include = ["cuda_mpc*"]
+

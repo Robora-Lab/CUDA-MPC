@@ -1,0 +1,970 @@
+# CUDA MPC: A GPU-Native Solver for Model Predictive Control
+# https://github.com/BabakAkbari/CUDA-MPC
+# Copyright (c) 2026 Babak Akbari and Melissa Greeff
+# Licensed under the MIT License with Citation Requirement (see LICENSE). Any public work that uses
+# this code must cite: B. Akbari and M. Greeff, "CUDA MPC: A GPU-Native Solver for Model Predictive
+# Control," arXiv:2608.03051, 2026.
+
+"""JIT compiler and ctypes Python wrapper for cuda_mpc::MPCSolver.
+
+Compiles any (ModelSpec, Constraints) pair once via nvcc into a content-hashed
+shared library (.so) and exposes a fast, zero-dependency NumPy interface.
+"""
+
+import ctypes
+import hashlib
+import os
+import shutil
+import subprocess
+import time
+from dataclasses import dataclass, replace
+from typing import Dict, List, Optional, Sequence, Tuple, Union
+import numpy as np
+
+from .constraints import Box, ConstraintSpec
+from .models import ModelSpec
+
+_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
+_DEFAULT_INCLUDE_DIR = os.path.join(_REPO_ROOT, "include")
+
+
+@dataclass
+class SolverOptions:
+    sqp_iterations: int = 2
+    admm_iterations: int = 200
+    dt: float = 0.05
+    exit_tol: float = 1e-3
+    rel_tol: float = 1e-3
+    sqp_tol: float = 0.0
+    # What each solve takes over from the previous one: "full" (the plan and the ADMM state, shifted
+    # one step), "plan" (the shifted plan; ADMM state from zero) or "off" (every solve starts cold)
+    warm_start: str = "full"
+    # The plan a cold start begins from: "zero" (x and u_prev at node 0, zeros elsewhere) or
+    # "hold_state" (x and u_prev at every node); set_initial_trajectory gives one explicitly
+    initial_guess: str = "zero"
+    # LTI models: keep node 0's passive inputs from the previous plan instead of fixing them to u_prev
+    # (always on for the inputs the solver adds itself)
+    carry_passive_inputs: bool = False
+    # ADMM penalty of every stage entry, used by set_cost and the Box bounds; rho_x (NX values) and rho_u
+    # (NU values) set it per entry instead
+    rho: float = 100.0
+    rho_x: Optional[Sequence[float]] = None
+    rho_u: Optional[Sequence[float]] = None
+    # Diagonal scaling of the stage vector z = (x, u) that ADMM works in: "auto" ("dynamics" if the
+    # model sets use_preconditioning, otherwise "off"), "dynamics" (column norms of the discretized
+    # dynamics at precond_x (NX), precond_u (NU), default 0) or "off". An explicit scaling (NX + NU
+    # values) replaces it.
+    preconditioning: str = "auto"
+    precond_x: Optional[Sequence[float]] = None
+    precond_u: Optional[Sequence[float]] = None
+    scaling: Optional[Sequence[float]] = None
+
+
+_WARM_START = {"full": 0, "plan": 1, "off": 2}
+_INITIAL_GUESS = {"zero": 0, "hold_state": 1}
+_PRECONDITIONING = {"auto": 0, "dynamics": 1, "off": 2}
+
+
+def _choice(table, v, what):
+    if v not in table:
+        raise ValueError(f"SolverOptions.{what}: expected one of {', '.join(map(repr, table))}, got {v!r}")
+    return table[v]
+
+
+def _tup(v):
+    return None if v is None else tuple(float(a) for a in np.asarray(v, dtype=np.float32).reshape(-1))
+
+
+def _vec(v, n: int, what: str, dim: str, fill: Optional[float] = None) -> Optional[np.ndarray]:
+    """v as n float32 values (a scalar is repeated); None gives fill (or None without a fill)."""
+    if v is None:
+        return None if fill is None else np.full(n, fill, dtype=np.float32)
+    a = np.asarray(v, dtype=np.float32).reshape(-1)
+    if a.size == 1 and n != 1 and np.isscalar(v):
+        a = np.full(n, float(a[0]), dtype=np.float32)
+    if a.size != n:
+        raise ValueError(f"{what}: expected {dim} = {n} values, got {a.size}")
+    return a
+
+
+class _CSolveStats(ctypes.Structure):
+    _fields_ = [
+        ("solve_ms", ctypes.c_double),
+        ("iters_total", ctypes.c_int),
+        ("residual", ctypes.c_float),
+        ("admm_blocks", ctypes.c_int),
+        ("stages_per_block", ctypes.c_int),
+        ("used_smem_cache", ctypes.c_int),
+        ("status", ctypes.c_int),
+        ("primal_residual", ctypes.c_float),
+        ("dual_residual", ctypes.c_float),
+        ("sqp_iters_used", ctypes.c_int),
+        ("sqp_step", ctypes.c_float),
+    ]
+
+
+_STATUS = ("converged", "iteration_limit", "non_finite")  # cuda_mpc::SolveStatus order
+
+
+class MPCSolver:
+    """Reusable Python handle around a compiled CUDA MPCSolver<Model, Constraint>."""
+
+    def __init__(
+        self,
+        lib: ctypes.CDLL,
+        N: int,
+        model: ModelSpec,
+        constraints: List[ConstraintSpec],
+    ):
+        self._lib = lib
+        self.N = int(N)
+        self.model = model
+        self.nx = model.nx
+        self.nu = model.nu
+        self.nu_ctrl = model.eff_nu_ctrl
+        self.nx_bar = model.nx_bar
+        self._constraints = list(constraints)
+
+        f32p = ctypes.POINTER(ctypes.c_float)
+        vp = ctypes.c_void_p
+
+        self._lib.cmpc_last_error.argtypes = []
+        self._lib.cmpc_last_error.restype = ctypes.c_char_p
+        self._lib.cmpc_num_params.argtypes = []
+        self._lib.cmpc_num_params.restype = ctypes.c_int
+        self._lib.cmpc_create.argtypes = [ctypes.c_int]
+        self._lib.cmpc_create.restype = vp
+        self._lib.cmpc_destroy.argtypes = [vp]
+        self._lib.cmpc_destroy.restype = None
+        self._lib.cmpc_reset.argtypes = [vp]
+        self._lib.cmpc_reset.restype = ctypes.c_int
+
+        self._lib.cmpc_set_options.argtypes = [
+            vp, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
+            ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_int,
+            f32p, ctypes.c_int, f32p, ctypes.c_int, f32p, ctypes.c_int, f32p, ctypes.c_int, f32p, ctypes.c_int,
+        ]
+        self._lib.cmpc_set_options.restype = ctypes.c_int
+        self._lib.cmpc_num_hidden.argtypes = []
+        self._lib.cmpc_num_hidden.restype = ctypes.c_int
+        self._lib.cmpc_set_slack_rho.argtypes = [vp, ctypes.c_float]
+        self._lib.cmpc_set_slack_rho.restype = ctypes.c_int
+        self._lib.cmpc_predicted_traj_full.argtypes = [vp, f32p]
+        self._lib.cmpc_predicted_traj_full.restype = ctypes.c_int
+        # Slack/dual inputs the solver appended for constraints that need them (hidden from every array)
+        self.n_slack = int(self._lib.cmpc_num_hidden())
+
+        self._lib.cmpc_set_cost_and_bounds.argtypes = [
+            vp, f32p, f32p, f32p, f32p, f32p, f32p, f32p, ctypes.c_float, f32p, ctypes.c_int,
+        ]
+        self._lib.cmpc_set_cost_and_bounds.restype = ctypes.c_int
+        self._lib.cmpc_set_cost.argtypes = [vp, f32p, f32p, f32p, f32p]
+        self._lib.cmpc_set_cost.restype = ctypes.c_int
+
+        self._lib.cmpc_set_constraint_params.argtypes = [vp, f32p, ctypes.c_int]
+        self._lib.cmpc_set_constraint_params.restype = ctypes.c_int
+
+        self._lib.cmpc_set_constant_ref.argtypes = [vp, f32p, ctypes.c_int]
+        self._lib.cmpc_set_constant_ref.restype = ctypes.c_int
+
+        self._lib.cmpc_set_traj_ref.argtypes = [vp, f32p]
+        self._lib.cmpc_set_traj_ref.restype = ctypes.c_int
+
+        self._lib.cmpc_set_init_traj.argtypes = [vp, f32p]
+        self._lib.cmpc_set_init_traj.restype = ctypes.c_int
+
+
+
+        self._lib.cmpc_set_stage_constraint_params.argtypes = [vp, f32p, ctypes.c_int]
+        self._lib.cmpc_set_stage_constraint_params.restype = ctypes.c_int
+
+        self._lib.cmpc_clear_stage_constraint_params.argtypes = [vp]
+        self._lib.cmpc_clear_stage_constraint_params.restype = ctypes.c_int
+
+        self._lib.cmpc_set_stage_constraint_mask.argtypes = [vp, ctypes.POINTER(ctypes.c_uint32)]
+        self._lib.cmpc_set_stage_constraint_mask.restype = ctypes.c_int
+
+        self._lib.cmpc_clear_stage_constraint_mask.argtypes = [vp]
+        self._lib.cmpc_clear_stage_constraint_mask.restype = ctypes.c_int
+
+        self._lib.cmpc_set_stage_cost.argtypes = [vp, f32p]
+        self._lib.cmpc_set_stage_cost.restype = ctypes.c_int
+
+        self._lib.cmpc_clear_stage_cost.argtypes = [vp]
+        self._lib.cmpc_clear_stage_cost.restype = ctypes.c_int
+
+        self._lib.cmpc_solve.argtypes = [vp, f32p, f32p, ctypes.c_int, f32p, ctypes.POINTER(_CSolveStats)]
+        self._lib.cmpc_solve.restype = ctypes.c_int
+
+        self._lib.cmpc_predicted_traj.argtypes = [vp, f32p]
+        self._lib.cmpc_predicted_traj.restype = ctypes.c_int
+
+        self._opts = SolverOptions()
+        self._front_R = None  # set_cost's R, tiled by set_stage_cost(Q) without R
+        self._slack_rho = None
+        self._last_stats: Dict[str, float] = {}
+
+        self._n_params = int(self._lib.cmpc_num_params())
+        self._compiled_types = [c.cpp_type(self.model.name, self.nx_bar) for c in self._constraints]
+        self._masked = False  # a per-node on/off mask is in effect
+        self._handle = self._lib.cmpc_create(self.N)
+        if not self._handle:
+            raise RuntimeError(f"Failed to create CUDA MPCSolver instance: {self._last_error()}")
+
+        if self._constraints:
+            self.set_constraint_params(self._constraints)
+            if any(c.nodes is not None for c in self._constraints):
+                self.set_stage_constraint_mask(self._initial_mask())
+
+    def _last_error(self) -> str:
+        msg = self._lib.cmpc_last_error()
+        return msg.decode("utf-8", "replace") if msg else "unknown error"
+
+    def _check(self, status: int):
+        """Raise the C++ exception message of a failed binding call as a Python RuntimeError."""
+        if status != 0:
+            raise RuntimeError(self._last_error())
+
+    def __del__(self):
+        if getattr(self, "_handle", None):
+            self._lib.cmpc_destroy(self._handle)
+            self._handle = None
+
+    def reset(self):
+        self._check(self._lib.cmpc_reset(self._handle))
+
+    def set_options(self, opts: Optional[SolverOptions] = None, **kwargs):
+        """Solver options, as a SolverOptions or as keywords (fields not given take their defaults).
+        A cost from set_cost (with the Box bounds) follows changes of dt, rho and scaling."""
+        opts = SolverOptions(**kwargs) if opts is None else replace(opts, **kwargs)
+        nx, nu = self.nx, self.nu
+
+        def arr(v, n, what, dim):
+            a = _vec(v, n, f"SolverOptions.{what}", dim)
+            return (None, 0) if a is None else (np.ascontiguousarray(a), n)
+
+        vecs = [arr(opts.rho_x, nx, "rho_x", "NX"), arr(opts.rho_u, nu, "rho_u", "NU"),
+                arr(opts.precond_x, nx, "precond_x", "NX"), arr(opts.precond_u, nu, "precond_u", "NU"),
+                arr(opts.scaling, self.nx_bar, "scaling", "NX + NU")]
+        flat = []
+        for a, n in vecs:
+            flat += [ctypes.POINTER(ctypes.c_float)() if a is None else a.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n]
+        self._check(self._lib.cmpc_set_options(
+            self._handle, int(opts.sqp_iterations), int(opts.admm_iterations), float(opts.dt),
+            float(opts.exit_tol), float(opts.rel_tol), float(opts.sqp_tol),
+            _choice(_WARM_START, opts.warm_start, "warm_start"),
+            _choice(_INITIAL_GUESS, opts.initial_guess, "initial_guess"),
+            int(bool(opts.carry_passive_inputs)), float(opts.rho),
+            _choice(_PRECONDITIONING, opts.preconditioning, "preconditioning"), *flat))
+        self._opts = opts
+
+    @staticmethod
+    def _ptr(a):
+        return ctypes.POINTER(ctypes.c_float)() if a is None else np.ascontiguousarray(a).ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+
+    def set_cost(self, Q: Sequence[float], R: Optional[Sequence[float]] = None,
+                 Q_terminal: Optional[Sequence[float]] = None, Wdu: Optional[Sequence[float]] = None):
+        """Diagonal cost weights: Q (NX values) on the state, R (NU values, default 0) on the inputs,
+        Q_terminal (NX values, default Q) on the last state and Wdu (NU values, default 0) on the input
+        rate u_k - u_{k-1}. Uses SolverOptions.dt, rho and scaling."""
+        q = _vec(Q, self.nx, "set_cost: Q", "NX")
+        r = _vec(R, self.nu, "set_cost: R", "NU")
+        qt = _vec(Q_terminal, self.nx, "set_cost: Q_terminal", "NX")
+        w = _vec(Wdu, self.nu, "set_cost: Wdu", "NU")
+        keep = [q, r, qt, w]
+        self._check(self._lib.cmpc_set_cost(self._handle, *(self._ptr(a) for a in keep)))
+        self._front_R = np.zeros(self.nu, np.float32) if r is None else r
+
+    def set_slack_rho(self, rho: Optional[float]):
+        """rho of the slack/dual inputs the solver added (None: the first input's rho, the default)."""
+        self._slack_rho = rho
+        if self.n_slack > 0:
+            self._check(self._lib.cmpc_set_slack_rho(self._handle, float(rho) if rho is not None else 0.0))
+
+    def last_stats(self) -> Dict[str, float]:
+        """Statistics of the last solve (the dict solve returns)."""
+        return dict(self._last_stats)
+
+    def set_cost_and_bounds(
+        self,
+        Q: Sequence[float],
+        Q_terminal: Sequence[float],
+        x_min: Sequence[float],
+        x_max: Sequence[float],
+        rho_x: Union[None, float, Sequence[float]] = None,
+        rho_u: Union[None, float, Sequence[float]] = None,
+        Wdu: Optional[Sequence[float]] = None,
+        nominal_dt: float = 0.05,
+        custom_E: Optional[Sequence[float]] = None,
+        slack_rho: Optional[float] = None,
+    ):
+        """Low-level stage-vector cost and bounds: Q, Q_terminal, x_min, x_max have NX + NU entries
+        (state, then inputs), rho_u / Wdu NU. rho_x / rho_u default to SolverOptions.rho. Slack/dual
+        inputs the solver added (n_slack of them) get zero cost, Wdu 0, the bounds their constraint
+        needs and rho = slack_rho (default rho_u[0])."""
+        self._front_R = None
+        if slack_rho is not None:
+            self._slack_rho = slack_rho
+        self._set_cost_and_bounds_impl(Q, Q_terminal, x_min, x_max,
+                                       self._opts.rho if rho_x is None else rho_x,
+                                       self._opts.rho if rho_u is None else rho_u,
+                                       Wdu, nominal_dt, custom_E, self._slack_rho)
+
+    def _set_cost_and_bounds_impl(self, Q, Q_terminal, x_min, x_max, rho_x, rho_u, Wdu, nominal_dt, custom_E, slack_rho):
+        def _pad(arr, n, fill=0.0):
+            a = np.asarray(arr, dtype=np.float32).reshape(-1)
+            out = np.full(n, fill, dtype=np.float32)
+            out[: min(n, len(a))] = a[: min(n, len(a))]
+            return np.ascontiguousarray(out)
+
+        nxb, nu = self.nx_bar, self.nu
+        q_arr = _pad(Q, nxb, 0.0)
+        qt_arr = _pad(Q_terminal, nxb, 0.0)
+        xmin_arr = _pad(x_min, nxb, -1e7)
+        xmax_arr = _pad(x_max, nxb, 1e7)
+
+        rx = np.full(self.nx, rho_x, dtype=np.float32) if np.isscalar(rho_x) else _pad(rho_x, self.nx, 100.0)
+        ru = np.full(nu, rho_u, dtype=np.float32) if np.isscalar(rho_u) else _pad(rho_u, nu, float(np.asarray(rho_u).reshape(-1)[0]))
+        if self.n_slack > 0:
+            self._check(self._lib.cmpc_set_slack_rho(self._handle, float(slack_rho) if slack_rho is not None else 0.0))
+        wdu_arr = np.zeros(nu, dtype=np.float32) if Wdu is None else _pad(Wdu, nu, 0.0)
+
+        if custom_E is not None:
+            e_arr = _pad(custom_E, nxb, 1.0)
+            e_ptr = e_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            e_len = nxb
+        else:
+            e_ptr = ctypes.POINTER(ctypes.c_float)()
+            e_len = 0
+
+        self._check(self._lib.cmpc_set_cost_and_bounds(
+            self._handle,
+            q_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            qt_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            xmin_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            xmax_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            rx.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ru.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            wdu_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            float(nominal_dt),
+            e_ptr,
+            e_len,
+        ))
+
+    def set_constraint_params(self, constraints: Sequence[ConstraintSpec]):
+        """Update constraint parameters (e.g., moving obstacles, cone slopes, radii) at runtime without recompiling."""
+        # (slack indices are compile-time only, so specs with automatic slacks pack as they are)
+        chunks = self._checked_layout(constraints, "set_constraint_params")
+        packed = np.ascontiguousarray(np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32), dtype=np.float32)
+        ptr = packed.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if len(packed) > 0 else ctypes.POINTER(ctypes.c_float)()
+        self._check(self._lib.cmpc_set_constraint_params(self._handle, ptr, len(packed)))
+
+    def set_stage_constraint_params(self, per_node):
+        """Per-node constraint parameters: N+1 constraint lists, entry k for horizon node k (entry 0, the
+        fixed initial node, is unused). Each list has the same constraint types, in the same order, as
+        the list the solver was compiled with; only their parameters (obstacles, centers, radii, slopes,
+        A/b, C/d, ...) may differ per node. Replaces set_constraint_params' values until
+        clear_stage_constraint_params().
+
+        An entry may be None: that constraint is off at that node. The lists also set the per-node on/off
+        mask (see set_stage_constraint_mask): constraint c is on at node k unless entry k gives None for
+        it or its at_nodes() leaves node k out.
+
+        per_node may also be an (N+1, num_params) array of rows from pack_constraint_params, the fast path
+        for updates at every solve. Rows carry parameter values only: the mask stays as it is."""
+        if isinstance(per_node, np.ndarray):
+            if per_node.shape != (self.N + 1, self._n_params):
+                raise ValueError(f"set_stage_constraint_params: packed rows must have shape (N+1, num_params) = "
+                                 f"({self.N + 1}, {self._n_params}), got {per_node.shape}")
+            self._upload_stage_params(per_node)
+            return
+        if len(per_node) != self.N + 1:
+            raise ValueError(f"set_stage_constraint_params: expected N+1 = {self.N + 1} constraint lists, got {len(per_node)}")
+        rows = np.empty((self.N + 1, self._n_params), dtype=np.float32)
+        on = self._initial_mask()
+        done, packed = {}, {}  # per call: node lists and specs repeated across nodes are checked and packed once
+        for k, node in enumerate(per_node):
+            if id(node) not in done:
+                specs = list(node)
+                off = [c for c, spec in enumerate(specs) if spec is None] if len(specs) == len(self._constraints) else []
+                done[id(node)] = (self._checked_row(specs, f"set_stage_constraint_params: node {k}", packed), off)
+            rows[k], off = done[id(node)]
+            if off:
+                on[k, off] = False
+        self._upload_stage_params(rows)
+        if self._masked or not on.all():
+            self.set_stage_constraint_mask(on)
+
+    def pack_constraint_params(self, constraints: Sequence[ConstraintSpec]) -> np.ndarray:
+        """One node's constraint parameters as a row for set_stage_constraint_params' fast path: the list
+        is checked against the compiled one as there (a None entry packs the compiled values). Pack each
+        distinct node once and stack the rows per solve."""
+        return self._checked_row(list(constraints), "pack_constraint_params", {})
+
+    def _checked_row(self, specs, where: str, packed: dict) -> np.ndarray:
+        """The checked, packed parameters of one node's specs (None entries: the compiled specs').
+        packed caches the chunk of each spec object already checked at its position."""
+        if len(specs) == len(self._constraints):
+            specs = [self._constraints[c] if s is None else s for c, s in enumerate(specs)]
+        keys = [(id(s), c) for c, s in enumerate(specs)]
+        if all(key in packed for key in keys):
+            chunks = [packed[key] for key in keys]
+        else:
+            chunks = self._checked_layout(specs, where)
+            packed.update(zip(keys, chunks))
+        return np.concatenate(chunks).astype(np.float32, copy=False) if chunks else np.zeros(0, dtype=np.float32)
+
+    def _upload_stage_params(self, rows):
+        packed = np.ascontiguousarray(rows, dtype=np.float32)
+        if self._n_params == 0:
+            packed = np.zeros(1, dtype=np.float32)
+        self._check(self._lib.cmpc_set_stage_constraint_params(
+            self._handle, packed.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), self._n_params
+        ))
+
+    def _pack(self, c: ConstraintSpec) -> np.ndarray:
+        return c.pack_params(self.nx_bar, self.nx) if isinstance(c, Box) else c.pack_params(self.nx_bar)
+
+    def _checked_layout(self, specs, where: str) -> List[np.ndarray]:
+        """The packed parameters of specs (one array per constraint, in compiled form), after checking that they are the compiled list's constraints: the
+        same number, kinds and order, the same compile-time arguments (indices, rows, obstacles, ...)
+        and the same number of parameter values. Only parameter values can change after compiling."""
+        specs = self._as_compiled(specs)
+        names = lambda cs: [type(c).__name__ for c in cs]
+        if len(specs) != len(self._constraints) or any(type(a) is not type(b) for a, b in zip(specs, self._constraints)):
+            raise ValueError(f"{where}: constraints {names(specs)} differ from the compiled list {names(self._constraints)}; "
+                             "the list's layout is fixed when compiling, only parameter values can change")
+        for i, (a, tb) in enumerate(zip(specs, self._compiled_types)):
+            ta = tb if a is self._constraints[i] else a.cpp_type(self.model.name, self.nx_bar)
+            if ta != tb:
+                raise ValueError(f"{where}: constraint {i} ({type(a).__name__}) has compile-time arguments (indices, rows, "
+                                 f"obstacles, ...) other than the compiled one: {ta} vs {tb}")
+        chunks = [self._pack(c) for c in specs]
+        n = sum(len(c) for c in chunks)
+        if n != self._n_params:
+            raise ValueError(f"{where}: {n} parameter values, the compiled constraint list has {self._n_params} "
+                             "(e.g. a matrix or center of another size)")
+        return chunks
+
+    def _as_compiled(self, specs):
+        """Specs in the form compile_solver built them (e.g. an AffineSecondOrderCone compiled as a
+        SecondOrderCone); None entries are kept."""
+        specs = list(specs)
+        if len(specs) != len(self._constraints):
+            return specs
+        return [s if s is None else s.as_compiled(c) for s, c in zip(specs, self._constraints)]
+
+    def _stage_rows(self, x, u, fill: float, name: str, other_u=None) -> np.ndarray:
+        """(N+1, NX) state rows with (N+1, NU) input rows (or fill), or (N+1, NX + NU) stage rows."""
+        n = self.N + 1
+        xa = np.asarray(x, dtype=np.float32)
+        if u is None and other_u is None and xa.size != n * self.nx:
+            return self._rows(xa, name)
+        if xa.size != n * self.nx:
+            raise ValueError(f"{name}: expected state rows of shape (N+1, NX) = ({n}, {self.nx}), got shape {xa.shape}")
+        if u is None:
+            ua = np.full((n, self.nu), fill, dtype=np.float32)
+        else:
+            ua = np.asarray(u, dtype=np.float32)
+            if ua.size != n * self.nu:
+                raise ValueError(f"{name}: expected input rows of shape (N+1, NU) = ({n}, {self.nu}), got shape {ua.shape}")
+        return np.ascontiguousarray(np.hstack([xa.reshape(n, self.nx), ua.reshape(n, self.nu)]))
+
+    def _rows(self, arr, name: str) -> np.ndarray:
+        a = np.asarray(arr, dtype=np.float32)
+        if a.size != (self.N + 1) * self.nx_bar:
+            raise ValueError(f"{name}: expected (N+1, {self.nx_bar}) values (rows of NX + NU), got shape {a.shape}")
+        return np.ascontiguousarray(a.reshape(self.N + 1, self.nx_bar))
+
+    def clear_stage_constraint_params(self):
+        """Return to set_constraint_params' values at every node."""
+        self._check(self._lib.cmpc_clear_stage_constraint_params(self._handle))
+
+    @property
+    def num_constraints(self) -> int:
+        """Number of constraints a per-node on/off mask switches (the compiled list's length)."""
+        return len(self._constraints)
+
+    def _initial_mask(self) -> np.ndarray:
+        """(N+1, num_constraints) on/off table from the specs' at_nodes() restrictions."""
+        on = np.ones((self.N + 1, len(self._constraints)), dtype=bool)
+        for c, spec in enumerate(self._constraints):
+            if spec.nodes is not None:
+                bad = [k for k in spec.nodes if not 0 <= k <= self.N]
+                if bad:
+                    raise ValueError(f"{type(spec).__name__}.at_nodes: nodes {bad} outside 0..N = 0..{self.N}")
+                on[:, c] = False
+                on[spec.nodes, c] = True
+        return on
+
+    def set_stage_constraint_mask(self, mask):
+        """Per-node constraint on/off switch. mask is either a bool array of shape (N+1, num_constraints),
+        mask[k, c] = constraint c (the c-th entry of the compiled list) on at node k, or an integer array
+        of N+1 bitmasks (bit c = constraint c). Row 0, the fixed initial node, is unused.
+
+        A constraint that is off at a node costs nothing there: it is neither linearized nor projected,
+        and its consensus copies and pairs drop out of that node's update. The first call re-captures the
+        solver graph with the masked kernel; later calls only upload the mask, so it can change between
+        solves at no re-capture cost. Without a mask the solver runs its default (unmasked) kernel."""
+        m = np.asarray(mask)
+        nc = len(self._constraints)
+        if m.dtype == bool:
+            if m.shape != (self.N + 1, nc):
+                raise ValueError(f"set_stage_constraint_mask: bool mask must have shape (N+1, num_constraints) = "
+                                 f"({self.N + 1}, {nc}), got {m.shape}")
+            bits = (m.astype(np.uint64) << np.arange(nc, dtype=np.uint64)).sum(axis=1)
+        else:
+            if m.shape != (self.N + 1,):
+                raise ValueError(f"set_stage_constraint_mask: integer mask must have N+1 = {self.N + 1} entries, got shape {m.shape}")
+            if not np.issubdtype(m.dtype, np.integer):
+                raise ValueError("set_stage_constraint_mask: mask must be a bool table or integer bitmasks")
+            bits = m.astype(np.int64)
+            if (bits < 0).any() and not (bits == -1).all():
+                raise ValueError("set_stage_constraint_mask: negative bitmask entries")
+        packed = np.ascontiguousarray(np.asarray(bits).astype(np.uint64) & np.uint64(0xFFFFFFFF), dtype=np.uint32)
+        self._check(self._lib.cmpc_set_stage_constraint_mask(
+            self._handle, packed.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32))
+        ))
+        self._masked = True
+
+    def clear_stage_constraint_mask(self):
+        """Every constraint on at every node again (back to the default, unmasked kernel)."""
+        self._check(self._lib.cmpc_clear_stage_constraint_mask(self._handle))
+        self._masked = False
+
+    def set_reference(self, x_ref: Sequence[float], u_ref: Optional[Sequence[float]] = None):
+        """Constant reference: x_ref (NX values) and u_ref (NU values, default 0). An x_ref of NX + NU
+        values (with no u_ref) is a whole stage vector."""
+        x = np.asarray(x_ref, dtype=np.float32).reshape(-1)
+        if u_ref is None and x.size > self.nx:
+            arr = x
+        else:
+            arr = np.concatenate([_vec(x, self.nx, "set_reference: x_ref", "NX"),
+                                  _vec(u_ref, self.nu, "set_reference: u_ref", "NU", 0.0)])
+        arr = np.ascontiguousarray(arr)
+        self._check(self._lib.cmpc_set_constant_ref(
+            self._handle, arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), len(arr)
+        ))
+
+    def set_reference_trajectory(self, x_ref: np.ndarray, u_ref: Optional[np.ndarray] = None):
+        """Per-node reference: x_ref of shape (N+1, NX) and u_ref of shape (N+1, NU) (default 0), row k
+        = horizon node k (whose input is u_{k-1}); or stage-vector rows (N+1, NX + NU) with no u_ref."""
+        arr = self._stage_rows(x_ref, u_ref, 0.0, "set_reference_trajectory")
+        self._check(self._lib.cmpc_set_traj_ref(self._handle, arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))))
+
+    def set_trajectory_reference(self, ref_traj: np.ndarray):
+        """Same as set_reference_trajectory (older name)."""
+        self.set_reference_trajectory(ref_traj)
+
+    def set_stage_cost(self, Q: np.ndarray, R: Optional[np.ndarray] = None):
+        """Per-node weights: Q of shape (N+1, NX) and R of shape (N+1, NU) (default: set_cost's R at
+        every node), row k = horizon node k (row 0 is the fixed initial node and is ignored, row N is
+        the terminal weight); or stage-vector rows (N+1, NX + NU) with no R. They replace set_cost's
+        weights until clear_stage_cost()."""
+        if R is None and np.asarray(Q).size == (self.N + 1) * self.nx and self._front_R is not None:
+            R = np.tile(self._front_R, (self.N + 1, 1))
+        q = self._stage_rows(Q, R, 0.0, "set_stage_cost")
+        self._check(self._lib.cmpc_set_stage_cost(self._handle, q.ctypes.data_as(ctypes.POINTER(ctypes.c_float))))
+
+    def clear_stage_cost(self):
+        """Return to Q / Q_terminal of set_cost_and_bounds."""
+        self._check(self._lib.cmpc_clear_stage_cost(self._handle))
+
+    def set_initial_trajectory(self, init_traj: np.ndarray):
+        """The plan the next solve starts from: (N+1, NX + NU) stage rows, used as given (row k at node
+        k, no shift). Node 0 gets x_curr and u_prev of that solve."""
+        arr = self._rows(init_traj, "set_initial_trajectory")
+        self._check(self._lib.cmpc_set_init_traj(self._handle, arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))))
+
+    def solve(self, x_curr: Sequence[float], u_prev: Sequence[float]) -> Tuple[np.ndarray, Dict[str, float]]:
+        """Solve MPC on GPU. Returns (u_opt[NU_CTRL], stats_dict) with CPU wall-clock timing."""
+        x_arr = np.ascontiguousarray(np.asarray(x_curr, dtype=np.float32).reshape(self.nx))
+        u_arr = np.ascontiguousarray(np.asarray(u_prev, dtype=np.float32).reshape(-1))
+        u_out = np.empty(self.nu_ctrl, dtype=np.float32)
+        st = _CSolveStats()
+
+        t0 = time.perf_counter()
+        self._check(self._lib.cmpc_solve(
+            self._handle,
+            x_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            u_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            len(u_arr),
+            u_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ctypes.byref(st),
+        ))
+        cpu_ms = (time.perf_counter() - t0) * 1000.0
+        stats = {
+            "solve_ms": cpu_ms,
+            "solver_ms": float(st.solve_ms),
+            "freq_hz": 1000.0 / max(cpu_ms, 1e-6),
+            "iters_total": int(st.iters_total),
+            "residual": float(st.residual),
+            "admm_blocks": int(st.admm_blocks),
+            "stages_per_block": int(st.stages_per_block),
+            "used_smem_cache": bool(st.used_smem_cache),
+            "status": _STATUS[st.status],
+            "primal_residual": float(st.primal_residual),
+            "dual_residual": float(st.dual_residual),
+            "sqp_iters_used": int(st.sqp_iters_used),
+            "sqp_step": float(st.sqp_step),
+        }
+        self._last_stats = stats
+        return u_out, stats
+
+    def predicted_trajectory(self, include_slacks: bool = False) -> np.ndarray:
+        """Download the unscaled predicted horizon trajectory, shape (N + 1, NX + NU); with
+        include_slacks, also the columns of the slack inputs compile_solver added (if any)."""
+        if include_slacks and self.n_slack > 0:
+            out = np.empty((self.N + 1, self.nx_bar + self.n_slack), dtype=np.float32)
+            self._check(self._lib.cmpc_predicted_traj_full(self._handle, out.ctypes.data_as(ctypes.POINTER(ctypes.c_float))))
+            return out
+        out = np.empty((self.N + 1, self.nx_bar), dtype=np.float32)
+        self._check(self._lib.cmpc_predicted_traj(self._handle, out.ctypes.data_as(ctypes.POINTER(ctypes.c_float))))
+        return out
+
+
+def _generate_wrapper_cu(model: ModelSpec, constraints: List[ConstraintSpec]) -> str:
+    nx_bar = model.nx_bar
+    n_params = 0  # floats of the packed parameters (MPCSolver.set_constraint_params), checked on every call
+    if len(constraints) == 0 or (len(constraints) == 1 and isinstance(constraints[0], Box)):
+        cons_alias = f"cuda_mpc::BoxConstraint<{model.name}>"
+        unpack_lines, n_params = constraints[0].cpp_unpack_params("cp", "p", 0, nx_bar) if constraints else (["(void)p; (void)n;"], 0)
+    elif len(constraints) == 1:
+        cons_alias = constraints[0].cpp_type(model.name, nx_bar)
+        unpack_lines, n_params = constraints[0].cpp_unpack_params("cp", "p", 0, nx_bar)
+    else:
+        inner = ",\n    ".join(c.cpp_type(model.name, nx_bar) for c in constraints)
+        cons_alias = f"cuda_mpc::CompositeConstraint<\n    {model.name},\n    {inner}\n>"
+        unpack_lines = []
+        off = 0
+        for idx, c in enumerate(constraints):
+            lines, off = c.cpp_unpack_params(f"cp.template get<{idx}>()", "p", off, nx_bar)
+            unpack_lines.extend(lines)
+        n_params = off
+
+    unpack_body = "\n    ".join(unpack_lines) if unpack_lines else "(void)p; (void)n;"
+
+    # File-scope code some constraints need (e.g. a NonlinearInequality's g struct), each emitted once
+    preambles = []
+    for c in constraints:
+        code = c.cpp_preamble(model.name, nx_bar)
+        if code and code not in preambles:
+            preambles.append(code)
+    preamble = "\n".join(preambles)
+
+    return f"""
+#include <cuda_mpc/cuda_mpc.cuh>
+#include <cstring>
+#include <exception>
+#include <string>
+#include <vector>
+
+{model.emit_cpp_struct()}
+{preamble}
+
+using PyConstraint = {cons_alias};
+constexpr int CMPC_N_PARAMS = {n_params}; // floats of the packed constraint parameters
+using PySolver     = cuda_mpc::MPCSolver<{model.name}, PyConstraint>;
+
+struct CSolveStats {{
+    double solve_ms;
+    int    iters_total;
+    float  residual;
+    int    admm_blocks;
+    int    stages_per_block;
+    int    used_smem_cache;
+    int    status;
+    float  primal_residual;
+    float  dual_residual;
+    int    sqp_iters_used;
+    float  sqp_step;
+}};
+
+// C++ exceptions must not cross the C ABI: every entry point catches them, stores the message
+// for cmpc_last_error() and returns a nonzero status (nullptr from cmpc_create)
+static thread_local std::string g_cmpc_last_error;
+
+template <typename F>
+static int cmpc_guard(F&& f) {{
+    try {{
+        f();
+        return 0;
+    }} catch (const std::exception& e) {{
+        g_cmpc_last_error = e.what();
+    }} catch (...) {{
+        g_cmpc_last_error = "[cuda_mpc] unknown C++ exception";
+    }}
+    return 1;
+}}
+
+// Hidden slack/dual inputs only exist when the solver placed some (PySolver::NUM_HIDDEN > 0)
+template <typename S> static void cmpc_slack_rho_impl(S* s, float rho) {{
+    if constexpr (S::NUM_HIDDEN > 0) s->set_slack_rho(rho); else {{ (void)s; (void)rho; }}
+}}
+template <typename S> static void cmpc_traj_full_impl(S* s, float* out) {{
+    if constexpr (S::NUM_HIDDEN > 0) {{
+        std::memcpy(out, s->predicted_trajectory_full(), (size_t)(s->horizon() + 1) * S::FULL_NX_BAR * sizeof(float));
+    }} else {{ (void)s; (void)out; }}
+}}
+
+extern "C" {{
+
+const char* cmpc_last_error() {{
+    return g_cmpc_last_error.c_str();
+}}
+
+void* cmpc_create(int N) {{
+    PySolver* s = nullptr;
+    cmpc_guard([&] {{ s = new PySolver(N); }});
+    return s;
+}}
+
+void cmpc_destroy(void* h) {{
+    delete static_cast<PySolver*>(h);
+}}
+
+int cmpc_reset(void* h) {{
+    return cmpc_guard([&] {{ static_cast<PySolver*>(h)->reset(); }});
+}}
+
+static std::vector<float> cmpc_vec(const float* p, int n) {{
+    return p ? std::vector<float>(p, p + n) : std::vector<float>{{}};
+}}
+
+int cmpc_set_options(
+    void* h, int sqp_iters, int admm_iters, float dt, float exit_tol, float rel_tol, float sqp_tol,
+    int warm_start, int initial_guess, int carry_passive, float rho, int preconditioning,
+    const float* rho_x, int n_rho_x, const float* rho_u, int n_rho_u,
+    const float* precond_x, int n_precond_x, const float* precond_u, int n_precond_u,
+    const float* scaling, int n_scaling
+) {{ return cmpc_guard([&] {{
+    cuda_mpc::SolverOptions opts;
+    opts.sqp_iterations  = sqp_iters;
+    opts.admm_iterations = admm_iters;
+    opts.dt              = dt;
+    opts.exit_tol        = exit_tol;
+    opts.rel_tol         = rel_tol;
+    opts.sqp_tol         = sqp_tol;
+    opts.warm_start      = static_cast<cuda_mpc::WarmStart>(warm_start);
+    opts.initial_guess   = static_cast<cuda_mpc::InitialGuess>(initial_guess);
+    opts.carry_passive_inputs = (carry_passive != 0);
+    opts.rho             = rho;
+    opts.preconditioning = static_cast<cuda_mpc::Preconditioning>(preconditioning);
+    opts.rho_x     = cmpc_vec(rho_x, n_rho_x);
+    opts.rho_u     = cmpc_vec(rho_u, n_rho_u);
+    opts.precond_x = cmpc_vec(precond_x, n_precond_x);
+    opts.precond_u = cmpc_vec(precond_u, n_precond_u);
+    opts.scaling   = cmpc_vec(scaling, n_scaling);
+    static_cast<PySolver*>(h)->set_options(opts);
+}}); }}
+
+int cmpc_set_cost(void* h, const float* Q, const float* R, const float* QT, const float* Wdu) {{ return cmpc_guard([&] {{
+    constexpr int NX = {model.name}::NX;
+    constexpr int NU = {model.name}::NU;
+    cuda_mpc::Cost c;
+    c.Q = cmpc_vec(Q, NX); c.R = cmpc_vec(R, NU); c.Q_terminal = cmpc_vec(QT, NX); c.Wdu = cmpc_vec(Wdu, NU);
+    static_cast<PySolver*>(h)->set_cost(c);
+}}); }}
+
+int cmpc_set_cost_and_bounds(
+    void* h, const float* Q, const float* QT, const float* xmin, const float* xmax,
+    const float* rho_x, const float* rho_u, const float* Wdu, float nominal_dt,
+    const float* custom_E, int custom_E_len
+) {{ return cmpc_guard([&] {{
+    auto* s = static_cast<PySolver*>(h);
+    constexpr int NX = {model.name}::NX;
+    constexpr int NU = {model.name}::NU;
+    constexpr int NX_BAR = NX + NU;
+    std::vector<float> vQ(Q, Q + NX_BAR), vQT(QT, QT + NX_BAR);
+    std::vector<float> vMin(xmin, xmin + NX_BAR), vMax(xmax, xmax + NX_BAR);
+    std::vector<float> vRx(rho_x, rho_x + NX), vRu(rho_u, rho_u + NU), vWdu(Wdu, Wdu + NU);
+    std::vector<float> vE;
+    if (custom_E && custom_E_len > 0) vE.assign(custom_E, custom_E + custom_E_len);
+    s->set_cost_and_bounds(vQ, vQT, vMin, vMax, vRx, vRu, vWdu, nominal_dt, {{}}, {{}}, vE);
+}}); }}
+
+int cmpc_num_params() {{ return CMPC_N_PARAMS; }}
+
+int cmpc_set_constraint_params(void* h, const float* p, int n) {{ return cmpc_guard([&] {{
+    if (n != CMPC_N_PARAMS)
+        throw std::invalid_argument("[cuda_mpc] set_constraint_params: " + std::to_string(n) + " parameter values, the compiled "
+                                    "constraint list has " + std::to_string(CMPC_N_PARAMS));
+    typename PyConstraint::Params cp{{}};
+    {unpack_body}
+    static_cast<PySolver*>(h)->set_constraint_params(cp);
+}}); }}
+
+int cmpc_set_constant_ref(void* h, const float* ref, int len) {{ return cmpc_guard([&] {{
+    std::vector<float> v(ref, ref + len);
+    static_cast<PySolver*>(h)->set_constant_reference(v);
+}}); }}
+
+int cmpc_set_traj_ref(void* h, const float* ref_traj) {{ return cmpc_guard([&] {{
+    auto* s = static_cast<PySolver*>(h);
+    const size_t sz = (size_t)(s->horizon() + 1) * ({model.name}::NX + {model.name}::NU);
+    std::vector<float> v(ref_traj, ref_traj + sz);
+    s->set_reference_trajectory(v);
+}}); }}
+
+int cmpc_set_stage_constraint_params(void* h, const float* p_all, int stride) {{ return cmpc_guard([&] {{
+    auto* s = static_cast<PySolver*>(h);
+    if (stride != CMPC_N_PARAMS)
+        throw std::invalid_argument("[cuda_mpc] set_stage_constraint_params: " + std::to_string(stride) + " parameter values per node, "
+                                    "the compiled constraint list has " + std::to_string(CMPC_N_PARAMS));
+    const int nodes = s->horizon() + 1;
+    std::vector<typename PyConstraint::Params> per_node((size_t)nodes);
+    for (int node = 0; node < nodes; ++node) {{
+        const float* p = p_all + (size_t)node * stride;
+        const int n = stride;
+        auto& cp = per_node[(size_t)node];
+        (void)p; (void)n; (void)cp;
+        {unpack_body}
+    }}
+    s->set_stage_constraint_params(per_node);
+}}); }}
+
+int cmpc_clear_stage_constraint_params(void* h) {{ return cmpc_guard([&] {{
+    static_cast<PySolver*>(h)->clear_stage_constraint_params();
+}}); }}
+
+int cmpc_set_stage_constraint_mask(void* h, const unsigned* mask) {{ return cmpc_guard([&] {{
+    auto* s = static_cast<PySolver*>(h);
+    s->set_stage_constraint_mask(std::vector<unsigned>(mask, mask + (s->horizon() + 1)));
+}}); }}
+
+int cmpc_clear_stage_constraint_mask(void* h) {{ return cmpc_guard([&] {{
+    static_cast<PySolver*>(h)->clear_stage_constraint_mask();
+}}); }}
+
+int cmpc_set_stage_cost(void* h, const float* q) {{ return cmpc_guard([&] {{
+    auto* s = static_cast<PySolver*>(h);
+    const size_t sz = (size_t)(s->horizon() + 1) * ({model.name}::NX + {model.name}::NU);
+    s->set_stage_cost(std::vector<float>(q, q + sz));
+}}); }}
+
+int cmpc_clear_stage_cost(void* h) {{ return cmpc_guard([&] {{
+    static_cast<PySolver*>(h)->clear_stage_cost();
+}}); }}
+
+int cmpc_set_init_traj(void* h, const float* init_traj) {{ return cmpc_guard([&] {{
+    auto* s = static_cast<PySolver*>(h);
+    const size_t sz = (size_t)(s->horizon() + 1) * ({model.name}::NX + {model.name}::NU);
+    std::vector<float> v(init_traj, init_traj + sz);
+    s->set_initial_trajectory(v);
+}}); }}
+
+int cmpc_solve(void* h, const float* x_curr, const float* u_prev, int u_len, float* u_out, CSolveStats* st_out) {{ return cmpc_guard([&] {{
+    auto* s = static_cast<PySolver*>(h);
+    std::vector<float> vx(x_curr, x_curr + {model.name}::NX);
+    std::vector<float> vu(u_prev, u_prev + u_len);
+    auto u_opt = s->solve(vx, vu);
+    std::memcpy(u_out, u_opt.data(), u_opt.size() * sizeof(float));
+    const auto& st = s->last_stats();
+    st_out->solve_ms         = st.solve_ms;
+    st_out->iters_total      = st.iters_total;
+    st_out->residual         = st.residual;
+    st_out->admm_blocks      = st.admm_blocks;
+    st_out->stages_per_block = st.stages_per_block;
+    st_out->used_smem_cache  = st.used_smem_cache ? 1 : 0;
+    st_out->status           = (int)st.status;
+    st_out->primal_residual  = st.primal_residual;
+    st_out->dual_residual    = st.dual_residual;
+    st_out->sqp_iters_used   = st.sqp_iters_used;
+    st_out->sqp_step         = st.sqp_step;
+}}); }}
+
+int cmpc_num_hidden() {{ return PySolver::NUM_HIDDEN; }}
+
+int cmpc_set_slack_rho(void* h, float rho) {{ return cmpc_guard([&] {{
+    cmpc_slack_rho_impl(static_cast<PySolver*>(h), rho);
+}}); }}
+
+int cmpc_predicted_traj_full(void* h, float* out) {{ return cmpc_guard([&] {{
+    cmpc_traj_full_impl(static_cast<PySolver*>(h), out);
+}}); }}
+
+int cmpc_predicted_traj(void* h, float* out) {{ return cmpc_guard([&] {{
+    auto* s = static_cast<PySolver*>(h);
+    const float* p = s->predicted_trajectory();
+    const size_t sz = (size_t)(s->horizon() + 1) * ({model.name}::NX + {model.name}::NU);
+    std::memcpy(out, p, sz * sizeof(float));
+}}); }}
+
+}} // extern "C"
+"""
+
+
+def _headers_digest(include_dir: str) -> str:
+    """Content hash of every cuda_mpc header so cached solvers rebuild when the library changes."""
+    h = hashlib.sha256()
+    root = os.path.join(include_dir, "cuda_mpc")
+    for dirpath, dirnames, filenames in os.walk(root):
+        dirnames.sort()
+        for fn in sorted(filenames):
+            if fn.endswith((".cuh", ".hpp", ".h")):
+                fp = os.path.join(dirpath, fn)
+                h.update(os.path.relpath(fp, root).encode("utf-8"))
+                with open(fp, "rb") as f:
+                    h.update(f.read())
+    return h.hexdigest()
+
+
+def compile_solver(
+    model: ModelSpec,
+    N: int,
+    constraints: Optional[Union[ConstraintSpec, Sequence[ConstraintSpec]]] = None,
+    arch: str = "native",
+    include_dir: Optional[str] = None,
+    cache_dir: Optional[str] = None,
+    verbose: bool = False,
+) -> MPCSolver:
+    """Compile (with caching) and instantiate a CUDA MPCSolver for any model + constraints."""
+    if constraints is None:
+        cons_list: List[ConstraintSpec] = []
+    elif isinstance(constraints, ConstraintSpec):
+        cons_list = [constraints]
+    else:
+        cons_list = list(constraints)
+
+    # Constraints with a cheaper equal form (e.g. a selection-type AffineSecondOrderCone, which is a
+    # SecondOrderCone needing no slacks) are compiled in that form; slacks/duals that remaining
+    # constraints need are placed (hidden) by the C++ MPCSolver
+    cons_list = [c.compiled_form() for c in cons_list]
+    if not cons_list:
+        cons_list = [Box()]  # the default constraint: an open box, whose bounds can be set like any parameters
+
+    inc = include_dir or _DEFAULT_INCLUDE_DIR
+    cdir = cache_dir or os.path.join(os.path.expanduser("~"), ".cache", "cuda_mpc_py")
+    os.makedirs(cdir, exist_ok=True)
+
+    src = _generate_wrapper_cu(model, cons_list)
+    key = hashlib.sha256((src + f"|{arch}|{inc}|{_headers_digest(inc)}").encode("utf-8")).hexdigest()[:16]
+    cu_path = os.path.join(cdir, f"solver_{model.name}_{key}.cu")
+    so_path = os.path.join(cdir, f"solver_{model.name}_{key}.so")
+
+    if not os.path.exists(so_path):
+        nvcc = shutil.which("nvcc")
+        if not nvcc:
+            raise RuntimeError("nvcc not found on PATH. Install the CUDA Toolkit to compile cuda_mpc solvers.")
+        with open(cu_path, "w") as f:
+            f.write(src)
+        # Compile to a process-unique temporary file and atomically publish it, so concurrent
+        # or interrupted builds never leave a truncated .so at the cached path
+        tmp_so = f"{so_path}.{os.getpid()}.tmp"
+        cmd = [
+            nvcc, "-O3", "-std=c++17", "--expt-relaxed-constexpr",
+            "--use_fast_math", "--ftz=true",
+            f"-arch={arch}", "-shared", "-Xcompiler", "-fPIC",
+            f"-I{inc}", cu_path, "-o", tmp_so,
+        ]
+        if verbose:
+            print("[cuda_mpc] compiling:", " ".join(cmd))
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if res.returncode != 0:
+            if os.path.exists(tmp_so):
+                os.remove(tmp_so)
+            raise RuntimeError(f"nvcc compilation failed:\n{res.stdout}")
+        os.replace(tmp_so, so_path)
+
+    lib = ctypes.CDLL(so_path)
+    return MPCSolver(lib, N, model, cons_list)

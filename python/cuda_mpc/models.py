@@ -1,0 +1,209 @@
+# CUDA MPC: A GPU-Native Solver for Model Predictive Control
+# https://github.com/BabakAkbari/CUDA-MPC
+# Copyright (c) 2026 Babak Akbari and Melissa Greeff
+# Licensed under the MIT License with Citation Requirement (see LICENSE). Any public work that uses
+# this code must cite: B. Akbari and M. Greeff, "CUDA MPC: A GPU-Native Solver for Model Predictive
+# Control," arXiv:2608.03051, 2026.
+
+"""Dynamical model specification and ready-to-use presets for cuda_mpc Python bindings."""
+
+from dataclasses import dataclass, field
+from typing import Dict, Optional
+
+
+@dataclass
+class ModelSpec:
+    """Defines a continuous-time dynamical system compiled directly onto the GPU.
+
+    Users can either pick a preset (e.g., ``models.rocket()``, ``models.bicycle(n_obs=5)``)
+    or supply their own C++/CUDA ``dynamics_body`` and ``jacobian_body`` expressions.
+    """
+    name: str
+    nx: int
+    nu: int
+    dynamics_body: str
+    jacobian_body: Optional[str] = None
+    nu_ctrl: Optional[int] = None
+    params_struct: str = ""
+    exact_rk4_jacobian: bool = False
+    use_preconditioning: bool = False
+    has_state_projection: bool = False
+    is_lti: bool = False
+    big_layout: bool = False
+    use_smem_cache: bool = True
+    project_state_body: str = ""
+    project_jacobian_body: str = ""
+
+    @property
+    def eff_nu_ctrl(self) -> int:
+        return self.nu if self.nu_ctrl is None else self.nu_ctrl
+
+    @property
+    def nx_bar(self) -> int:
+        return self.nx + self.nu
+
+    def emit_cpp_struct(self) -> str:
+        p_body = self.params_struct.strip() if self.params_struct.strip() else "int _unused = 0;"
+        flags = [
+            f"static constexpr int  NX      = {self.nx};",
+            f"static constexpr int  NU_CTRL = {self.eff_nu_ctrl};",
+            f"static constexpr int  NU      = {self.nu};",
+            f"static constexpr bool EXACT_RK4_JACOBIAN   = {'true' if self.exact_rk4_jacobian else 'false'};",
+            f"static constexpr bool USE_PRECONDITIONING  = {'true' if self.use_preconditioning else 'false'};",
+            f"static constexpr bool HAS_STATE_PROJECTION = {'true' if self.has_state_projection else 'false'};",
+            f"static constexpr bool IS_LTI               = {'true' if self.is_lti else 'false'};",
+            f"static constexpr bool BIG_LAYOUT           = {'true' if self.big_layout else 'false'};",
+            f"static constexpr bool USE_SMEM_CACHE       = {'true' if self.use_smem_cache else 'false'};",
+        ]
+        proj_code = ""
+        if self.has_state_projection:
+            proj_code = f"""
+    __host__ __device__ static void project_state(float* x, const Params& p) {{
+        (void)p;
+{self.project_state_body}
+    }}
+    __host__ __device__ static void project_jacobian(const float* x, float* P, const Params& p) {{
+        (void)p;
+{self.project_jacobian_body}
+    }}"""
+        jac_impl = (
+            f"""        for (int i = 0; i < NX * NX; ++i) Jx[i] = 0.0f;
+        for (int i = 0; i < NX * NU_CTRL; ++i) Ju[i] = 0.0f;
+{self.jacobian_body}"""
+            if self.jacobian_body is not None
+            else f"        cuda_mpc::finite_diff_jacobian<{self.name}>(x, u, Jx, Ju, p);"
+        )
+        return f"""
+struct {self.name} {{
+    {' '.join(flags)}
+    struct Params {{ {p_body} }};
+{proj_code}
+    __host__ __device__ static void dynamics(const float* x, const float* u, float* dx, const Params& p) {{
+        (void)p; (void)u;
+{self.dynamics_body}
+    }}
+    __host__ __device__ static void jacobian(const float* x, const float* u, float* Jx, float* Ju, const Params& p) {{
+        (void)p; (void)x; (void)u;
+{jac_impl}
+    }}
+}};
+"""
+
+
+# ============================================
+#      BUILT-IN MODEL PRESETS
+# ============================================
+
+def pendulum(m: float = 1.0, l: float = 1.0, g: float = 9.81) -> ModelSpec:
+    return ModelSpec(
+        name="PyPendulumModel",
+        nx=2, nu=1,
+        use_preconditioning=True,
+        params_struct=f"float m = {m}f; float l = {l}f; float g = {g}f;",
+        dynamics_body="""
+        dx[0] = x[1];
+        dx[1] = -(p.g / p.l) * sinf(x[0]) + u[0] / (p.m * p.l * p.l);
+        """,
+        jacobian_body="""
+        Jx[1] = 1.0f;
+        Jx[2] = -(p.g / p.l) * cosf(x[0]);
+        Ju[1] = 1.0f / (p.m * p.l * p.l);
+        """,
+    )
+
+
+def cartpole(M: float = 1.0, m: float = 0.1, l: float = 5.0, g: float = 9.81) -> ModelSpec:
+    return ModelSpec(
+        name="PyCartPoleModel",
+        nx=4, nu=1,
+        exact_rk4_jacobian=True,
+        use_preconditioning=True,
+        params_struct=f"float M = {M}f; float m = {m}f; float l = {l}f; float g = {g}f;",
+        dynamics_body="""
+        const float v = x[1], theta = x[2], omega = x[3], f = u[0];
+        const float st = sinf(theta), ct = cosf(theta);
+        const float denom = p.M + p.m * st * st;
+        dx[0] = v;
+        dx[1] = (f + p.m * p.l * omega * omega * st - p.m * p.g * st * ct) / denom;
+        dx[2] = omega;
+        dx[3] = ((p.M + p.m) * p.g * st - ct * (f + p.m * p.l * omega * omega * st)) / (p.l * denom);
+        """,
+        jacobian_body="""
+        const float theta = x[2], omega = x[3], f = u[0];
+        const float st = sinf(theta), ct = cosf(theta), st2 = st * st, ct2 = ct * ct;
+        const float denom = p.M + p.m * st2, denom2 = denom * denom;
+        Jx[0 * NX + 1] = 1.0f; Jx[2 * NX + 3] = 1.0f;
+        const float t1x = p.m * p.l * omega * omega * ct - p.m * p.g * (ct2 - st2);
+        const float t2x = f + p.m * p.l * omega * omega * st - p.m * p.g * st * ct;
+        Jx[1 * NX + 2] = (t1x * denom - t2x * (2.0f * p.m * st * ct)) / denom2;
+        Jx[1 * NX + 3] = (2.0f * p.m * p.l * omega * st) / denom;
+        const float t1t = (p.M + p.m) * p.g * ct + f * st - p.m * p.l * omega * omega * (ct2 - st2);
+        const float t2t = (p.M + p.m) * p.g * st - f * ct - p.m * p.l * omega * omega * st * ct;
+        Jx[3 * NX + 2] = (t1t * denom - t2t * (2.0f * p.m * st * ct)) / (p.l * denom2);
+        Jx[3 * NX + 3] = (-2.0f * p.m * omega * st * ct) / denom;
+        Ju[1] = 1.0f / denom;
+        Ju[3] = -ct / (p.l * denom);
+        """,
+    )
+
+
+def bicycle(n_obs: int = 0, wheelbase: float = 2.5) -> ModelSpec:
+    """Kinematic bicycle model [x, y, theta, v], u = [accel, steer]. Use it with OBCA as is: the solver
+    adds the OBCA duals itself. n_obs > 0 writes 8 * n_obs duals into the model instead (as before)."""
+    return ModelSpec(
+        name=f"PyBicycleModel_{n_obs}obs",
+        nx=4,
+        nu_ctrl=2,
+        nu=2 + 8 * int(n_obs),
+        params_struct=f"float L = {wheelbase}f;",
+        dynamics_body="""
+        dx[0] = x[3] * cosf(x[2]);
+        dx[1] = x[3] * sinf(x[2]);
+        dx[2] = (x[3] * tanf(u[1])) / p.L;
+        dx[3] = u[0];
+        """,
+        jacobian_body="""
+        const float st = sinf(x[2]), ct = cosf(x[2]), cd = cosf(u[1]);
+        Jx[0 * NX + 2] = -x[3] * st; Jx[0 * NX + 3] = ct;
+        Jx[1 * NX + 2] =  x[3] * ct; Jx[1 * NX + 3] = st;
+        Jx[2 * NX + 3] = tanf(u[1]) / p.L;
+        Ju[2 * NU_CTRL + 1] = x[3] / (p.L * cd * cd);
+        Ju[3 * NU_CTRL + 0] = 1.0f;
+        """,
+    )
+
+
+def rocket(g: float = 9.81, cd: float = 0.005, n_slack: int = 0) -> ModelSpec:
+    """3D powered-descent rocket model with gravity and quadratic aerodynamic drag.
+
+    ``n_slack`` appends passive slack inputs (NX_BAR indices 9, 10, ...) for constraints whose slacks you
+    place yourself (AffineSecondOrderCone with it/iu). Usually 0: the solver adds hidden slacks itself.
+    """
+    n_slack = int(n_slack)
+    return ModelSpec(
+        name="PyRocketModel" if n_slack == 0 else f"PyRocketModel_{n_slack}slack",
+        nx=6, nu=3 + n_slack, nu_ctrl=3,
+        params_struct=f"float g = {g}f; float cd = {cd}f;",
+        dynamics_body="""
+        const float vx = x[3], vy = x[4], vz = x[5];
+        const float speed = sqrtf(vx * vx + vy * vy + vz * vz + 1e-8f);
+        dx[0] = vx; dx[1] = vy; dx[2] = vz;
+        dx[3] = u[0] - p.cd * speed * vx;
+        dx[4] = u[1] - p.cd * speed * vy;
+        dx[5] = u[2] - p.g - p.cd * speed * vz;
+        """,
+        jacobian_body="""
+        Jx[0 * NX + 3] = 1.0f; Jx[1 * NX + 4] = 1.0f; Jx[2 * NX + 5] = 1.0f;
+        const float v[3] = {x[3], x[4], x[5]};
+        const float speed = sqrtf(v[0] * v[0] + v[1] * v[1] + v[2] * v[2] + 1e-8f);
+        const float inv_s = 1.0f / speed;
+        for (int r = 0; r < 3; ++r) {
+            for (int c = 0; c < 3; ++c) {
+                float d = (r == c) ? speed : 0.0f;
+                Jx[(3 + r) * NX + (3 + c)] = -p.cd * (d + v[r] * v[c] * inv_s);
+            }
+            Ju[(3 + r) * NU_CTRL + r] = 1.0f;
+        }
+        """,
+    )
+

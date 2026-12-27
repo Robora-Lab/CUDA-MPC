@@ -1,0 +1,41 @@
+# CUDA MPC: A GPU-Native Solver for Model Predictive Control
+# https://github.com/BabakAkbari/CUDA-MPC
+# Copyright (c) 2026 Babak Akbari and Melissa Greeff
+# Licensed under the MIT License with Citation Requirement (see LICENSE). Any public work that uses
+# this code must cite: B. Akbari and M. Greeff, "CUDA MPC: A GPU-Native Solver for Model Predictive
+# Control," arXiv:2608.03051, 2026.
+#
+# Settings of the rocket example, read by examples/rocket/main.cu: horizon, cost weights,
+# solver options, limits and scenario.
+
+# Horizon
+N: 100
+dt: 0.1
+
+# Cost: state, terminal-state and input weights (the same as python/examples/rocket_landing_py.py)
+Q: [10.0, 10.0, 10.0, 1.0, 1.0, 1.0]
+Q_terminal: [200.0, 200.0, 200.0, 50.0, 50.0, 50.0]
+R: [0.2, 0.2, 0.2]
+
+# Solver: per-entry ADMM penalties on the state and the input
+rho_x: [40.0, 40.0, 40.0, 25.0, 25.0, 25.0]
+rho_u: [25.0, 25.0, 25.0]
+admm_iterations: 250
+sqp_iterations: 3
+exit_tol: 0.0001
+rel_tol: 0.0001
+sqp_tol: 0.0001
+
+# Limits
+glideslope_deg: 55.0  # half-angle of the approach cone above the pad
+tilt_max_deg: 25.0    # thrust tilt from vertical
+thrust_min_z: 3.0     # vertical thrust per mass (m/s^2)
+thrust_max: 16.0
+v_max: 18.0          # m/s
+pos_max: 200.0       # box on |px|, |py| and pz (m)
+vel_max: 30.0        # box on each velocity component (m/s)
+thrust_xy_max: 20.0  # box on |Tx|, |Ty| (m/s^2)
+
+# Scenario
+start: [35.0, -25.0, 60.0, -4.0, 3.0, -8.0]  # [p, v]; the target is the pad at the origin
+steps: 120

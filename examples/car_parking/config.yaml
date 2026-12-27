@@ -1,0 +1,40 @@
+# CUDA MPC: A GPU-Native Solver for Model Predictive Control
+# https://github.com/BabakAkbari/CUDA-MPC
+# Copyright (c) 2026 Babak Akbari and Melissa Greeff
+# Licensed under the MIT License with Citation Requirement (see LICENSE). Any public work that uses
+# this code must cite: B. Akbari and M. Greeff, "CUDA MPC: A GPU-Native Solver for Model Predictive
+# Control," arXiv:2608.03051, 2026.
+#
+# Settings of the car_parking example, read by examples/car_parking/main.cu: horizon, cost weights,
+# solver options, limits and scenario.
+
+# Horizon
+N: 1000
+dt: 0.1
+
+# Cost: state, terminal-state, input and input-rate weights
+Q: [3.0, 3.0, 100.0, 0.0]
+Q_terminal: [10.0, 10.0, 100.0, 0.1]
+R: [1.0, 5.0]
+Wdu: [0.0, 0.0]
+
+# Solver
+rho_x: [200.0, 200.0, 200.0, 200.0]
+rho_u: [200.0, 200.0]
+admm_iterations: 200
+sqp_iterations: 20
+exit_tol: 0.001
+rel_tol: 0.001
+sqp_tol: 0.001
+
+# Limits
+steer_max_deg: 34.37747  # 0.6 rad
+d_min: 0.25             # clearance to the parked cars (m)
+
+# Scenario
+start: [4.5, 3.5, 0.0, 0.0]   # [x, y, theta, v] of the rear axle
+target: [0.0, 0.0, 0.0, 0.0]
+steps: 150
+# Parked cars beside the bay: [x0, y0, x1, y1] each
+obs_min: [-2.0, 1.5, -2.0, -4.5]
+obs_max: [2.0, 4.5, 2.0, -1.5]

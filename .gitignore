@@ -1,0 +1,16 @@
+build/
+build-*/
+logs/
+*.csv
+*.o
+*.a
+*.so
+.vscode/
+.idea/
+__pycache__/
+*.pyc
+*.egg-info/
+dist/
+.pytest_cache/
+.DS_Store
+

@@ -1,0 +1,48 @@
+# CUDA MPC: A GPU-Native Solver for Model Predictive Control
+# https://github.com/BabakAkbari/CUDA-MPC
+# Copyright (c) 2026 Babak Akbari and Melissa Greeff
+# Licensed under the MIT License with Citation Requirement (see LICENSE). Any public work that uses
+# this code must cite: B. Akbari and M. Greeff, "CUDA MPC: A GPU-Native Solver for Model Predictive
+# Control," arXiv:2608.03051, 2026.
+#
+# Settings of the truck_parking example, read by examples/truck_parking/main.cu: horizon, cost weights,
+# solver options, limits and scenario.
+
+# Horizon
+N: 600
+dt: 0.1
+
+# Cost: state, terminal-state, input and input-rate weights
+Q: [1.0, 1.0, 50.0, 50.0, 50.0, 0.1]
+Q_terminal: [100.0, 100.0, 1000.0, 500.0, 500.0, 1.0]
+R: [50.0, 50.0]
+Wdu: [0.0, 50.0]  # input-rate weights (accel, steering): smooth steering
+
+# Solver
+# ADMM penalty: the states (with the cab's pose) and the inputs; rho_u[0] is also the hidden OBCA duals' rho
+rho_x: [4000.0, 4000.0, 4000.0, 4000.0, 4000.0, 4000.0, 4000.0, 4000.0, 4000.0]
+rho_u: [3000.0, 3000.0]
+admm_iterations: 250
+sqp_iterations: 30
+exit_tol: 0.0001
+rel_tol: 0.0001
+sqp_tol: 0.001
+
+# Limits
+steer_max_deg: 45.0
+accel_max: 1.0      # m/s^2
+v_max: 1.5          # m/s
+beta3_max_deg: 45.0  # drawbar-trailer angle at the dolly
+beta2_max_deg: 20.0  # truck-drawbar angle at the hitch
+d_min: 0.20         # clearance to the parked trailers (m)
+
+# Scenario
+# Trailer rear axle pose (x3, y3, theta3), articulation angles beta3, beta2, speed
+start: [0.0, 1.0, 0.0, 0.0, 0.0, 0.0]  # above the bay, along the aisle
+target: [0.0, -7.6, 1.5707963, 0.0, 0.0, 0.0]
+steps: 400
+# Rows of parked trailers left (short) and right (long) of the 3 m wide bay: [x0, y0, x1, y1] each
+obs_min: [-7.0, -9.5, 1.5, -9.5]
+obs_max: [-1.5, -2.5, 12.0, -2.5]
+# Turns the rows and the target counter-clockwise about the origin, so the bay is tilted
+scene_rotation_deg: 15.0

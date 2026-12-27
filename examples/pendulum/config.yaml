@@ -1,0 +1,31 @@
+# CUDA MPC: A GPU-Native Solver for Model Predictive Control
+# https://github.com/BabakAkbari/CUDA-MPC
+# Copyright (c) 2026 Babak Akbari and Melissa Greeff
+# Licensed under the MIT License with Citation Requirement (see LICENSE). Any public work that uses
+# this code must cite: B. Akbari and M. Greeff, "CUDA MPC: A GPU-Native Solver for Model Predictive
+# Control," arXiv:2608.03051, 2026.
+#
+# Settings of the pendulum example, read by examples/pendulum/main.cu: horizon, cost weights,
+# solver options, limits and scenario.
+
+# Horizon
+N: 480
+dt: 0.01
+
+# Cost: state, terminal-state, input and input-rate weights
+Q: [100.0, 10.0]
+R: [0.1]
+Wdu: [0.0]
+
+# Solver
+rho_x: [10000.0, 1000.0]
+rho_u: 0.1
+admm_iterations: 500
+sqp_iterations: 2
+exit_tol: 0.001
+rel_tol: 0.001
+sqp_tol: 0.001
+
+# Scenario
+start: [3.14159, 0.0]  # [theta, omega]: hanging down; the target is upright
+steps: 500

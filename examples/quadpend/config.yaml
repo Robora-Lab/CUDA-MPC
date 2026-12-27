@@ -1,0 +1,33 @@
+# CUDA MPC: A GPU-Native Solver for Model Predictive Control
+# https://github.com/BabakAkbari/CUDA-MPC
+# Copyright (c) 2026 Babak Akbari and Melissa Greeff
+# Licensed under the MIT License with Citation Requirement (see LICENSE). Any public work that uses
+# this code must cite: B. Akbari and M. Greeff, "CUDA MPC: A GPU-Native Solver for Model Predictive
+# Control," arXiv:2608.03051, 2026.
+#
+# Settings of the quadpend example, read by examples/quadpend/main.cu: horizon, cost weights,
+# solver options, limits and scenario.
+
+# Horizon
+N: 240
+dt: 0.01
+
+# Cost: state, terminal-state, input and input-rate weights
+Q: [50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 1.0, 1.0, 1.0, 0.1, 0.1, 0.1, 100.0, 100.0, 10.0, 10.0]
+Q_terminal: [50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 50.0, 1.0, 1.0, 1.0, 0.1, 0.1, 0.1, 100.0, 100.0, 10.0, 10.0]
+R: [1.0, 1.0, 1.0, 1.0]
+Wdu: [0.0, 0.0, 0.0, 0.0]
+
+# Solver
+rho_x: [5000.0, 5000.0, 5000.0, 5000.0, 5000.0, 5000.0, 5000.0, 100.0, 100.0, 100.0, 10.0, 10.0, 10.0, 10000.0, 10000.0, 1000.0, 1000.0]
+rho_u: [1.0, 1.0, 1.0, 1.0]
+admm_iterations: 200
+sqp_iterations: 2
+exit_tol: 0.001
+rel_tol: 0.001
+sqp_tol: 0.001
+
+# Scenario
+# [p (3), q (4, w first), v (3), omega (3), pendulum r (2), r_dot (2)]: pendulum tilted; the target is hover at the origin
+start: [0.0, 0.0, 0.0, 1.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.0, 0.149, 0.149, 0.0, 0.0]
+steps: 300

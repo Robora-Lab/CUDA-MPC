@@ -1,0 +1,36 @@
+# CUDA MPC: A GPU-Native Solver for Model Predictive Control
+# https://github.com/BabakAkbari/CUDA-MPC
+# Copyright (c) 2026 Babak Akbari and Melissa Greeff
+# Licensed under the MIT License with Citation Requirement (see LICENSE). Any public work that uses
+# this code must cite: B. Akbari and M. Greeff, "CUDA MPC: A GPU-Native Solver for Model Predictive
+# Control," arXiv:2608.03051, 2026.
+#
+# Settings of the swarm example, read by examples/swarm/main.cu: horizon, cost weights,
+# solver options, limits and scenario.
+
+# Horizon
+N: 100
+dt: 0.1
+
+# Cost: state, terminal-state, input and input-rate weights
+Q: [100.0, 100.0, 100.0, 100.0]  # per agent [x, y, vx, vy]
+Q_terminal: [100.0, 100.0, 100.0, 100.0]
+R: [0.001, 0.001]
+Wdu: [0.0, 0.0]
+
+# Solver
+rho: 2325.0
+admm_iterations: 50
+sqp_iterations: 20
+exit_tol: 0.0001
+rel_tol: 0.0001
+sqp_tol: 0.0001
+
+# Limits
+accel_max: 5.0  # per axis (m/s^2)
+agent_radius: 0.5
+collision_epsilon: 0.6
+
+# Scenario
+ring_radius: 5.0  # agents start on this ring and swap to the opposite side
+steps: 100

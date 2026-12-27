@@ -1,0 +1,682 @@
+// CUDA MPC: A GPU-Native Solver for Model Predictive Control
+// https://github.com/BabakAkbari/CUDA-MPC
+// Copyright (c) 2026 Babak Akbari and Melissa Greeff
+// Licensed under the MIT License with Citation Requirement (see LICENSE). Any public work that uses
+// this code must cite: B. Akbari and M. Greeff, "CUDA MPC: A GPU-Native Solver for Model Predictive
+// Control," arXiv:2608.03051, 2026.
+//
+// Linearization kernels: discretize the model at each node (RK2 midpoint with a Taylor expansion, or
+// exact RK4 sensitivities) and assemble the velocity-form QP data for ADMM.
+
+#pragma once
+
+#include "../common.cuh"
+#include "../linalg.cuh"
+
+namespace cuda_mpc {
+
+// ============================================
+//      THREAD-PER-STAGE LINEARIZATION KERNEL (SMALL MODELS: NX_BAR <= 8)
+// ============================================
+// Supports both RK2 midpoint + 4-term Taylor discretization and exact RK4 sensitivity
+// propagation via compile-time ModelTraits<Model>::EXACT_RK4_JACOBIAN.
+// PerNode = true honours per-node bounds / cost weights (see fused_admm_kernel); false is the uniform default
+template <typename Model, bool PerNode = false>
+__global__ void __launch_bounds__(128) linearization_kernel_thread(
+    int N, float dt,
+    const float* __restrict__ global_x_traj,
+    const SolverVectors<ModelTraits<Model>::NX_BAR, ModelTraits<Model>::NU>* __restrict__ sv,
+    typename ModelTraits<Model>::Params mp,
+    float* __restrict__ global_A,
+    float* __restrict__ global_B,
+    float* __restrict__ global_Et,
+    float* __restrict__ global_Hi,
+    float* __restrict__ global_ATr,
+    float* __restrict__ global_JB,
+    const int* __restrict__ d_sqp_done = nullptr
+) {
+    if (d_sqp_done && *d_sqp_done) return;
+
+    using Traits = ModelTraits<Model>;
+    constexpr int NX     = Traits::NX;
+    constexpr int NU     = Traits::NU;
+    constexpr int NX_BAR = Traits::NX_BAR;
+    constexpr int SZ_A   = Traits::SZ_A;
+    constexpr int SZ_B   = Traits::SZ_B;
+    constexpr int SZ_JB  = Traits::SZ_JB;
+    constexpr int SZ_E   = Traits::SZ_E;
+    static_assert(!Traits::BLOCK_DIAGONAL_DUALS && !Traits::BIG_LAYOUT,
+                  "linearization_kernel_thread writes the full row-major layout only");
+
+    const int k = blockIdx.x * blockDim.x + threadIdx.x;
+    if (k >= N) return;
+
+    // 1. Load clamped and unscaled operating point
+    float xk[NX], uk[NU];
+    #pragma unroll
+    for (int i = 0; i < NX; ++i) {
+        xk[i] = (PerNode ? clamp_to_bounds(sv, k, i, global_x_traj[k * NX_BAR + i])
+                         : fmaxf(sv->XMin[i], fminf(sv->XMax[i], global_x_traj[k * NX_BAR + i]))) * sv->EInvVec[i];
+    }
+    #pragma unroll
+    for (int c = 0; c < NU; ++c) {
+        uk[c] = (PerNode ? clamp_to_bounds(sv, k + 1, NX + c, global_x_traj[(k + 1) * NX_BAR + NX + c])
+                         : fmaxf(sv->XMin[NX + c], fminf(sv->XMax[NX + c], global_x_traj[(k + 1) * NX_BAR + NX + c]))) * sv->EInvVec[NX + c];
+    }
+
+    float Ad[NX * NX], Bd[NX * NU], xn[NX];
+
+    if constexpr (Traits::EXACT_RK4_JACOBIAN) {
+        // Exact RK4 sensitivity propagation
+        constexpr float h  = 0.5f;
+        const float rk_w[4] = {1.0f / 6.0f, 1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 6.0f};
+        const float rk_a[4] = {0.0f, h, h, 1.0f};
+
+        float xs[NX], k_st[NX];
+        float Jx[NX * NX], Ju[NX * NU];
+        float Sx[NX * NX], Su[NX * NU];
+        float Kx[NX * NX], Ku[NX * NU];
+
+        #pragma unroll
+        for (int i = 0; i < NX; ++i) xn[i] = xk[i];
+        #pragma unroll
+        for (int i = 0; i < NX * NX; ++i) {
+            Ad[i] = (i % (NX + 1) == 0) ? 1.0f : 0.0f;
+            Kx[i] = 0.0f;
+        }
+        #pragma unroll
+        for (int i = 0; i < NX * NU; ++i) {
+            Bd[i] = 0.0f;
+            Ku[i] = 0.0f;
+        }
+
+        for (int st = 0; st < 4; ++st) {
+            const float a_dt = rk_a[st] * dt;
+            #pragma unroll
+            for (int i = 0; i < NX; ++i) xs[i] = (st == 0) ? xk[i] : (xk[i] + a_dt * k_st[i]);
+
+            #pragma unroll
+            for (int i = 0; i < NX * NX; ++i) {
+                float id = (i % (NX + 1) == 0) ? 1.0f : 0.0f;
+                Sx[i] = (st == 0) ? id : (id + a_dt * Kx[i]);
+            }
+            #pragma unroll
+            for (int i = 0; i < NX * NU; ++i) {
+                Su[i] = (st == 0) ? 0.0f : (a_dt * Ku[i]);
+            }
+
+            Model::dynamics(xs, uk, k_st, mp);
+            Model::jacobian(xs, uk, Jx, Ju, mp);
+
+            #pragma unroll
+            for (int r = 0; r < NX; ++r) {
+                #pragma unroll
+                for (int c = 0; c < NX; ++c) {
+                    float s = 0.0f;
+                    #pragma unroll
+                    for (int q = 0; q < NX; ++q) s += Jx[r * NX + q] * Sx[q * NX + c];
+                    Kx[r * NX + c] = s;
+                }
+                #pragma unroll
+                for (int c = 0; c < NU; ++c) {
+                    float s = Ju[r * NU + c];
+                    #pragma unroll
+                    for (int q = 0; q < NX; ++q) s += Jx[r * NX + q] * Su[q * NU + c];
+                    Ku[r * NU + c] = s;
+                }
+            }
+
+            const float w_dt = rk_w[st] * dt;
+            #pragma unroll
+            for (int i = 0; i < NX; ++i)      xn[i] += w_dt * k_st[i];
+            #pragma unroll
+            for (int i = 0; i < NX * NX; ++i) Ad[i] += w_dt * Kx[i];
+            #pragma unroll
+            for (int i = 0; i < NX * NU; ++i) Bd[i] += w_dt * Ku[i];
+        }
+    } else {
+        // RK2 midpoint Jacobian + 4-term Taylor series + RK4 affine residual
+        float k1[NX], k2[NX], k3[NX], k4[NX], xs[NX];
+        float Jx[NX * NX], Ju[NX * NU], Ac[NX * NX], Bc[NX * NU], T1[NX * NX], T2[NX * NX], B2[NX * NU];
+
+        Model::dynamics(xk, uk, k1, mp);
+        #pragma unroll
+        for (int i = 0; i < NX; ++i) xs[i] = xk[i] + 0.5f * dt * k1[i];
+        if constexpr (Traits::HAS_STATE_PROJECTION) Model::project_state(xs, mp);
+        Model::jacobian(xs, uk, Jx, Ju, mp);
+
+        #pragma unroll
+        for (int i = 0; i < NX * NX; ++i) {
+            Ac[i] = Jx[i] * dt;
+            T1[i] = (i % (NX + 1) == 0) ? 1.0f : 0.0f;
+            Ad[i] = T1[i];
+        }
+        #pragma unroll
+        for (int i = 0; i < NX * NU; ++i) {
+            Bc[i] = Ju[i] * dt;
+            Bd[i] = 0.0f;
+        }
+
+        for (int it = 1; it <= 4; ++it) {
+            #pragma unroll
+            for (int r = 0; r < NX; ++r) {
+                #pragma unroll
+                for (int c = 0; c < NX; ++c) {
+                    float s = 0.0f;
+                    #pragma unroll
+                    for (int q = 0; q < NX; ++q) s += T1[r * NX + q] * Ac[q * NX + c];
+                    T2[r * NX + c] = fmaxf(-1e10f, fminf(1e10f, s / (float)it));
+                }
+                #pragma unroll
+                for (int c = 0; c < NU; ++c) {
+                    float sb = 0.0f;
+                    #pragma unroll
+                    for (int q = 0; q < NX; ++q) sb += T1[r * NX + q] * Bc[q * NU + c];
+                    B2[r * NU + c] = sb / (float)it;
+                }
+            }
+            #pragma unroll
+            for (int i = 0; i < NX * NX; ++i) { T1[i] = T2[i]; Ad[i] += T2[i]; }
+            #pragma unroll
+            for (int i = 0; i < NX * NU; ++i) Bd[i] += B2[i];
+        }
+
+        Model::dynamics(xs, uk, k2, mp);
+        #pragma unroll
+        for (int i = 0; i < NX; ++i) xs[i] = xk[i] + 0.5f * dt * k2[i];
+        if constexpr (Traits::HAS_STATE_PROJECTION) Model::project_state(xs, mp);
+        Model::dynamics(xs, uk, k3, mp);
+        #pragma unroll
+        for (int i = 0; i < NX; ++i) xs[i] = xk[i] + dt * k3[i];
+        if constexpr (Traits::HAS_STATE_PROJECTION) Model::project_state(xs, mp);
+        Model::dynamics(xs, uk, k4, mp);
+        #pragma unroll
+        for (int i = 0; i < NX; ++i) {
+            xn[i] = xk[i] + (dt / 6.0f) * (k1[i] + 2.0f * k2[i] + 2.0f * k3[i] + k4[i]);
+        }
+    }
+
+    if constexpr (Traits::HAS_STATE_PROJECTION) {
+        float P[NX * NX], Ad_p[NX * NX], Bd_p[NX * NU];
+        Model::project_jacobian(xn, P, mp);
+        Model::project_state(xn, mp);
+        for (int r = 0; r < NX; ++r) {
+            for (int c = 0; c < NX; ++c) {
+                float s = 0.0f;
+                for (int q = 0; q < NX; ++q) s += P[r * NX + q] * Ad[q * NX + c];
+                Ad_p[r * NX + c] = s;
+            }
+            for (int c = 0; c < NU; ++c) {
+                float s = 0.0f;
+                for (int q = 0; q < NX; ++q) s += P[r * NX + q] * Bd[q * NU + c];
+                Bd_p[r * NU + c] = s;
+            }
+        }
+        for (int i = 0; i < NX * NX; ++i) Ad[i] = Ad_p[i];
+        for (int i = 0; i < NX * NU; ++i) Bd[i] = Bd_p[i];
+    }
+
+    // 2. Velocity-form extension and diagonal scaling E
+    float Ab[NX_BAR * NX_BAR], Bb[NX_BAR * NU], Eb[NX_BAR];
+    #pragma unroll
+    for (int r = 0; r < NX_BAR; ++r) {
+        if (r < NX) {
+            float Ax = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < NX; ++c) {
+                Ab[r * NX_BAR + c] = Ad[r * NX + c];
+                Ax += Ad[r * NX + c] * xk[c];
+            }
+            float e = xn[r] - Ax;
+            #pragma unroll
+            for (int c = 0; c < NU; ++c) {
+                Ab[r * NX_BAR + NX + c] = Bd[r * NU + c];
+                Bb[r * NU + c]          = Bd[r * NU + c];
+                e -= Bd[r * NU + c] * uk[c];
+            }
+            Eb[r] = e;
+        } else {
+            #pragma unroll
+            for (int c = 0; c < NX_BAR; ++c) Ab[r * NX_BAR + c] = (c == r) ? 1.0f : 0.0f;
+            #pragma unroll
+            for (int c = 0; c < NU; ++c)     Bb[r * NU + c]     = (c == r - NX) ? 1.0f : 0.0f;
+            Eb[r] = 0.0f;
+        }
+        #pragma unroll
+        for (int c = 0; c < NX_BAR; ++c) Ab[r * NX_BAR + c] *= sv->EVec[r] * sv->EInvVec[c];
+        #pragma unroll
+        for (int c = 0; c < NU; ++c)     Bb[r * NU + c]     *= sv->EVec[r] * sv->EInvVec[NX + c];
+        Eb[r] *= sv->EVec[r];
+    }
+
+    for (int i = 0; i < SZ_A; ++i) global_A[k * SZ_A + i] = Ab[i];
+    for (int i = 0; i < SZ_B; ++i) global_B[k * SZ_B + i] = Bb[i];
+    for (int i = 0; i < SZ_E; ++i) global_Et[k * SZ_E + i] = Eb[i];
+    for (int r = 0; r < NX_BAR; ++r) {
+        for (int c = 0; c < NX_BAR; ++c) {
+            global_ATr[k * SZ_A + c * NX_BAR + r] = Ab[r * NX_BAR + c] * sv->RhoVec[r];
+        }
+    }
+
+    // 3. Per-stage Hessian inverse H^-1 via Cholesky
+    const int hi = (k > 0) ? (k - 1) : (N - 1);
+    const float* qd = PerNode ? stage_cost_weights(sv, hi, N) : ((hi == N - 1) ? sv->QFinal : sv->QDiag);
+    const bool useA = (k > 0);
+
+    float H[NX_BAR * NX_BAR], Hinv[NX_BAR * NX_BAR];
+    #pragma unroll
+    for (int r = 0; r < NX_BAR; ++r) {
+        #pragma unroll
+        for (int c = 0; c < NX_BAR; ++c) {
+            float val = (r == c) ? (qd[r] + sv->RhoVec[r]) : 0.0f;
+            if (useA) {
+                float dot = 0.0f;
+                #pragma unroll
+                for (int m = 0; m < NX_BAR; ++m) {
+                    dot += Ab[m * NX_BAR + r] * sv->RhoVec[m] * Ab[m * NX_BAR + c];
+                }
+                val += dot;
+            }
+            H[r * NX_BAR + c] = val;
+        }
+    }
+    spd_inverse<NX_BAR>(H, Hinv);
+    for (int i = 0; i < SZ_A; ++i) global_Hi[hi * SZ_A + i] = Hinv[i];
+
+    // 4. Input gain JB = S^-1 * B_bar^T * R
+    float S[NU * NU], Sinv[NU * NU];
+    #pragma unroll
+    for (int r = 0; r < NU; ++r) {
+        #pragma unroll
+        for (int c = 0; c < NU; ++c) {
+            float v = (r == c) ? sv->WduDiag[r] : 0.0f;
+            #pragma unroll
+            for (int m = 0; m < NX_BAR; ++m) {
+                v += Bb[m * NU + r] * sv->RhoVec[m] * Bb[m * NU + c];
+            }
+            S[r * NU + c] = v;
+        }
+    }
+    spd_inverse<NU>(S, Sinv);
+    for (int r = 0; r < NU; ++r) {
+        for (int c = 0; c < NX_BAR; ++c) {
+            float sum = 0.0f;
+            #pragma unroll
+            for (int m = 0; m < NU; ++m) sum += Sinv[r * NU + m] * Bb[c * NU + m];
+            global_JB[k * SZ_JB + r * NX_BAR + c] = sum * sv->RhoVec[c];
+        }
+    }
+}
+
+// ============================================
+//      WARP-PER-STAGE LINEARIZATION WORKSPACE SIZING (NX_BAR > 8)
+// ============================================
+template <typename Model>
+struct WarpLinLayout {
+    using Traits = ModelTraits<Model>;
+    static constexpr int NX      = Traits::NX;
+    static constexpr int NU_EFF  = Traits::BLOCK_DIAGONAL_DUALS ? Traits::NU_CTRL : Traits::NU;
+    static constexpr int NB_EFF  = Traits::BLOCK_DIAGONAL_DUALS ? Traits::NX_PHYS : Traits::NX_BAR;
+
+    static constexpr int NXX = NX * NX;
+    static constexpr int NXU = NX * NU_EFF;
+    static constexpr int NBB = NB_EFF * NB_EFF;
+    static constexpr int NBU = NB_EFF * NU_EFF;
+
+    // Includes extra scratch P/P0/S/Su/B1 when EXACT_RK4_JACOBIAN or HAS_STATE_PROJECTION is enabled
+    static constexpr int N_MAT_XX = (Traits::EXACT_RK4_JACOBIAN || Traits::HAS_STATE_PROJECTION) ? 8 : 5;
+    static constexpr int N_MAT_XU = Traits::EXACT_RK4_JACOBIAN ? 6 : 4;
+
+    static constexpr int FLOATS = N_MAT_XX * NXX + N_MAT_XU * NXU + 8 * NX + NU_EFF + NBB + NBU + NB_EFF;
+    static constexpr int HACC   = 3 * NBB + 2;
+
+    static constexpr int align16(int b) { return (b + 15) & ~15; }
+    static constexpr int BYTES  = align16(FLOATS * (int)sizeof(float)) + align16(HACC * (int)sizeof(float));
+    static constexpr int WPB_MAX = 4;
+    static constexpr int DEFAULT_SMEM = 48 * 1024; // per-block dynamic shared memory without opt-in
+    static constexpr int MAX_OPTIN_SMEM = 227 * 1024; // largest per-block opt-in of any GPU; the solver checks the device's own
+    static constexpr int WPB    = (DEFAULT_SMEM / BYTES) < 1 ? 1 :
+                                  ((DEFAULT_SMEM / BYTES) > WPB_MAX ? WPB_MAX : (DEFAULT_SMEM / BYTES));
+    static constexpr int SMEM   = WPB * BYTES;      // dynamic shared memory per block
+};
+
+// ============================================
+//      WARP-PER-STAGE LINEARIZATION KERNEL (MEDIUM/LARGE MODELS: NX_BAR > 8)
+// ============================================
+template <typename Model, bool PerNode = false>
+__global__ void __launch_bounds__(32 * WarpLinLayout<Model>::WPB_MAX) linearization_kernel_warp(
+    int N, float dt,
+    const float* __restrict__ global_x_traj,
+    const SolverVectors<ModelTraits<Model>::NX_BAR, ModelTraits<Model>::NU>* __restrict__ sv,
+    typename ModelTraits<Model>::Params mp,
+    float* __restrict__ global_A,
+    float* __restrict__ global_B,
+    float* __restrict__ global_Et,
+    float* __restrict__ global_Hi,
+    float* __restrict__ global_ATr,
+    float* __restrict__ global_JB,
+    const int* __restrict__ d_sqp_done = nullptr
+) {
+    if (d_sqp_done && *d_sqp_done) return;
+
+    using Traits = ModelTraits<Model>;
+    using Layout = WarpLinLayout<Model>;
+    constexpr int NX     = Traits::NX;
+    constexpr int NU_EFF = Layout::NU_EFF;
+    constexpr int NB_EFF = Layout::NB_EFF;
+    constexpr int NX_BAR = Traits::NX_BAR;
+    constexpr int N_DUAL = Traits::N_DUAL;
+    static_assert(Layout::BYTES <= Layout::MAX_OPTIN_SMEM,
+                  "Per-stage linearization workspace exceeds the shared memory any GPU allows per block (use IS_LTI or a smaller NX_PHYS)");
+
+    extern __shared__ __align__(16) unsigned char lw_raw[];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+
+    const int k = blockIdx.x * Layout::WPB + warp;
+    if (k >= N) return;
+
+    // Per-warp shared memory workspace
+    float* f   = (float*)(lw_raw + warp * Layout::BYTES);
+    float* J   = f;
+    float* Ad  = J   + Layout::NXX;
+    float* T1  = Ad  + Layout::NXX;
+    float* T2  = T1  + Layout::NXX;
+    float* Ac  = T2  + Layout::NXX;
+    float* P   = Ac  + Layout::NXX;
+    float* P0  = P   + ((Layout::N_MAT_XX > 5) ? Layout::NXX : 0);
+    float* Sx  = P0  + ((Layout::N_MAT_XX > 5) ? Layout::NXX : 0);
+    float* Ju  = (Layout::N_MAT_XX > 5) ? (Sx + Layout::NXX) : (Ac + Layout::NXX);
+    float* Bd  = Ju  + Layout::NXU;
+    float* B2  = Bd  + Layout::NXU;
+    float* Bc  = B2  + Layout::NXU;
+    float* B1  = Bc  + Layout::NXU;
+    float* Su  = (Layout::N_MAT_XU > 4) ? (B1 + Layout::NXU) : B1;
+    float* xk  = (Layout::N_MAT_XU > 4) ? (Su + Layout::NXU) : (Bc + Layout::NXU);
+    float* uk  = xk  + NX;
+    float* xs  = uk  + NU_EFF;
+    float* xn  = xs  + NX;
+    float* raw = xn  + NX;
+    float* kst = raw + NX;
+    float* Ab  = kst + 4 * NX;      // NB_EFF x NB_EFF
+    float* Bb  = Ab  + Layout::NBB; // NB_EFF x NU_EFF
+    float* Eb  = Bb  + Layout::NBU; // NB_EFF
+
+    float* H   = (float*)(lw_raw + warp * Layout::BYTES + Layout::align16(Layout::FLOATS * (int)sizeof(float)));
+    float* L   = H   + Layout::NBB;
+    float* Li  = L   + Layout::NBB;
+    float* piv = Li  + Layout::NBB;
+
+    // 1. Load clamped and unscaled operating point
+    for (int i = lane; i < NX; i += 32) {
+        xk[i] = (PerNode ? clamp_to_bounds(sv, k, i, global_x_traj[k * NX_BAR + i])
+                         : fmaxf(sv->XMin[i], fminf(sv->XMax[i], global_x_traj[k * NX_BAR + i]))) * sv->EInvVec[i];
+    }
+    for (int c = lane; c < NU_EFF; c += 32) {
+        uk[c] = (PerNode ? clamp_to_bounds(sv, k + 1, NX + c, global_x_traj[(k + 1) * NX_BAR + NX + c])
+                         : fmaxf(sv->XMin[NX + c], fminf(sv->XMax[NX + c], global_x_traj[(k + 1) * NX_BAR + NX + c]))) * sv->EInvVec[NX + c];
+    }
+    __syncwarp();
+
+    // 2. Discretize continuous dynamics
+    if constexpr (Traits::EXACT_RK4_JACOBIAN) {
+        const float rk_w[4] = {1.0f / 6.0f, 1.0f / 3.0f, 1.0f / 3.0f, 1.0f / 6.0f};
+        const float rk_a[4] = {0.0f, 0.5f, 0.5f, 1.0f};
+
+        for (int i = lane; i < NX; i += 32) xn[i] = xk[i];
+        for (int i = lane; i < Layout::NXX; i += 32) {
+            Ad[i] = (i % (NX + 1) == 0) ? 1.0f : 0.0f;
+            T2[i] = 0.0f;
+        }
+        for (int i = lane; i < Layout::NXU; i += 32) {
+            Bd[i] = 0.0f;
+            B2[i] = 0.0f;
+        }
+        __syncwarp();
+
+        for (int st = 0; st < 4; ++st) {
+            const float a_dt = rk_a[st] * dt;
+            for (int i = lane; i < NX; i += 32) xs[i] = (st == 0) ? xk[i] : (xk[i] + a_dt * kst[i]);
+            for (int i = lane; i < Layout::NXX; i += 32) {
+                float id = (i % (NX + 1) == 0) ? 1.0f : 0.0f;
+                Sx[i] = (st == 0) ? id : (id + a_dt * T2[i]);
+            }
+            for (int i = lane; i < Layout::NXU; i += 32) Su[i] = (st == 0) ? 0.0f : (a_dt * B2[i]);
+            __syncwarp();
+
+            if (lane == 0) {
+                Model::dynamics(xs, uk, kst, mp);
+                Model::jacobian(xs, uk, J, Ju, mp);
+            }
+            __syncwarp();
+
+            for (int r = lane; r < NX; r += 32) {
+                for (int c = 0; c < NX; ++c) {
+                    float s = 0.0f;
+                    for (int q = 0; q < NX; ++q) s += J[r * NX + q] * Sx[q * NX + c];
+                    T2[r * NX + c] = s;
+                }
+                for (int c = 0; c < NU_EFF; ++c) {
+                    float s = Ju[r * NU_EFF + c];
+                    for (int q = 0; q < NX; ++q) s += J[r * NX + q] * Su[q * NU_EFF + c];
+                    B2[r * NU_EFF + c] = s;
+                }
+            }
+            __syncwarp();
+
+            const float w_dt = rk_w[st] * dt;
+            for (int i = lane; i < NX; i += 32)          xn[i] += w_dt * kst[i];
+            for (int i = lane; i < Layout::NXX; i += 32) Ad[i] += w_dt * T2[i];
+            for (int i = lane; i < Layout::NXU; i += 32) Bd[i] += w_dt * B2[i];
+            __syncwarp();
+        }
+    } else {
+        // RK2 midpoint Jacobian + 4-term Taylor discretization + RK4 propagation
+        if (lane == 0) {
+            Model::dynamics(xk, uk, kst, mp);
+            for (int i = 0; i < NX; ++i) xs[i] = xk[i] + 0.5f * dt * kst[i];
+            if constexpr (Traits::HAS_STATE_PROJECTION) Model::project_state(xs, mp);
+            Model::jacobian(xs, uk, J, Ju, mp);
+        }
+        __syncwarp();
+
+        for (int i = lane; i < Layout::NXX; i += 32) {
+            Ac[i] = J[i] * dt;
+            T1[i] = (i % (NX + 1) == 0) ? 1.0f : 0.0f;
+            Ad[i] = T1[i];
+        }
+        for (int i = lane; i < Layout::NXU; i += 32) {
+            Bc[i] = Ju[i] * dt;
+            Bd[i] = 0.0f;
+        }
+        __syncwarp();
+
+        for (int it = 1; it <= 4; ++it) {
+            for (int r = lane; r < NX; r += 32) {
+                for (int c = 0; c < NX; ++c) {
+                    float sum = 0.0f;
+                    for (int q = 0; q < NX; ++q) sum += T1[r * NX + q] * Ac[q * NX + c];
+                    T2[r * NX + c] = fmaxf(-1e10f, fminf(1e10f, sum / (float)it));
+                }
+                for (int c = 0; c < NU_EFF; ++c) {
+                    float sb = 0.0f;
+                    for (int q = 0; q < NX; ++q) sb += T1[r * NX + q] * Bc[q * NU_EFF + c];
+                    B2[r * NU_EFF + c] = sb / (float)it;
+                }
+            }
+            __syncwarp();
+            for (int i = lane; i < Layout::NXX; i += 32) { T1[i] = T2[i]; Ad[i] += T2[i]; }
+            for (int i = lane; i < Layout::NXU; i += 32) Bd[i] += B2[i];
+            __syncwarp();
+        }
+
+        if (lane == 0) {
+            float* k1 = kst;
+            float* k2 = kst + NX;
+            float* k3 = kst + 2 * NX;
+            float* k4 = kst + 3 * NX;
+            Model::dynamics(xk, uk, k1, mp);
+            for (int i = 0; i < NX; ++i) xs[i] = xk[i] + 0.5f * dt * k1[i];
+            if constexpr (Traits::HAS_STATE_PROJECTION) Model::project_state(xs, mp);
+            Model::dynamics(xs, uk, k2, mp);
+            for (int i = 0; i < NX; ++i) xs[i] = xk[i] + 0.5f * dt * k2[i];
+            if constexpr (Traits::HAS_STATE_PROJECTION) Model::project_state(xs, mp);
+            Model::dynamics(xs, uk, k3, mp);
+            for (int i = 0; i < NX; ++i) xs[i] = xk[i] + dt * k3[i];
+            if constexpr (Traits::HAS_STATE_PROJECTION) Model::project_state(xs, mp);
+            Model::dynamics(xs, uk, k4, mp);
+            for (int i = 0; i < NX; ++i) {
+                raw[i] = xk[i] + (dt / 6.0f) * (k1[i] + 2.0f * k2[i] + 2.0f * k3[i] + k4[i]);
+                xn[i]  = raw[i];
+            }
+            if constexpr (Traits::HAS_STATE_PROJECTION) {
+                Model::project_state(xn, mp);
+                Model::project_jacobian(raw, P, mp);
+            }
+        }
+        __syncwarp();
+    }
+
+    if constexpr (Traits::HAS_STATE_PROJECTION) {
+        if constexpr (Traits::EXACT_RK4_JACOBIAN) {
+            if (lane == 0) {
+                Model::project_jacobian(xn, P, mp);
+                Model::project_state(xn, mp);
+            }
+            __syncwarp();
+        }
+        for (int r = lane; r < NX; r += 32) {
+            for (int c = 0; c < NX; ++c) {
+                float s = 0.0f;
+                for (int q = 0; q < NX; ++q) s += P[r * NX + q] * Ad[q * NX + c];
+                T2[r * NX + c] = s;
+            }
+            for (int c = 0; c < NU_EFF; ++c) {
+                float s = 0.0f;
+                for (int q = 0; q < NX; ++q) s += P[r * NX + q] * Bd[q * NU_EFF + c];
+                B2[r * NU_EFF + c] = s;
+            }
+        }
+        __syncwarp();
+        for (int i = lane; i < Layout::NXX; i += 32) Ad[i] = T2[i];
+        for (int i = lane; i < Layout::NXU; i += 32) Bd[i] = B2[i];
+        __syncwarp();
+    }
+
+    // 3. Velocity-form extension and diagonal scaling E
+    for (int r = lane; r < NB_EFF; r += 32) {
+        if (r < NX) {
+            float Ax = 0.0f;
+            for (int c = 0; c < NX; ++c) {
+                Ab[r * NB_EFF + c] = Ad[r * NX + c];
+                Ax += Ad[r * NX + c] * xk[c];
+            }
+            float e = xn[r] - Ax;
+            for (int c = 0; c < NU_EFF; ++c) {
+                Ab[r * NB_EFF + NX + c] = Bd[r * NU_EFF + c];
+                Bb[r * NU_EFF + c]      = Bd[r * NU_EFF + c];
+                e -= Bd[r * NU_EFF + c] * uk[c];
+            }
+            Eb[r] = e * sv->EVec[r];
+        } else {
+            for (int c = 0; c < NB_EFF; ++c) Ab[r * NB_EFF + c] = (c == r) ? 1.0f : 0.0f;
+            for (int c = 0; c < NU_EFF; ++c) Bb[r * NU_EFF + c] = (c == r - NX) ? 1.0f : 0.0f;
+            Eb[r] = 0.0f;
+        }
+        for (int c = 0; c < NB_EFF; ++c) Ab[r * NB_EFF + c] *= sv->EVec[r] * sv->EInvVec[c];
+        for (int c = 0; c < NU_EFF; ++c) Bb[r * NU_EFF + c] *= sv->EVec[r] * sv->EInvVec[NX + c];
+    }
+    __syncwarp();
+
+    if constexpr (Traits::BLOCK_DIAGONAL_DUALS) {
+        for (int i = lane; i < Traits::SZ_A; i += 32)   global_A[k * Traits::SZ_A + i]   = Ab[i];
+        for (int i = lane; i < Traits::SZ_B; i += 32)   global_B[k * Traits::SZ_B + i]   = Bb[i];
+        for (int i = lane; i < Traits::SZ_E; i += 32)   global_Et[k * Traits::SZ_E + i]  = Eb[i];
+        for (int i = lane; i < Traits::SZ_ATR; i += 32) {
+            int col = i / NX;
+            int row = i % NX;
+            global_ATr[k * Traits::SZ_ATR + col * NX + row] = Ab[row * NB_EFF + col] * sv->RhoVec[row];
+        }
+    } else {
+        for (int i = lane; i < Traits::SZ_A; i += 32)   global_A[k * Traits::SZ_A + i]   = Ab[i];
+        for (int i = lane; i < Traits::SZ_B; i += 32) {
+            // BIG_LAYOUT stores B transposed ([c][r]) for coalesced ADMM reads (matches lti_precompute)
+            if constexpr (Traits::BIG_LAYOUT) global_B[k * Traits::SZ_B + (i % NU_EFF) * NX_BAR + (i / NU_EFF)] = Bb[i];
+            else                              global_B[k * Traits::SZ_B + i] = Bb[i];
+        }
+        for (int i = lane; i < Traits::SZ_E; i += 32)   global_Et[k * Traits::SZ_E + i]  = Eb[i];
+        for (int i = lane; i < Traits::SZ_ATR; i += 32) {
+            int r = i / NX_BAR;
+            int c = i % NX_BAR;
+            global_ATr[k * Traits::SZ_ATR + c * NX_BAR + r] = Ab[i] * sv->RhoVec[r];
+        }
+    }
+
+    // 4. Per-stage Hessian inverse H^-1 via parallel warp Cholesky
+    const int hi = (k > 0) ? (k - 1) : (N - 1);
+    const float* qd = PerNode ? stage_cost_weights(sv, hi, N) : ((hi == N - 1) ? sv->QFinal : sv->QDiag);
+    const bool useA = (k > 0);
+
+    for (int r = lane; r < NB_EFF; r += 32) {
+        for (int c = 0; c < NB_EFF; ++c) {
+            float val = (r == c) ? (qd[r] + sv->RhoVec[r]) : 0.0f;
+            if (useA) {
+                float dot = 0.0f;
+                for (int m = 0; m < NB_EFF; ++m) {
+                    dot += Ab[m * NB_EFF + r] * sv->RhoVec[m] * Ab[m * NB_EFF + c];
+                }
+                val += dot;
+            }
+            H[r * NB_EFF + c] = val;
+        }
+    }
+    __syncwarp();
+
+    warp_spd_inverse(H, L, Li, piv, H, NB_EFF, lane);
+
+    for (int i = lane; i < Layout::NBB; i += 32) {
+        global_Hi[hi * Traits::SZ_HI + i] = H[i];
+    }
+    if constexpr (Traits::BLOCK_DIAGONAL_DUALS) {
+        for (int d = lane; d < N_DUAL; d += 32) {
+            int idx = NB_EFF + d;
+            float h_diag = qd[idx] + sv->RhoVec[idx] * (useA ? 2.0f : 1.0f);
+            global_Hi[hi * Traits::SZ_HI + Layout::NBB + d] = 1.0f / fmaxf(h_diag, 1e-30f);
+        }
+    }
+    __syncwarp();
+
+    // 5. Input gain JB = S^-1 * B_bar^T * R via parallel warp Cholesky (reusing H, L, Li)
+    for (int r = lane; r < NU_EFF; r += 32) {
+        for (int c = 0; c < NU_EFF; ++c) {
+            float v = (r == c) ? sv->WduDiag[r] : 0.0f;
+            for (int m = 0; m < NB_EFF; ++m) {
+                v += Bb[m * NU_EFF + r] * sv->RhoVec[m] * Bb[m * NU_EFF + c];
+            }
+            H[r * NU_EFF + c] = v;
+        }
+    }
+    __syncwarp();
+
+    warp_spd_inverse(H, L, Li, piv, H, NU_EFF, lane);
+
+    for (int i = lane; i < NU_EFF * NB_EFF; i += 32) {
+        int r = i / NB_EFF;
+        int c = i % NB_EFF;
+        float sum = 0.0f;
+        for (int m = 0; m < NU_EFF; ++m) sum += H[r * NU_EFF + m] * Bb[c * NU_EFF + m];
+        // BIG_LAYOUT stores JB transposed ([c][r]) for coalesced ADMM reads (matches lti_precompute)
+        if constexpr (Traits::BIG_LAYOUT && !Traits::BLOCK_DIAGONAL_DUALS) global_JB[k * Traits::SZ_JB + c * NU_EFF + r] = sum * sv->RhoVec[c];
+        else                                                              global_JB[k * Traits::SZ_JB + i] = sum * sv->RhoVec[c];
+    }
+    if constexpr (Traits::BLOCK_DIAGONAL_DUALS) {
+        for (int d = lane; d < N_DUAL; d += 32) {
+            int u_idx = NU_EFF + d;
+            float rho_d = sv->RhoVec[NX + u_idx];
+            global_JB[k * Traits::SZ_JB + NU_EFF * NB_EFF + d] = rho_d / fmaxf(sv->WduDiag[u_idx] + rho_d, 1e-30f);
+        }
+    }
+}
+
+} // namespace cuda_mpc
+

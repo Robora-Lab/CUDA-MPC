@@ -1,0 +1,27 @@
+cff-version: 1.2.0
+message: "If you use this software, you must cite the paper below (see LICENSE)."
+title: "cuda_mpc"
+type: software
+authors:
+  - family-names: Akbari
+    given-names: Babak
+  - family-names: Greeff
+    given-names: Melissa
+repository-code: "https://github.com/BabakAkbari/CUDA-MPC"
+license-url: "https://github.com/BabakAkbari/CUDA-MPC/blob/main/LICENSE"
+preferred-citation:
+  type: article
+  title: "CUDA MPC: A GPU-Native Solver for Model Predictive Control"
+  authors:
+    - family-names: Akbari
+      given-names: Babak
+    - family-names: Greeff
+      given-names: Melissa
+  year: 2026
+  journal: "arXiv preprint arXiv:2608.03051"
+  doi: "10.48550/arXiv.2608.03051"
+  url: "https://arxiv.org/abs/2608.03051"
+  identifiers:
+    - type: other
+      value: "arXiv:2608.03051"
+      description: "arXiv identifier"

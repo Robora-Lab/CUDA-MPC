@@ -1,0 +1,44 @@
+# CUDA MPC: A GPU-Native Solver for Model Predictive Control
+# https://github.com/BabakAkbari/CUDA-MPC
+# Copyright (c) 2026 Babak Akbari and Melissa Greeff
+# Licensed under the MIT License with Citation Requirement (see LICENSE). Any public work that uses
+# this code must cite: B. Akbari and M. Greeff, "CUDA MPC: A GPU-Native Solver for Model Predictive
+# Control," arXiv:2608.03051, 2026.
+#
+# CI: compile-only build of the library, examples and tests.
+
+name: build
+
+# Compile-only check: GitHub-hosted runners have no NVIDIA GPU, so this builds every example
+# and C++ test against the headers with explicit architectures and byte-compiles the Python
+# package. Run the full GPU suite locally with: python3 tests/run_all_tests.py
+
+on:
+  push:
+  pull_request:
+
+jobs:
+  compile:
+    runs-on: ubuntu-latest
+    container: nvidia/cuda:12.4.1-devel-ubuntu22.04
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Install build tools
+        run: |
+          apt-get update
+          apt-get install -y --no-install-recommends cmake python3 python3-numpy
+
+      - name: Configure
+        run: >
+          cmake -S . -B build
+          -DCMAKE_BUILD_TYPE=Release
+          -DCMAKE_CUDA_ARCHITECTURES="75;86"
+          -DCUDA_MPC_BUILD_EXAMPLES=ON
+          -DCUDA_MPC_BUILD_TESTS=ON
+
+      - name: Build examples and tests
+        run: cmake --build build -j "$(nproc)"
+
+      - name: Byte-compile Python package and tests
+        run: python3 -m compileall -q python tests scripts
