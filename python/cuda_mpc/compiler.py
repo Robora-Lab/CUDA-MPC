@@ -14,6 +14,7 @@ shared library (.so) and exposes a fast, zero-dependency NumPy interface.
 import ctypes
 import hashlib
 import os
+import re
 import shutil
 import subprocess
 import time
@@ -24,8 +25,11 @@ import numpy as np
 from .constraints import Box, ConstraintSpec
 from .models import ModelSpec
 
-_REPO_ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-_DEFAULT_INCLUDE_DIR = os.path.join(_REPO_ROOT, "include")
+_PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
+# The headers installed with the package, or include/ of the repository when run from a checkout
+_DEFAULT_INCLUDE_DIR = os.path.join(_PACKAGE_DIR, "include")
+if not os.path.isdir(_DEFAULT_INCLUDE_DIR):
+    _DEFAULT_INCLUDE_DIR = os.path.abspath(os.path.join(_PACKAGE_DIR, "..", "..", "include"))
 
 
 @dataclass
@@ -909,6 +913,36 @@ def _headers_digest(include_dir: str) -> str:
     return h.hexdigest()
 
 
+def _visible_gpu_archs() -> str:
+    """Architectures of the visible GPUs (e.g. "sm_86"), which nvcc -arch=native compiles for."""
+    try:
+        cuda = ctypes.CDLL("libcuda.so.1")
+    except OSError:
+        raise RuntimeError("NVIDIA driver not found (libcuda.so.1). cuda_mpc needs an NVIDIA GPU.") from None
+    count, major, minor = ctypes.c_int(), ctypes.c_int(), ctypes.c_int()
+    if cuda.cuInit(0) != 0 or cuda.cuDeviceGetCount(ctypes.byref(count)) != 0 or count.value == 0:
+        raise RuntimeError("No usable NVIDIA GPU found. Check nvidia-smi and CUDA_VISIBLE_DEVICES.")
+    archs = set()
+    for i in range(count.value):
+        dev = ctypes.c_int()
+        cuda.cuDeviceGet(ctypes.byref(dev), i)
+        cuda.cuDeviceGetAttribute(ctypes.byref(major), 75, dev)  # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MAJOR
+        cuda.cuDeviceGetAttribute(ctypes.byref(minor), 76, dev)  # CU_DEVICE_ATTRIBUTE_COMPUTE_CAPABILITY_MINOR
+        archs.add(f"sm_{major.value}{minor.value}")
+    return ",".join(sorted(archs))
+
+
+def _find_nvcc() -> str:
+    nvcc = shutil.which("nvcc")
+    if not nvcc:
+        raise RuntimeError("nvcc not found on PATH. Install the CUDA Toolkit to compile cuda_mpc solvers.")
+    out = subprocess.run([nvcc, "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
+    release = re.search(r"release (\d+)\.(\d+)", out)
+    if release and (int(release.group(1)), int(release.group(2))) < (11, 8):
+        raise RuntimeError(f"cuda_mpc needs CUDA Toolkit 11.8 or newer, but {nvcc} is {release.group(0)}.")
+    return nvcc
+
+
 def compile_solver(
     model: ModelSpec,
     N: int,
@@ -938,14 +972,14 @@ def compile_solver(
     os.makedirs(cdir, exist_ok=True)
 
     src = _generate_wrapper_cu(model, cons_list)
-    key = hashlib.sha256((src + f"|{arch}|{inc}|{_headers_digest(inc)}").encode("utf-8")).hexdigest()[:16]
+    # Cached solvers are kept apart by the GPU they were compiled for
+    target = _visible_gpu_archs() if arch == "native" else arch
+    key = hashlib.sha256((src + f"|{target}|{inc}|{_headers_digest(inc)}").encode("utf-8")).hexdigest()[:16]
     cu_path = os.path.join(cdir, f"solver_{model.name}_{key}.cu")
     so_path = os.path.join(cdir, f"solver_{model.name}_{key}.so")
 
     if not os.path.exists(so_path):
-        nvcc = shutil.which("nvcc")
-        if not nvcc:
-            raise RuntimeError("nvcc not found on PATH. Install the CUDA Toolkit to compile cuda_mpc solvers.")
+        nvcc = _find_nvcc()
         with open(cu_path, "w") as f:
             f.write(src)
         # Compile to a process-unique temporary file and atomically publish it, so concurrent

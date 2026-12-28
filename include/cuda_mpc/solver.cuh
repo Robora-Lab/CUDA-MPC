@@ -829,16 +829,28 @@ private:
         return count == 1 ? found : -1;
     }
 
-    // Remember the node just captured on stream_ as taking parameters of kind at argument arg
-    template <typename... A>
-    void note_param_node(void (*kfn)(A...), ParamKind kind, int arg) {
+    // The node just captured on stream_ (the signature of cudaStreamGetCaptureInfo depends on the CUDA version)
+    cudaGraphNode_t last_captured_node() {
         cudaStreamCaptureStatus st;
         const cudaGraphNode_t* deps = nullptr;
         size_t n_deps = 0;
+#if CUDART_VERSION >= 13000
+        CUDA_MPC_CHECK(cudaStreamGetCaptureInfo(stream_, &st, nullptr, nullptr, &deps, nullptr, &n_deps));
+#elif CUDART_VERSION >= 12000
         CUDA_MPC_CHECK(cudaStreamGetCaptureInfo(stream_, &st, nullptr, nullptr, &deps, &n_deps));
-        if (st != cudaStreamCaptureStatusActive || n_deps != 1 || arg < 0)
+#else
+        CUDA_MPC_CHECK(cudaStreamGetCaptureInfo_v2(stream_, &st, nullptr, nullptr, &deps, &n_deps));
+#endif
+        if (st != cudaStreamCaptureStatusActive || n_deps != 1)
             throw std::runtime_error("[cuda_mpc] could not record a parameter node of the solver graph");
-        add_param_node(deps[0], arity(kfn), arg, kind);
+        return deps[0];
+    }
+
+    // Remember the node just captured on stream_ as taking parameters of kind at argument arg
+    template <typename... A>
+    void note_param_node(void (*kfn)(A...), ParamKind kind, int arg) {
+        if (arg < 0) throw std::runtime_error("[cuda_mpc] could not record a parameter node of the solver graph");
+        add_param_node(last_captured_node(), arity(kfn), arg, kind);
     }
 
     void add_param_node(cudaGraphNode_t node, int n_args, int arg, ParamKind kind) {
@@ -1191,15 +1203,9 @@ private:
             CUDA_MPC_CHECK(cudaLaunchCooperativeKernel(
                 admm_kfn, admm_blocks_, threads_per_block, kernelArgs, admm_smem, stream_
             ));
-            {   // kernelArgs lists every argument of the ADMM kernel; constraint_params_ is the 4th
-                cudaStreamCaptureStatus st;
-                const cudaGraphNode_t* deps = nullptr;
-                size_t n_deps = 0;
-                CUDA_MPC_CHECK(cudaStreamGetCaptureInfo(stream_, &st, nullptr, nullptr, &deps, &n_deps));
-                if (st != cudaStreamCaptureStatusActive || n_deps != 1)
-                    throw std::runtime_error("[cuda_mpc] could not record a parameter node of the solver graph");
-                add_param_node(deps[0], (int)(sizeof(kernelArgs) / sizeof(kernelArgs[0])), 3, ParamKind::ConstraintParams);
-            }
+            // kernelArgs lists every argument of the ADMM kernel; constraint_params_ is the 4th
+            add_param_node(last_captured_node(), (int)(sizeof(kernelArgs) / sizeof(kernelArgs[0])), 3,
+                           ParamKind::ConstraintParams);
         }
     }
 

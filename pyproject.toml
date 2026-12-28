@@ -1,0 +1,47 @@
+[build-system]
+requires = ["setuptools>=61.0"]
+build-backend = "setuptools.build_meta"
+
+[project]
+name = "cuda-mpc"
+version = "1.0.0"
+description = "GPU-native solver for nonlinear model predictive control: header-only CUDA library with Python bindings"
+readme = "README.md"
+requires-python = ">=3.8"
+authors = [{ name = "Babak Akbari" }, { name = "Melissa Greeff" }]
+license = { text = "MIT" }
+keywords = ["model predictive control", "MPC", "optimal control", "trajectory optimization", "ADMM", "CUDA", "GPU", "robotics"]
+classifiers = [
+    "Environment :: GPU :: NVIDIA CUDA",
+    "Intended Audience :: Science/Research",
+    "Operating System :: POSIX :: Linux",
+    "Programming Language :: C++",
+    "Programming Language :: Python :: 3",
+    "Topic :: Scientific/Engineering",
+]
+dependencies = ["numpy>=1.19"]
+
+[project.urls]
+Homepage = "https://github.com/Robora-Lab/CUDA-MPC"
+Paper = "https://arxiv.org/abs/2608.03051"
+
+# The wheel carries the C++ headers of include/ next to the Python code: solvers are compiled from
+# them on the user's machine, for the GPU found there
+[tool.setuptools]
+packages = [
+    "cuda_mpc",
+    "cuda_mpc.include.cuda_mpc",
+    "cuda_mpc.include.cuda_mpc.constraints",
+    "cuda_mpc.include.cuda_mpc.kernels",
+]
+
+[tool.setuptools.package-dir]
+"cuda_mpc" = "python/cuda_mpc"
+"cuda_mpc.include.cuda_mpc" = "include/cuda_mpc"
+
+[tool.setuptools.package-data]
+"*" = ["*.cuh"]
+
+# Keep Python build files out of build/, which CMake uses
+[tool.distutils.build]
+build_base = "build-python"

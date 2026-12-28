@@ -7,7 +7,7 @@
 
 ### A GPU-Native Solver for Model Predictive Control
 
-![CUDA](https://img.shields.io/badge/CUDA-11.8%2B%20%7C%2012.x-76B900?logo=nvidia&logoColor=white)
+![CUDA](https://img.shields.io/badge/CUDA-11.8%2B%20%7C%2012.x%20%7C%2013.x-76B900?logo=nvidia&logoColor=white)
 ![C++17](https://img.shields.io/badge/C%2B%2B-17-00599C?logo=cplusplus&logoColor=white)
 ![Python](https://img.shields.io/badge/Python-3.8%2B-3776AB?logo=python&logoColor=white)
 ![Header-Only](https://img.shields.io/badge/Library-Header--Only-blue)
@@ -125,7 +125,7 @@ You need an NVIDIA GPU (compute capability 7.0+), CUDA Toolkit 11.8+, CMake 3.18
 ```bash
 git clone https://github.com/Robora-Lab/CUDA-MPC.git cuda_mpc && cd cuda_mpc
 cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=native && cmake --build build -j   # C++ examples
-pip install -e python                                                              # Python package
+pip install -e .                                                                   # Python package
 ```
 
 ### Python
