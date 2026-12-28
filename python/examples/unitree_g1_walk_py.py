@@ -15,10 +15,10 @@ Problem:     a full 7-link, 9-DOF sagittal-plane Unitree G1 humanoid (35 kg, 1.2
              50 N m and 4 separate contact points: left heel, left toe, right heel, right toe)
              starts standing upright flat-footed at rest in static double-support and accelerates
              into relaxed, alternating, heel-strike bipedal walking (vx target 0.92 m/s) across
-             ~5.8 m of flat ground.
+             ~6.1 m of flat ground.
              No reference trajectory, no footstep planner, no gait clock, no phase schedule, and
-             no warm-start trajectory seed (initial_guess="hold_state"): alternating ~0.5 m steps,
-             ~10 cm swing clearance, heel-strike and toe-off all emerge from a single constant
+             no warm-start trajectory seed (initial_guess="hold_state"): alternating ~0.4 m steps,
+             ~7 cm swing clearance, heel-strike and toe-off all emerge from a single constant
              velocity and posture target, 4-point Coulomb complementarity, smooth velocity-dependent
              ankle clearance, time-invariant virtual-leg anti-symmetry, and a constant cost on heel
              height (without it the solver tends to walk on tiptoe).
@@ -37,7 +37,7 @@ Model:       exact 7-link, 9-DOF floating-base multi-body Euler-Lagrange dynamic
                cp/cm:       Coulomb friction cone margins; vn_*: normal velocities.
 Cost:        left-right symmetric, time-invariant stage & terminal cost tracking a single constant
              relaxed walking velocity (vx = 0.92 m/s, slight forward lean, hip height
-             zh = 0.586 m), heel height, contact-force regularization, and smooth torque cost.
+             zh = 0.596 m), heel height, contact-force regularization, and smooth torque cost.
 Constraints: Box:                 pelvis height, pitch, joint angle, velocity and torque limits
              NonlinearEquality:   4 contact heights, tangential & normal velocities (12 rows, analytic J)
              AffineEquality:      Coulomb friction cones at all 4 heel/toe contacts (8 rows)
@@ -94,12 +94,12 @@ F_SCALE = M_TOT * G                                 # 1 force unit = 1 bodyweigh
 FN_MAX_BW = 4.0                                     # max normal force per contact point (in BW)
 
 V_CMD = 0.92                                        # relaxed walking speed target (m/s), Froude number ~0.13
-Z_NOM = 0.586                                       # pelvis height target (m, leg length 0.65 m)
-TH_LEAN = -0.037                                    # slight forward torso lean reference (-2.1 deg)
-H_CLR = 0.105                                       # smooth swing ankle clearance ceiling at peak swing speed (m)
-V0_CLR = 0.95                                       # quartic ankle speed threshold (m/s, <2 mm at touchdown)
+Z_NOM = 0.596                                       # pelvis height target (m, leg length 0.65 m)
+TH_LEAN = -0.042                                    # slight forward torso lean reference (-2.4 deg)
+H_CLR = 0.07                                        # smooth swing ankle clearance ceiling at peak swing speed (m)
+V0_CLR = 0.6                                        # quartic ankle speed threshold (m/s): low, so a foot lifts, not drags
 EPS_VLEG = 0.25                                     # virtual-leg anti-symmetry band |alpha_L + alpha_R| (rad)
-RHO_SCALE = 0.9                                     # global factor on the ADMM metric weights below
+RHO_SCALE = 0.63                                    # global factor on the ADMM metric weights below
 
 NX, NU, NU_CTRL = 18, 38, 14
 
@@ -720,14 +720,14 @@ def run_unitree_g1_walk(steps: int = 360, N: int = 60, dt: float = 0.020,
     tu = TAU_LIM / TAU_SCALE
     # 100% left-right symmetric, time-invariant cost tracking a relaxed walk at V_CMD
     Q = (
-        [0.0, 320.0, 170.0, 1.37, 0.25, 0.5, 1.37, 0.25, 0.5,
-         115.0, 130.0, 14.0, 0.39, 0.05, 0.03, 0.39, 0.05, 0.03]
+        [0.0, 390.0, 170.0, 1.6, 0.25, 0.5, 1.6, 0.25, 0.5,
+         106.0, 130.0, 14.0, 0.39, 0.05, 0.06, 0.39, 0.05, 0.06]
         # Costlier toe than heel load, and a cost on heel height: heel-strike walking, not tiptoe
-        + [1.2] * 6 + [2.8, 0.05, 12.0, 0.05] * 2 + [1000.0, 0.0] * 2 + [0.0] * 20
+        + [1.2, 1.2, 2.2] * 2 + [2.6, 0.05, 8.0, 0.05] * 2 + [1000.0, 0.0] * 2 + [0.0] * 20
     )
     Q_terminal = [2.0 * q if i < NX else q for i, q in enumerate(Q)]
     x_min = (
-        [-big, 0.507, -0.35] + list(Q_MIN_WALK)
+        [-big, 0.512, -0.35] + list(Q_MIN_WALK)
         + [-3.5, -3.5, -8.0] + [-14.0] * 6
         + [-tu[0], -tu[1], -tu[2], -tu[3], -tu[4], -tu[5]]
         + [0.0, -FN_MAX_BW] * 4 + [0.0] * 20 + [-big] * 4
@@ -742,12 +742,12 @@ def run_unitree_g1_walk(steps: int = 360, N: int = 60, dt: float = 0.020,
     rho_x = [600.0, 600.0, 600.0, 350.0, 220.0, 100.0, 350.0, 220.0, 100.0,
              120.0, 120.0,  90.0,  35.0,  18.0,   6.0,  35.0,  18.0,   6.0]
     rho_u = (
-        [15.0, 15.0, 12.0, 15.0, 15.0, 12.0]
-        + [30.0] * 8 + [600.0] * 4 + [40.0] * 8 + [25.0] * 8 + [40.0] * 4
+        [16.7] * 6
+        + [30.0] * 8 + [600.0] * 4 + [22.0] * 8 + [25.0] * 8 + [40.0] * 4
     )
     rho_x = [RHO_SCALE * r for r in rho_x]
     rho_u = [RHO_SCALE * r for r in rho_u]
-    Wdu = [0.26] * 6 + [0.06] * 8 + [0.0] * 24
+    Wdu = [0.4] * 6 + [0.09] * 8 + [0.0] * 24
 
     solver.set_cost_and_bounds(
         Q=Q, Q_terminal=Q_terminal, x_min=x_min, x_max=x_max,
