@@ -13,7 +13,7 @@
 ![Header-Only](https://img.shields.io/badge/Library-Header--Only-blue)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-brightgreen)
 [![arXiv](https://img.shields.io/badge/arXiv-2608.03051-b31b1b?logo=arxiv&logoColor=white)](https://arxiv.org/abs/2608.03051)
-![License](https://img.shields.io/badge/License-MIT%20%2B%20Citation-yellow)
+[![License](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
 
 </div>
 
@@ -357,7 +357,7 @@ media/                 Example GIFs
 
 ## Citation
 
-CUDA MPC is described in the following paper. Any publication, preprint, thesis, report, or other public work that uses this software, a modified version of it, or results obtained with it **must cite** it (condition 2 of the [LICENSE](LICENSE)):
+CUDA MPC is described in the following paper. If you use this software or build on it in your research, please cite it:
 
 > B. Akbari and M. Greeff, "CUDA MPC: A GPU-Native Solver for Model Predictive Control," *arXiv preprint arXiv:2608.03051*, 2026.
 
@@ -377,4 +377,4 @@ GitHub's **"Cite this repository"** button (from [`CITATION.cff`](CITATION.cff))
 
 ## License
 
-MIT License with a citation requirement — see [LICENSE](LICENSE). You may use, modify, and redistribute the software freely (including commercially), provided the copyright notice is kept and any public work that uses it cites the paper above.
+MIT License, see [LICENSE](LICENSE).

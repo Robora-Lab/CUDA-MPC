@@ -1,9 +1,9 @@
 // CUDA MPC: A GPU-Native Solver for Model Predictive Control
 // https://github.com/Robora-Lab/CUDA-MPC
 // Copyright (c) 2026 Babak Akbari and Melissa Greeff
-// Licensed under the MIT License with Citation Requirement (see LICENSE). Any public work that uses
-// this code must cite: B. Akbari and M. Greeff, "CUDA MPC: A GPU-Native Solver for Model Predictive
-// Control," arXiv:2608.03051, 2026.
+// Licensed under the MIT License (see LICENSE). If you use this code in your research, please cite:
+// B. Akbari and M. Greeff, "CUDA MPC: A GPU-Native Solver for Model Predictive Control,"
+// arXiv:2608.03051, 2026.
 //
 // Automatic slack / dual placement (MPCSolver with Constraint::AUX > 0) against the same problem with
 // the slacks / duals written into the model by hand. Each pair must agree bit for bit, through several

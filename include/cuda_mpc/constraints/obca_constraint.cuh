@@ -1,9 +1,9 @@
 // CUDA MPC: A GPU-Native Solver for Model Predictive Control
 // https://github.com/Robora-Lab/CUDA-MPC
 // Copyright (c) 2026 Babak Akbari and Melissa Greeff
-// Licensed under the MIT License with Citation Requirement (see LICENSE). Any public work that uses
-// this code must cite: B. Akbari and M. Greeff, "CUDA MPC: A GPU-Native Solver for Model Predictive
-// Control," arXiv:2608.03051, 2026.
+// Licensed under the MIT License (see LICENSE). If you use this code in your research, please cite:
+// B. Akbari and M. Greeff, "CUDA MPC: A GPU-Native Solver for Model Predictive Control,"
+// arXiv:2608.03051, 2026.
 //
 // OBCAConstraint: optimization-based collision avoidance between a rectangular vehicle (or several
 // bodies of one model) and rectangular obstacles, through dual multipliers the solver places itself.

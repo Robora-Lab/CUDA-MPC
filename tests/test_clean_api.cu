@@ -1,9 +1,9 @@
 // CUDA MPC: A GPU-Native Solver for Model Predictive Control
 // https://github.com/Robora-Lab/CUDA-MPC
 // Copyright (c) 2026 Babak Akbari and Melissa Greeff
-// Licensed under the MIT License with Citation Requirement (see LICENSE). Any public work that uses
-// this code must cite: B. Akbari and M. Greeff, "CUDA MPC: A GPU-Native Solver for Model Predictive
-// Control," arXiv:2608.03051, 2026.
+// Licensed under the MIT License (see LICENSE). If you use this code in your research, please cite:
+// B. Akbari and M. Greeff, "CUDA MPC: A GPU-Native Solver for Model Predictive Control,"
+// arXiv:2608.03051, 2026.
 //
 // Tests: the state/input API (set_cost, the box's bounds as its parameters, set_reference with x_ref / u_ref, the per-node
 // setters with separate state and input arrays, rho and scaling in SolverOptions) gives results

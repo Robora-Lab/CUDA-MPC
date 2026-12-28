@@ -1,5 +1,5 @@
 cff-version: 1.2.0
-message: "If you use this software, you must cite the paper below (see LICENSE)."
+message: "If you use this software, please cite the paper below."
 title: "cuda_mpc"
 type: software
 authors:
@@ -8,6 +8,7 @@ authors:
   - family-names: Greeff
     given-names: Melissa
 repository-code: "https://github.com/Robora-Lab/CUDA-MPC"
+license: MIT
 license-url: "https://github.com/Robora-Lab/CUDA-MPC/blob/main/LICENSE"
 preferred-citation:
   type: article
