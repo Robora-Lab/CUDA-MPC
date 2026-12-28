@@ -120,7 +120,15 @@ Closed-loop simulations from [`examples/`](examples/) (C++) and [`python/example
 
 ### Install
 
-You need an NVIDIA GPU (compute capability 7.0+), CUDA Toolkit 11.8+, CMake 3.18+ and a C++17 compiler. The Python bindings also need Python 3.8+, `numpy` and `nvcc` on `PATH`.
+You need an NVIDIA GPU (compute capability 7.0+), CUDA Toolkit 11.8+ and a C++17 compiler. The Python package also needs Python 3.8+ and `nvcc` on `PATH`:
+
+```bash
+pip install cuda-mpc
+```
+
+Solvers are compiled for your GPU on first use, then cached.
+
+For the examples, the C++ library or development, clone the repository (the C++ build needs CMake 3.18+):
 
 ```bash
 git clone https://github.com/Robora-Lab/CUDA-MPC.git cuda_mpc && cd cuda_mpc
