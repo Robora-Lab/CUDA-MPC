@@ -43,7 +43,7 @@ Closed-loop simulations from [`examples/`](examples/) (C++) and [`python/example
   <tr>
     <td align="center" width="50%">
       <strong>Unitree G1 Humanoid Walking, 9-DOF (Python)</strong><br/>
-      <sub><code>N = 60</code> · <code>NX_BAR = 56</code> · <code>Box + NonlinearEq + AffineEq + 12×Complementarity + 4×VanishingQuadratic + NonlinearIneq + LinearIneq</code> · <strong>56 Hz</strong></sub><br/><br/>
+      <sub><code>N = 60</code> · <code>NX_BAR = 56</code> · <code>Box + NonlinearEq + AffineEq + 12×Complementarity + 4×VanishingQuadratic + NonlinearIneq + LinearIneq</code> · <strong>51 Hz</strong></sub><br/><br/>
       <img src="media/unitree_g1_walk_py.gif" alt="Unitree G1 9-DOF Contact-Implicit Walking CUDA MPC" width="100%" />
     </td>
     <td align="center" width="50%">
@@ -312,7 +312,7 @@ Solve time is the CPU wall-clock time of the full synchronous `solver.solve(x, u
 | [`unitree_g1_flip_py`](python/examples/unitree_g1_flip_py.py) | Python | 90 | 34 | `Box + NonlinearEq (heel/toe contact, clearances, uprightness) + AffineEq (friction cone) + 6×Complementarity (contact/stick/slide) + 4×VanishingQuadratic (inelastic/upright)` | 1.075 ms | **930 Hz** | Full 6-DOF Unitree G1 humanoid standing backflip (+360°): lands flat on both heel and toe `14 mm` from the target mark at `x = −0.40 m` (pitch error `2.84°`, peak foot height `1.02 m`, min head height `0.21 m`); crouch, launch, tuck and landing are not scheduled, and every solve, the first included, uses the same problem and settings |
 | [`truck_parking`](examples/truck_parking/) | C++ | 600 | 43 | `Box + 2×OBCA (2 Obstacles)` | 1.745 ms | **573 Hz** | Pulls forward, then reverses into a 3 m bay tilted 15°, truck and trailer clear by `0.201 m` |
 | [`swarm`](examples/swarm/) | C++ | 100 | 195 | `Box + SwarmCollision (45 Pairs)` | 5.038 ms | **199 Hz** | 10-agent swap (`goal_err = 0.001 m`, `min_sep = 1.589 m`) |
-| [`unitree_g1_walk_py`](python/examples/unitree_g1_walk_py.py) | Python | 60 | 56 | `Box + NonlinearEq (4 heel/toe contacts) + AffineEq (4 friction cones) + 12×Complementarity (contact/stick/slide) + 4×VanishingQuadratic (inelastic) + NonlinearIneq (ankle clearance) + LinearIneq (virtual-leg symmetry)` | 18.018 ms | **56 Hz** | Full 7-link, 9-DOF Unitree G1 humanoid (separate left/right hips, knees, ankles & heel/toe contacts) starts flat-footed from rest and walks `6.12 m` at a relaxed pace (`avg_vx = 0.87 m/s`, max pitch `5.55°`) with alternating heel-strike steps (`0.07 m` median swing sole clearance, `6%` of stance on the toe alone); no gait clock, phase schedule, footstep plan, or reference trajectory, and every solve, the first included, uses the same problem and `hold_state` initial guess |
+| [`unitree_g1_walk_py`](python/examples/unitree_g1_walk_py.py) | Python | 60 | 56 | `Box + NonlinearEq (4 heel/toe contacts) + AffineEq (4 friction cones) + 12×Complementarity (contact/stick/slide) + 4×VanishingQuadratic (inelastic) + NonlinearIneq (ankle clearance) + LinearIneq (virtual-leg symmetry)` | 19.646 ms | **51 Hz** | Full 7-link, 9-DOF Unitree G1 humanoid (separate left/right hips, knees, ankles & heel/toe contacts) starts flat-footed from rest and walks `5.98 m` at a relaxed pace (`avg_vx = 0.85 m/s`, max pitch `7.66°`) with alternating heel-to-toe steps (`0.07 m` median swing sole clearance, `13%` of stance on the toe alone); no gait clock, phase schedule, footstep plan, or reference trajectory, and every solve, the first included, uses the same problem and `hold_state` initial guess |
 
 ---
 
