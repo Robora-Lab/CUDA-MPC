@@ -112,7 +112,7 @@ if(CUDA_MPC_BUILD_TESTS)
         add_test(NAME python_errors
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_python_errors.py)
         foreach(PYEX rocket_landing_py orbital_docking_py parallel_parking_py reverse_parking_rotated_py drift_parking_py
-                quad_flip_circle_py)
+                quad_flip_circle_py unitree_g1_walk_py)
             add_test(NAME python_example_${PYEX}
                      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/python/examples/${PYEX}.py)
         endforeach()

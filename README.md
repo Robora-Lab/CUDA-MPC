@@ -35,6 +35,18 @@ Closed-loop simulations from [`examples/`](examples/) (C++) and [`python/example
       <img src="media/unitree_g1_backflip_py.gif" alt="Unitree G1 Humanoid Standing Backflip Contact CUDA MPC" width="100%" />
     </td>
     <td align="center" width="50%">
+      <strong>Unitree G1 Humanoid Standing Frontflip (−360°) (Python)</strong><br/>
+      <sub><code>N = 90</code> · <code>NX_BAR = 34</code> · <code>Box + NonlinearEq + AffineEq + 6×Complementarity + 4×VanishingQuadratic</code> · <strong>1,290 Hz</strong></sub><br/><br/>
+      <img src="media/unitree_g1_frontflip_py.gif" alt="Unitree G1 Humanoid Standing Frontflip Contact CUDA MPC" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
+      <strong>Unitree G1 Humanoid Walking, 9-DOF (Python)</strong><br/>
+      <sub><code>N = 60</code> · <code>NX_BAR = 56</code> · <code>Box + NonlinearEq + AffineEq + 12×Complementarity + 4×VanishingQuadratic + NonlinearIneq + LinearIneq</code> · <strong>56 Hz</strong></sub><br/><br/>
+      <img src="media/unitree_g1_walk_py.gif" alt="Unitree G1 9-DOF Contact-Implicit Walking CUDA MPC" width="100%" />
+    </td>
+    <td align="center" width="50%">
       <strong>3D Quadrotor Vertical Loop at 1.5 g (Python)</strong><br/>
       <sub><code>N = 100</code> · <code>NX_BAR = 17</code> · <code>Box</code> · <strong>2,378 Hz</strong></sub><br/><br/>
       <img src="media/quad_flip_circle_py.gif" alt="3D Quadrotor Circle with Flips CUDA MPC" width="100%" />
@@ -300,6 +312,7 @@ Solve time is the CPU wall-clock time of the full synchronous `solver.solve(x, u
 | [`unitree_g1_flip_py`](python/examples/unitree_g1_flip_py.py) | Python | 90 | 34 | `Box + NonlinearEq (heel/toe contact, clearances, uprightness) + AffineEq (friction cone) + 6×Complementarity (contact/stick/slide) + 4×VanishingQuadratic (inelastic/upright)` | 1.075 ms | **930 Hz** | Full 6-DOF Unitree G1 humanoid standing backflip (+360°): lands flat on both heel and toe `14 mm` from the target mark at `x = −0.40 m` (pitch error `2.84°`, peak foot height `1.02 m`, min head height `0.21 m`); crouch, launch, tuck and landing are not scheduled, and every solve, the first included, uses the same problem and settings |
 | [`truck_parking`](examples/truck_parking/) | C++ | 600 | 43 | `Box + 2×OBCA (2 Obstacles)` | 1.745 ms | **573 Hz** | Pulls forward, then reverses into a 3 m bay tilted 15°, truck and trailer clear by `0.201 m` |
 | [`swarm`](examples/swarm/) | C++ | 100 | 195 | `Box + SwarmCollision (45 Pairs)` | 5.038 ms | **199 Hz** | 10-agent swap (`goal_err = 0.001 m`, `min_sep = 1.589 m`) |
+| [`unitree_g1_walk_py`](python/examples/unitree_g1_walk_py.py) | Python | 60 | 56 | `Box + NonlinearEq (4 heel/toe contacts) + AffineEq (4 friction cones) + 12×Complementarity (contact/stick/slide) + 4×VanishingQuadratic (inelastic) + NonlinearIneq (ankle clearance) + LinearIneq (virtual-leg symmetry)` | 18.018 ms | **56 Hz** | Full 7-link, 9-DOF Unitree G1 humanoid (separate left/right hips, knees, ankles & heel/toe contacts) starts flat-footed from rest and walks `5.79 m` at a relaxed pace (`avg_vx = 0.82 m/s`, max pitch `7.66°`) with alternating heel-strike steps (`0.10 m` median swing sole clearance, `10%` of stance on the toe alone); no gait clock, phase schedule, footstep plan, or reference trajectory, and every solve, the first included, uses the same problem and `hold_state` initial guess |
 
 ---
 
@@ -307,7 +320,7 @@ Solve time is the CPU wall-clock time of the full synchronous `solver.solve(x, u
 
 ```bash
 ./build/examples/example_rocket --config examples/rocket/config.yaml --log-dir logs/rocket   # any of the 8 C++ examples
-python3 python/examples/orbital_docking_py.py --gif media/orbital_docking_py.gif           # any of the 7 Python examples
+python3 python/examples/orbital_docking_py.py --gif media/orbital_docking_py.gif           # any of the 8 Python examples
 python3 tests/run_all_tests.py                                                              # build and run the whole test suite on the GPU
 python3 scripts/generate_gifs.py                                                            # re-render the 8 C++ GIFs into media/
 ```
@@ -333,7 +346,7 @@ include/cuda_mpc/      Header-only library: solver.cuh (MPCSolver), common.cuh (
   constraints/         box, composite (cones, balls, linear), nonlinear, complementarity, OBCA and swarm constraints
   kernels/             linearization, trajectory and fused ADMM kernels
 python/cuda_mpc/       Python package: ModelSpec, constraint specs, cached nvcc compiler
-python/examples/       7 Python examples
+python/examples/       8 Python examples
 examples/              8 C++ examples (main.cu, config.yaml, animate.py) and shared helpers
 docs/constraints.md    Every constraint parameter, per-node values and masks
 tests/                 C++ and Python tests; run_all_tests.py runs them all
