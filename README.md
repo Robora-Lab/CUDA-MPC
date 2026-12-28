@@ -12,6 +12,7 @@
 ![Python](https://img.shields.io/badge/Python-3.8%2B-3776AB?logo=python&logoColor=white)
 ![Header-Only](https://img.shields.io/badge/Library-Header--Only-blue)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-brightgreen)
+[![PyPI](https://img.shields.io/pypi/v/cuda-mpc?logo=pypi&logoColor=white)](https://pypi.org/project/cuda-mpc/)
 [![arXiv](https://img.shields.io/badge/arXiv-2608.03051-b31b1b?logo=arxiv&logoColor=white)](https://arxiv.org/abs/2608.03051)
 [![License](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
 
