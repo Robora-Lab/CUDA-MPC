@@ -877,6 +877,15 @@ def _boot_poly(p_ank, p_heel, p_toe, th3):
     ])
 
 
+def _hand_poly(p_wrist, p_hand, r):
+    """Forearm end and a round hand of radius r centered at p_hand."""
+    d = p_hand - p_wrist
+    a = np.arctan2(d[1], d[0]) + np.linspace(-0.6 * np.pi, 0.6 * np.pi, 15)
+    n = np.array([-d[1], d[0]]) / np.hypot(d[0], d[1])
+    arc = p_hand + r * np.column_stack([np.cos(a), np.sin(a)])
+    return np.vstack([p_wrist - 0.6 * r * n, arc, p_wrist + 0.6 * r * n])
+
+
 def _g1_visual_parts(kin):
     """Build detailed side-profile 9-DOF Unitree G1 geometry matching unitree_g1_flip_py.py."""
     th0 = kin["th0"]
@@ -920,12 +929,12 @@ def _g1_visual_parts(kin):
 
     # Sculpted tucked humanoid arms (rigidly attached to torso frame — honest to lumped upper body)
     p_shld = tw(-0.004, 0.352)
-    p_elb  = tw(-0.058, 0.188)
-    p_wrst = tw( 0.036, 0.112)
-    p_hand = tw( 0.072, 0.088)
+    p_elb  = tw(-0.052, 0.184)
+    p_hand = tw( 0.180, 0.104)
+    p_wrst = p_elb + 0.80 * (p_hand - p_elb)
     uarm_poly = _tapered_link(p_shld, p_elb, 0.028, 0.022)
     farm_poly = _tapered_link(p_elb, p_wrst, 0.021, 0.016)
-    hand_poly = _tapered_link(p_wrst, p_hand, 0.015, 0.011)
+    hand_poly = _hand_poly(p_wrst, p_hand, 0.030)
 
     # Far (Left) leg — gunmetal slate silhouette behind pelvis, matching unitree_g1_flip_py.py
     thigh_L = _tapered_link(hip, kin["kL"], 0.042, 0.028)
@@ -1070,7 +1079,7 @@ def render_gif(gif_path, times, states, torques, forces, horizons, freqs, N, sho
     # 4. Foreground (near) sculpted arm + hand
     uarm_p   = Polygon(z_dummy, closed=True, facecolor="#cbd5e1", edgecolor="#1e293b", lw=1.4, zorder=5.8)
     farm_p   = Polygon(z_dummy, closed=True, facecolor="#94a3b8", edgecolor="#1e293b", lw=1.3, zorder=5.9)
-    hand_p   = Polygon(z_dummy, closed=True, facecolor="#1e293b", edgecolor="#0f172a", lw=1.1, zorder=6.0)
+    hand_p   = Polygon(z_dummy, closed=True, facecolor="#475569", edgecolor="#0f172a", lw=1.1, zorder=6.0)
 
     # 5. Four filled GRF arrows (blue = Left heel/toe, crimson = Right heel/toe)
     grf_ps = [
