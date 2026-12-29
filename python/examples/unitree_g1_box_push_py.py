@@ -23,7 +23,8 @@ Cost:        quadratic, around the constant target: box position, robot bent beh
              face, zero speeds; heel and toe height, torques, forces and their rates.
 Constraints: Box:                 joint, torque, force and speed limits (box speed <= 0.5 m/s)
              NonlinearEquality:   contact gaps and speeds of the feet and hands (analytic Jacobian)
-             AffineEquality:      friction cones, box slip
+             AffineEquality:      hand and box friction cones, box slip
+             SecondOrderCone:     foot friction cones (|ft| <= mu * fn)
              Complementarity:     gap - normal force (heels, toes, hands), slip - cone margin (hands, box)
              VanishingQuadratic:  loaded feet stick to the floor, and touch-down is gentle (feet and hands)
              NonlinearInequality: the box does not tip, hands stay on its face, knees and toes stay out of it;
@@ -31,7 +32,7 @@ Constraints: Box:                 joint, torque, force and speed limits (box spe
              LinearInequality:    hips stay between the two feet (as in unitree_g1_walk_py.py)
 Plant:       an independent rigid-body simulator (Moreau time stepping, 40 substeps per control step) in which
              the box can also lift and tip. It gets only the 8 joint torques.
-MPC:         identical settings on every step: N = 60, dt = 20 ms (1.2 s horizon), up to 3 SQP x 100 ADMM per
+MPC:         identical settings on every step: N = 60, dt = 20 ms (1.2 s horizon), up to 5 SQP x 150 ADMM per
              solve with full warm start.
 
 Usage:
@@ -95,7 +96,7 @@ X_GOAL_ANK = 0.11                                   # goal ankle position ahead 
 H_CLR, V0_CLR = 0.07, 0.6                           # swing ankle clearance (m) and the speed it sets in at (m/s)
 EPS_VLEG = 0.3                                      # largest |left + right hip-to-ankle angle| (rad): hips between the feet
 
-NX, NU, NU_CTRL = 24, 49, 19
+NX, NU, NU_CTRL = 24, 41, 19
 
 # ---------------- CUDA device model: exact Euler-Lagrange dynamics of the robot, and the box ----------------
 
@@ -304,7 +305,7 @@ CONTACT = f"""
 
             g[c]     = u[19 + c] - z_c;
             g[4 + c] = u[23 + c] - vx_c;
-            g[8 + c] = u[35 + c] - vz_c;
+            g[8 + c] = u[27 + c] - vz_c;
         }}
     }}
 
@@ -313,9 +314,9 @@ CONTACT = f"""
     const float th4 = th0 + x[9], th5 = th4 + x[10];
     const float w4 = w0 + x[21], w5 = w4 + x[22];
     const float s0 = sinf(th0), c0 = cosf(th0), s4 = sinf(th4), c4 = cosf(th4), s5 = sinf(th5), c5 = cosf(th5);
-    g[12] = u[39] - (x[11] - {W_BOX / 2 + R_HAND}f - x[0] + LS*s0 - L4*s4 - L5*s5);
-    g[13] = u[40] - u[41] - (x[13] - LS*s0*w0 + L4*s4*w4 + L5*s5*w5);
-    g[14] = u[44] - (x[23] - x[12] + LS*c0*w0 - L4*c4*w4 - L5*c5*w5);
+    g[12] = u[31] - (x[11] - {W_BOX / 2 + R_HAND}f - x[0] + LS*s0 - L4*s4 - L5*s5);
+    g[13] = u[32] - u[33] - (x[13] - LS*s0*w0 + L4*s4*w4 + L5*s5*w5);
+    g[14] = u[36] - (x[23] - x[12] + LS*c0*w0 - L4*c4*w4 - L5*c5*w5);
 """
 
 CONTACT_JACOBIAN = f"""
@@ -375,7 +376,7 @@ CONTACT_JACOBIAN = f"""
             Jvz[iw1] = -(L1*s1 + L2*s2 + dz3);
             Jvz[iw2] = -(L2*s2 + dz3);
             Jvz[iw3] = -dz3;
-            Jvz[NX + 35 + c] = 1.f;
+            Jvz[NX + 27 + c] = 1.f;
         }}
     }}
 
@@ -387,19 +388,19 @@ CONTACT_JACOBIAN = f"""
     float* Jg = J + 12 * NX_BAR;
     Jg[0] = 1.f;  Jg[11] = -1.f;
     Jg[2]  = -LS*c0 + L4*c4 + L5*c5;  Jg[9] = L4*c4 + L5*c5;  Jg[10] = L5*c5;
-    Jg[NX + 39] = 1.f;
+    Jg[NX + 31] = 1.f;
 
     float* Jt = J + 13 * NX_BAR;
     Jt[2]  = LS*c0*w0 - L4*c4*w4 - L5*c5*w5;  Jt[9] = -L4*c4*w4 - L5*c5*w5;  Jt[10] = -L5*c5*w5;
     Jt[13] = -1.f;
     Jt[14] = LS*s0 - L4*s4 - L5*s5;  Jt[21] = -L4*s4 - L5*s5;  Jt[22] = -L5*s5;
-    Jt[NX + 40] = 1.f;  Jt[NX + 41] = -1.f;
+    Jt[NX + 32] = 1.f;  Jt[NX + 33] = -1.f;
 
     float* Jn = J + 14 * NX_BAR;
     Jn[2]  = LS*s0*w0 - L4*s4*w4 - L5*s5*w5;  Jn[9] = -L4*s4*w4 - L5*s5*w5;  Jn[10] = -L5*s5*w5;
     Jn[12] = 1.f;  Jn[23] = -1.f;
     Jn[14] = -LS*c0 + L4*c4 + L5*c5;  Jn[21] = L4*c4 + L5*c5;  Jn[22] = L5*c5;
-    Jn[NX + 44] = 1.f;
+    Jn[NX + 36] = 1.f;
 """
 
 # The box neither tips (the floor pressure stays well between its lower edges) nor meets the toes and knees, and
@@ -721,29 +722,27 @@ class Plant:
 
 # ---------------- contact-implicit MPC ----------------
 # Input entries: 0-7 joint torques, 8-15 foot forces (fn, ft), 16-17 hand force on the box (push, up), 18 floor
-# friction on the box, then the contact variables: foot gaps 19-22, sliding speeds 23-26, cone margins 27-34,
-# normal speeds 35-38; hand gap 39, slip 40-41, margins 42-43, closing speed 44; box slip 45-46, margins 47-48.
+# friction on the box, then the contact variables: foot gaps 19-22, sliding speeds 23-26, normal speeds 27-30;
+# hand gap 31, slip 32-33, margins 34-35, closing speed 36; box slip 37-38, margins 39-40.
 def contact_constraints():
-    C, d = np.zeros((13, NX + NU), np.float32), np.zeros(13, np.float32)
-    for c in range(4):
-        fn, ft, cp, cm = NX + 8 + 2 * c, NX + 9 + 2 * c, NX + 27 + 2 * c, NX + 28 + 2 * c
-        C[2 * c, [cp, fn, ft]] = [1.0, -MU, -1.0]
-        C[2 * c + 1, [cm, fn, ft]] = [1.0, -MU, 1.0]
-    C[8, [NX + 42, NX + 16, NX + 17]] = [1.0, -MU_HAND, 1.0]
-    C[9, [NX + 43, NX + 16, NX + 17]] = [1.0, -MU_HAND, -1.0]
-    C[10, [NX + 47, NX + 18, NX + 17]] = [1.0, -1.0, MU_BOX]     # floor load = weight - upward hand friction
-    C[11, [NX + 48, NX + 18, NX + 17]] = [1.0, 1.0, MU_BOX]
-    d[10:12] = MU_BOX * M_BOX * G / FH_SCALE
-    C[12, [NX + 45, NX + 46, 23]] = [1.0, -1.0, -1.0]            # box slip split = box speed
+    C, d = np.zeros((5, NX + NU), np.float32), np.zeros(5, np.float32)
+    C[0, [NX + 34, NX + 16, NX + 17]] = [1.0, -MU_HAND, 1.0]
+    C[1, [NX + 35, NX + 16, NX + 17]] = [1.0, -MU_HAND, -1.0]
+    C[2, [NX + 39, NX + 18, NX + 17]] = [1.0, -1.0, MU_BOX]      # floor load = weight - upward hand friction
+    C[3, [NX + 40, NX + 18, NX + 17]] = [1.0, 1.0, MU_BOX]
+    d[2:4] = MU_BOX * M_BOX * G / FH_SCALE
+    C[4, [NX + 37, NX + 38, 23]] = [1.0, -1.0, -1.0]             # box slip split = box speed
     cs = [cuda_mpc.Box(), cuda_mpc.NonlinearEquality(rows=15, g_body=CONTACT, jacobian_body=CONTACT_JACOBIAN),
           cuda_mpc.AffineEquality(C=C, d=d)]
     for c in range(4):
+        cs.append(cuda_mpc.SecondOrderCone(iz=NX + 8 + 2 * c, ix=[NX + 9 + 2 * c], slope=MU))
+    for c in range(4):
         cs.append(cuda_mpc.Complementarity(ia=NX + 19 + c, ib=NX + 8 + 2 * c))
-    for a, b in ((39, 16), (40, 42), (41, 43), (45, 47), (46, 48)):
+    for a, b in ((31, 16), (32, 34), (33, 35), (37, 39), (38, 40)):
         cs.append(cuda_mpc.Complementarity(ia=NX + a, ib=NX + b))
     for c in range(4):
-        cs.append(cuda_mpc.VanishingQuadratic(is_idx=NX + 8 + 2 * c, indices=[NX + 23 + c, NX + 35 + c], radius=0.05))
-    cs.append(cuda_mpc.VanishingQuadratic(is_idx=NX + 16, indices=[NX + 44], radius=0.05))
+        cs.append(cuda_mpc.VanishingQuadratic(is_idx=NX + 8 + 2 * c, indices=[NX + 23 + c, NX + 27 + c], radius=0.05))
+    cs.append(cuda_mpc.VanishingQuadratic(is_idx=NX + 16, indices=[NX + 36], radius=0.05))
     cs.append(cuda_mpc.NonlinearInequality(rows=7, g_body=BOX_LIMITS, jacobian_body=BOX_LIMITS_JACOBIAN))
     cs.append(cuda_mpc.NonlinearInequality(rows=2, g_body=ANKLE_CLEARANCE, jacobian_body=ANKLE_CLEARANCE_JACOBIAN))
     A_leg = np.zeros((2, NX + NU), np.float32)
@@ -753,7 +752,7 @@ def contact_constraints():
     return cs
 
 
-def make_solver(N=60, dt=0.020, sqp=3, admm=100, push=1.5, gap=0.15, sqp_tol=1e-2, verbose=True):
+def make_solver(N=60, dt=0.020, sqp=5, admm=150, push=1.5, gap=0.15, sqp_tol=1e-2, verbose=True):
     """The solver with its constant target, the standing start pose and input, and the box goal."""
     model = cuda_mpc.ModelSpec(name="PyUnitreeG1BoxPush", nx=NX, nu=NU, nu_ctrl=NU_CTRL, dynamics_body=DYNAMICS,
                                jacobian_body=None, exact_rk4_jacobian=True, use_preconditioning=False)
@@ -763,22 +762,22 @@ def make_solver(N=60, dt=0.020, sqp=3, admm=100, push=1.5, gap=0.15, sqp_tol=1e-
                        initial_guess="hold_state")
     big, tu = 1e7, list(TAU_LIM / TAU_SCALE)
     Q = ([24.0, 3600.0, 1500.0] + [1.9, 0.3, 0.58] * 2 + [2.0, 0.98] + [140.0]                # pose, box position
-         + [16.0, 110.0, 40.0] + [1.56, 0.2, 0.24] * 2 + [1.7, 0.86] + [6.7]                  # speeds, box speed
+         + [16.0, 110.0, 40.0] + [1.56, 0.2, 0.24] * 2 + [1.7, 0.86] + [11.0]                 # speeds, box speed
          + [2.1, 2.1, 3.9] * 2 + [1.6, 1.6] + [0.34, 0.05] * 4 + [1.6, 0.05, 0.05]            # torques and forces
-         + [290.0, 29.0] * 2 + [0.0] * 26)                                                    # heel and toe heights
+         + [290.0, 29.0] * 2 + [0.0] * 18)                                                    # heel and toe heights
     Q_terminal = [2.0 * q if i < NX else q for i, q in enumerate(Q)]
     x_min = ([-big, 0.35, -1.00] + list(Q_MIN) + [-big] + [-3.5, -3.5, -8.0] + [-14.0] * 8 + [-3.0]
              + [-t for t in tu] + [0.0, -FN_MAX_BW] * 4 + [0.0, -FH_MAX, -FH_MAX]
-             + [0.0] * 4 + [-big] * 4 + [0.0] * 8 + [-big] * 4 + [0.0] * 5 + [-big] + [0.0] * 4)
+             + [0.0] * 4 + [-big] * 8 + [0.0] * 5 + [-big] + [0.0] * 4)
     x_max = ([big, 0.645, 0.60] + list(Q_MAX) + [big] + [3.5, 3.5, 8.0] + [14.0] * 8 + [V_BOX_MAX]
-             + tu + [FN_MAX_BW] * 8 + [FH_MAX] * 3 + [big] * 30)
+             + tu + [FN_MAX_BW] * 8 + [FH_MAX] * 3 + [big] * 22)
     rho_x = ([2700.0] * 3 + [1800.0, 1000.0, 490.0] * 2 + [975.0, 585.0] + [260.0]
              + [440.0, 440.0, 340.0] + [26.0, 14.0, 4.5] * 2 + [6.5, 3.2] + [1800.0])
     rho_u = ([35.0] * 8 + [29.0] * 8 + [190.0, 190.0, 710.0]                                  # torques and forces
-             + [165.0] * 4 + [88.0] * 4 + [4.0] * 8 + [195.0] * 4                             # foot contact variables
-             + [480.0, 2.4, 2.4, 400.0, 400.0, 3.5] + [1100.0, 1100.0, 330.0, 330.0])        # hands, box
+             + [165.0] * 4 + [88.0] * 4 + [195.0] * 4                                         # foot contact variables
+             + [480.0, 2.4, 2.4, 400.0, 400.0, 3.5] + [1100.0, 1100.0, 330.0, 330.0])         # hands, box
     solver.set_cost_and_bounds(Q=Q, Q_terminal=Q_terminal, x_min=x_min, x_max=x_max, rho_x=rho_x, rho_u=rho_u,
-                               Wdu=[0.31] * 6 + [58.0] * 2 + [0.31] * 8 + [0.051] * 3 + [0.0] * 30, nominal_dt=dt)
+                               Wdu=[0.31] * 6 + [58.0] * 2 + [0.31] * 8 + [0.051] * 3 + [0.0] * 22, nominal_dt=dt)
     solver.set_constraint_params(constraints)
 
     q0, tau0, fn0 = compute_standing(gap)
@@ -790,8 +789,7 @@ def make_solver(N=60, dt=0.020, sqp=3, admm=100, push=1.5, gap=0.15, sqp_tol=1e-
     u_prev = np.zeros(NU)
     u_prev[:8] = tau0 / TAU_SCALE
     u_prev[8:16:2] = fn0 / F_SCALE
-    u_prev[27:35] = MU * np.repeat(u_prev[8:16:2], 2)
-    u_prev[47:49] = MU_BOX * M_BOX * G / FH_SCALE
+    u_prev[39:41] = MU_BOX * M_BOX * G / FH_SCALE
     return solver, q0, u_prev, target
 
 

@@ -409,9 +409,21 @@ __global__ void __launch_bounds__(1024, 1) fused_admm_kernel(
             }
         }
     }
-    auto my_copy_on = [&](int j) -> bool {
-        if constexpr (!MASK_ANY) return true;
-        else return ((my_copy_mask[j >> 5] >> (j & 31)) & 1u) != 0u;
+    // Iterate only consensus copies active for thread i (bitmask __ffs when masked, unrolled otherwise)
+    auto for_each_copy = [&](auto&& fn) {
+        if constexpr (MASK_ANY) {
+            #pragma unroll
+            for (int mw = 0; mw < COPY_WORDS; ++mw) {
+                unsigned m = my_copy_mask[mw];
+                while (m) {
+                    fn((mw << 5) + (__ffs(m) - 1));
+                    m &= m - 1u;
+                }
+            }
+        } else {
+            #pragma unroll
+            for (int j = 0; j < COPIES; ++j) fn(j);
+        }
     };
 
     __shared__ float s_warp_sums[32];
@@ -425,24 +437,13 @@ __global__ void __launch_bounds__(1024, 1) fused_admm_kernel(
         if constexpr (COPIES > 0) {
             if (active) {
                 const float zc = s_Z[curr_local_idx];
-                #pragma unroll
-                for (int j = 0; j < COPIES; ++j) {
-                    if constexpr (MASK_ANY) {
-                        if (my_copy_on(j)) {
-                            if constexpr (PerNode) {
-                                s_W[j * CW + curr_local_idx] = project_elem_at<Constraint>(j, i, k_global + 1, zc + s_Phi[j * CW + curr_local_idx], sv, cpk);
-                            } else {
-                                s_W[j * CW + curr_local_idx] = Constraint::project_elem(j, i, zc + s_Phi[j * CW + curr_local_idx], sv, cp);
-                            }
-                        }
+                for_each_copy([&](int j) {
+                    if constexpr (PerNode) {
+                        s_W[j * CW + curr_local_idx] = project_elem_at<Constraint>(j, i, k_global + 1, zc + s_Phi[j * CW + curr_local_idx], sv, cpk);
                     } else {
-                        if constexpr (PerNode) {
-                            s_W[j * CW + curr_local_idx] = project_elem_at<Constraint>(j, i, k_global + 1, zc + s_Phi[j * CW + curr_local_idx], sv, cpk);
-                        } else {
-                            s_W[j * CW + curr_local_idx] = Constraint::project_elem(j, i, zc + s_Phi[j * CW + curr_local_idx], sv, cp);
-                        }
+                        s_W[j * CW + curr_local_idx] = Constraint::project_elem(j, i, zc + s_Phi[j * CW + curr_local_idx], sv, cp);
                     }
-                }
+                });
             }
         }
 
@@ -578,28 +579,35 @@ __global__ void __launch_bounds__(1024, 1) fused_admm_kernel(
         float p_th = 0.0f, p_be = 0.0f, p_la = 0.0f, p_phi = 0.0f;
 
         if constexpr (COPIES > 0) {
-            // Warp-per-copy projection: assign each copy c_idx to a warp and stages kl to lanes so
-            // all stages of a constraint run in SIMT lockstep and distinct copies run on separate warps.
+            // Warp-per-copy projection: assign each copy c_idx to a warp. When a constraint supports
+            // warp-cooperative projection and N_L < w_lanes, split each warp into G-lane sub-warps per stage.
+            constexpr bool WARP_PROJ = detail::has_warp_project_of<Constraint>::value;
             const int wid       = tid >> 5;
             const int lane      = tid & 31;
             const int num_warps = (blockDim.x + 31) >> 5;
             const int w_lanes   = min(32, (int)blockDim.x - (wid << 5));
-            for (int c_idx = wid; c_idx < COPIES; c_idx += num_warps) {
-                for (int kl = lane; kl < N_L; kl += w_lanes) {
-                    const int kg = block_idx * N_L + kl;
-                    if (kg >= N) continue;
-                    if constexpr (UseMask) {
-                        const unsigned mk_kl = stage_mask ? stage_mask[kg + 1] : ~0u;
-                        if (!copy_on<Constraint, UseMask>(c_idx, mk_kl)) continue;
-                    }
-                    const float* cptr_kl = CACHE_CONS
-                        ? ((CONS_UNIFORM && !PerNode) ? s_Cons : (s_Cons + (size_t)kl * Constraint::DATA_SIZE))
-                        : ((CONS_UNIFORM && !PerNode) ? global_cons : (global_cons + (size_t)kg * Constraint::DATA_SIZE));
-                    if constexpr (PerNode) {
-                        const typename Constraint::Params& cpk_kl = stage_cp ? stage_cp[kg + 1] : cp;
-                        Constraint::project_stage(c_idx, s_W + c_idx * CW + kl * NX_BAR, cptr_kl, sv, cpk_kl);
-                    } else {
-                        Constraint::project_stage(c_idx, s_W + c_idx * CW + kl * NX_BAR, cptr_kl, sv, cp);
+            const detail::SubwarpGroup sw = WARP_PROJ
+                ? detail::SubwarpGroup::make(w_lanes, N_L, lane)
+                : detail::SubwarpGroup{1, w_lanes, lane, 0, 0u};
+            if (!WARP_PROJ || sw.group < sw.num_groups) {
+                for (int c_idx = wid; c_idx < COPIES; c_idx += num_warps) {
+                    for (int kl = sw.group; kl < N_L; kl += sw.num_groups) {
+                        const int kg = block_idx * N_L + kl;
+                        if (kg >= N) continue;
+                        if constexpr (UseMask) {
+                            const unsigned mk_kl = stage_mask ? stage_mask[kg + 1] : ~0u;
+                            if (!copy_on<Constraint, UseMask>(c_idx, mk_kl)) continue;
+                        }
+                        float* const w_kl = s_W + c_idx * CW + kl * NX_BAR;
+                        const float* cptr_kl = CACHE_CONS
+                            ? ((CONS_UNIFORM && !PerNode) ? s_Cons : (s_Cons + (size_t)kl * Constraint::DATA_SIZE))
+                            : ((CONS_UNIFORM && !PerNode) ? global_cons : (global_cons + (size_t)kg * Constraint::DATA_SIZE));
+                        const typename Constraint::Params& cpk_kl = (PerNode && stage_cp) ? stage_cp[kg + 1] : cp;
+                        if constexpr (WARP_PROJ) {
+                            Constraint::project_stage_warp(c_idx, w_kl, cptr_kl, sv, cpk_kl, sw.sub_lane, sw.G, sw.mask);
+                        } else {
+                            Constraint::project_stage(c_idx, w_kl, cptr_kl, sv, cpk_kl);
+                        }
                     }
                 }
             }
@@ -725,12 +733,9 @@ __global__ void __launch_bounds__(1024, 1) fused_admm_kernel(
             } else {
                 const float cz = 3.0f + 2.0f * (float)my_cons_count;
                 float rhs = 2.0f * term + gamma;
-                #pragma unroll
-                for (int j = 0; j < COPIES; ++j) {
-                    if (my_copy_on(j)) {
-                        rhs += 2.0f * (s_W[j * CW + curr_local_idx] - s_Phi[j * CW + curr_local_idx]);
-                    }
-                }
+                for_each_copy([&](int j) {
+                    rhs += 2.0f * (s_W[j * CW + curr_local_idx] - s_Phi[j * CW + curr_local_idx]);
+                });
 
                 if constexpr (PAIRS > 0) {
                     if (c_pair >= 0) {
@@ -819,14 +824,11 @@ __global__ void __launch_bounds__(1024, 1) fused_admm_kernel(
             float dual_sq   = d_z * d_z + d_v * d_v + d_zv * d_zv;
 
             if constexpr (COPIES > 0) {
-                #pragma unroll
-                for (int j = 0; j < COPIES; ++j) {
-                    if (my_copy_on(j)) {
-                        const float r = z_val - s_W[j * CW + curr_local_idx];
-                        s_Phi[j * CW + curr_local_idx] += r;
-                        primal_sq += r * r;
-                    }
-                }
+                for_each_copy([&](int j) {
+                    const float r = z_val - s_W[j * CW + curr_local_idx];
+                    s_Phi[j * CW + curr_local_idx] += r;
+                    primal_sq += r * r;
+                });
                 primal_sq += pair_res;
                 dual_sq   += (float)my_cons_count * d_z * d_z;
             }

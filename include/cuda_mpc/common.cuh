@@ -293,6 +293,16 @@ struct has_data_in_copy<C, std::void_t<decltype(
     C::in_copy(0, 0, static_cast<const float*>(nullptr))
 )>> : std::true_type {};
 
+// Detects optional warp-cooperative stage projection (project_stage_warp); constraints without it
+// use the standard one-lane-per-stage project_stage.
+template <typename C, typename = void>
+struct has_warp_project_of : std::false_type {};
+
+template <typename C>
+struct has_warp_project_of<C, std::void_t<decltype(C::HAS_WARP_PROJECT)>> {
+    static constexpr bool value = C::HAS_WARP_PROJECT;
+};
+
 // Detects whether a constraint's linearize() depends on the trajectory w_bar.
 // Defaults to true whenever DATA_SIZE > 0 so nonlinear/custom constraints re-linearize every SQP;
 // linear/affine constraints opt out (TRAJ_DEPENDENT = false) so their precomputed data is updated

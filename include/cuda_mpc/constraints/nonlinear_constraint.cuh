@@ -91,8 +91,13 @@ struct NonlinearInequalitySet {
 
     using Params = typename G::Params;
 
-    // Per row: scaled coefficients a_s (W), right-hand side b, and the metric norm a_s^T R^-1 a_s
-    static constexpr int ROW_DATA = W + 2;
+    // Per row: active-column bitmask (MASK_WORDS), rhs b, metric norm denom, and packed nonzero (a_s, a_s / rho)
+    static constexpr int MASK_WORDS = (W + 31) / 32;
+    static constexpr int OFF_B      = MASK_WORDS;
+    static constexpr int OFF_DENOM  = OFF_B + 1;
+    static constexpr int OFF_AS     = OFF_DENOM + 1;
+    static constexpr int OFF_AR     = OFF_AS + W;
+    static constexpr int ROW_DATA   = OFF_AR + W;
 
     static constexpr int  COPIES    = ROWS;
     static constexpr int  PAIRS     = 0;
@@ -105,8 +110,8 @@ struct NonlinearInequalitySet {
 
     __device__ static bool in_copy(int j, int i, const float* data) {
         if (j < 0 || j >= ROWS || i < 0 || i >= W) return false;
-        const float* row = data + j * ROW_DATA;
-        return (row[W + 1] > 1e-12f) && (row[i] != 0.0f);
+        const unsigned word = detail::load_u32(data + j * ROW_DATA + (i >> 5));
+        return ((word >> (i & 31)) & 1u) != 0u;
     }
 
     // Jacobian of g at w (physical), row-major ROWS x W
@@ -142,16 +147,33 @@ struct NonlinearInequalitySet {
         eval_jacobian(wph, p, J);
         for (int r = 0; r < ROWS; ++r) {
             float* row = data + r * ROW_DATA;
+            unsigned mask[MASK_WORDS];
+            #pragma unroll
+            for (int mw = 0; mw < MASK_WORDS; ++mw) mask[mw] = 0u;
+
             float b = -g[r], denom = 0.0f;
+            int nnz = 0;
             for (int c = 0; c < W; ++c) {
                 const float jc = J[r * W + c];
                 b += jc * wph[c];
                 const float a_s = jc * sv->EInvVec[c];
-                row[c] = a_s;
-                denom += (a_s * a_s) / fmaxf(sv->RhoVec[c], 1e-12f);
+                const float rho_c = fmaxf(sv->RhoVec[c], 1e-12f);
+                denom += (a_s * a_s) / rho_c;
+                if (a_s != 0.0f) {
+                    row[OFF_AS + nnz] = a_s;
+                    row[OFF_AR + nnz] = a_s / rho_c;
+                    mask[c >> 5] |= (1u << (c & 31));
+                    ++nnz;
+                }
             }
-            row[W]     = b;
-            row[W + 1] = denom;
+            if (!(denom > 1e-12f) || nnz == 0) {
+                #pragma unroll
+                for (int mw = 0; mw < MASK_WORDS; ++mw) mask[mw] = 0u;
+            }
+            #pragma unroll
+            for (int mw = 0; mw < MASK_WORDS; ++mw) detail::store_u32(row + mw, mask[mw]);
+            row[OFF_B]     = b;
+            row[OFF_DENOM] = denom;
         }
     }
 
@@ -164,26 +186,11 @@ struct NonlinearInequalitySet {
     // Exact metric projection onto the linearized half-space of row j
     __device__ static void project_stage(
         int j, float* w, const float* data,
-        const SolverVectors<NX_BAR, Traits::NU>* sv,
+        const SolverVectors<NX_BAR, Traits::NU>*,
         const Params&
     ) {
         if (j < 0 || j >= ROWS) return;
-        const float* row = data + j * ROW_DATA;
-        const float denom = row[W + 1];
-        if (!(denom > 1e-12f)) return;
-        float aw = 0.0f;
-        for (int c = 0; c < W; ++c) {
-            const float a = row[c];
-            if (a != 0.0f) aw += a * w[c];
-        }
-        const float viol = aw - row[W];
-        if (viol > 0.0f) {
-            const float lam = viol / denom;
-            for (int c = 0; c < W; ++c) {
-                const float a = row[c];
-                if (a != 0.0f) w[c] -= lam * (a / fmaxf(sv->RhoVec[c], 1e-12f));
-            }
-        }
+        detail::project_packed_halfspace<MASK_WORDS, true>(data + j * ROW_DATA, OFF_B, OFF_AS, OFF_AR, w);
     }
 
     __host__ __device__ static void pair_members(int, int* a, int* b) { *a = 0; *b = 0; }
@@ -213,10 +220,11 @@ struct NonlinearEqualitySet {
     static constexpr int OFF_B      = OFF_INVRHO + W;
     static constexpr int OFF_GINV   = OFF_B + ROWS;
     static constexpr int OFF_ACOL   = OFF_GINV + ROWS * ROWS;
-    static constexpr int COPIES     = 1;
-    static constexpr int PAIRS      = 0;
-    static constexpr int DATA_SIZE  = OFF_ACOL + W * ROWS;
-    static constexpr bool MASKED    = true;
+    static constexpr int  COPIES           = 1;
+    static constexpr int  PAIRS            = 0;
+    static constexpr int  DATA_SIZE        = OFF_ACOL + W * ROWS;
+    static constexpr bool MASKED           = true;
+    static constexpr bool HAS_WARP_PROJECT = true;
 
     __device__ static constexpr bool in_copy(int /*j*/, int /*i*/) { return true; }
 
@@ -299,36 +307,22 @@ struct NonlinearEqualitySet {
         const SolverVectors<NX_BAR, Traits::NU>*,
         const Params&
     ) {
-        const int n_act = detail::load_i32(data + OFF_NACT);
-        if (n_act <= 0) return;
-        const float* col    = data + OFF_COL;
-        const float* invrho = data + OFF_INVRHO;
-        const float* Ginv   = data + OFF_GINV;
-        const float* Acol   = data + OFF_ACOL;
-        float res[ROWS], lam[ROWS];
-        #pragma unroll
-        for (int r = 0; r < ROWS; ++r) res[r] = -data[OFF_B + r];
-        for (int t = 0; t < n_act; ++t) {
-            const float wc = w[detail::load_i32(col + t)];
-            const float* ac = Acol + t * ROWS;
-            #pragma unroll
-            for (int r = 0; r < ROWS; ++r) res[r] += ac[r] * wc;
-        }
-        #pragma unroll
-        for (int r = 0; r < ROWS; ++r) {
-            float s = 0.0f;
-            #pragma unroll
-            for (int q = 0; q < ROWS; ++q) s += Ginv[r * ROWS + q] * res[q];
-            lam[r] = s;
-        }
-        for (int t = 0; t < n_act; ++t) {
-            const int c = detail::load_i32(col + t);
-            const float* ac = Acol + t * ROWS;
-            float corr = 0.0f;
-            #pragma unroll
-            for (int r = 0; r < ROWS; ++r) corr += ac[r] * lam[r];
-            w[c] -= corr * invrho[t];
-        }
+        detail::project_affine_subspace<ROWS>(
+            w, detail::load_i32(data + OFF_NACT),
+            data + OFF_COL, data + OFF_INVRHO, data + OFF_B, data + OFF_GINV, data + OFF_ACOL
+        );
+    }
+
+    __device__ static void project_stage_warp(
+        int /*j*/, float* w, const float* data,
+        const SolverVectors<NX_BAR, Traits::NU>*,
+        const Params&, int sub_lane, int group_size, unsigned group_mask
+    ) {
+        detail::project_affine_subspace_warp<ROWS>(
+            w, detail::load_i32(data + OFF_NACT),
+            data + OFF_COL, data + OFF_INVRHO, data + OFF_B, data + OFF_GINV, data + OFF_ACOL,
+            sub_lane, group_size, group_mask
+        );
     }
 
     __host__ __device__ static void pair_members(int, int* a, int* b) { *a = 0; *b = 0; }

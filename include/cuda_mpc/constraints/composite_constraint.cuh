@@ -357,15 +357,12 @@ struct LinearInequalitySet {
         }
     };
 
-    // Per row in `data`: active-column bitmask (MASK_WORDS), rhs b, nnz, and packed nonzero lists
-    // (col_idx, a_s, a_s / (rho * denom)). Precomputed once per SQP in linearize() so project_stage
-    // touches neither Params (no local-memory stack spill) nor divisions, and zero columns drop out
-    // of consensus via in_copy(j, i, data).
+    // Per row in `data`: active-column bitmask (MASK_WORDS), rhs b, and packed nonzero (a_s, a_s / (rho * denom)).
+    // Precomputed once per parameter/cost update in linearize() so project_stage touches neither Params
+    // (no local-memory stack spill) nor divisions, and zero columns drop out of consensus via in_copy(j, i, data).
     static constexpr int MASK_WORDS = (W + 31) / 32;
     static constexpr int OFF_B      = MASK_WORDS;
-    static constexpr int OFF_NNZ    = OFF_B + 1;
-    static constexpr int OFF_COL    = OFF_NNZ + 1;
-    static constexpr int OFF_AS     = OFF_COL + W;
+    static constexpr int OFF_AS     = OFF_B + 1;
     static constexpr int OFF_AR     = OFF_AS + W;
     static constexpr int ROW_DATA   = OFF_AR + W;
 
@@ -402,7 +399,6 @@ struct LinearInequalitySet {
                 if (a_s != 0.0f) {
                     const float inv_r = 1.0f / fmaxf(sv->RhoVec[c], 1e-12f);
                     denom += a_s * a_s * inv_r;
-                    detail::store_i32(row + OFF_COL + nnz, c);
                     row[OFF_AS + nnz] = a_s;
                     row[OFF_AR + nnz] = a_s * inv_r;
                     mask[c >> 5] |= (1u << (c & 31));
@@ -413,14 +409,12 @@ struct LinearInequalitySet {
                 const float inv_d = 1.0f / denom;
                 for (int t = 0; t < nnz; ++t) row[OFF_AR + t] *= inv_d;
             } else {
-                nnz = 0;
                 #pragma unroll
                 for (int mw = 0; mw < MASK_WORDS; ++mw) mask[mw] = 0u;
             }
             #pragma unroll
             for (int mw = 0; mw < MASK_WORDS; ++mw) detail::store_u32(row + mw, mask[mw]);
             row[OFF_B] = p.b[r];
-            detail::store_i32(row + OFF_NNZ, nnz);
         }
     }
 
@@ -436,18 +430,7 @@ struct LinearInequalitySet {
         const Params&
     ) {
         if (j < 0 || j >= N_ROWS) return;
-        const float* row = data + j * ROW_DATA;
-        const int nnz = detail::load_i32(row + OFF_NNZ);
-        if (nnz <= 0) return;
-        const float* col = row + OFF_COL;
-        const float* as  = row + OFF_AS;
-        const float* ar  = row + OFF_AR;
-        float aw = 0.0f;
-        for (int t = 0; t < nnz; ++t) aw += as[t] * w[detail::load_i32(col + t)];
-        const float viol = aw - row[OFF_B];
-        if (viol > 0.0f) {
-            for (int t = 0; t < nnz; ++t) w[detail::load_i32(col + t)] -= viol * ar[t];
-        }
+        detail::project_packed_halfspace<MASK_WORDS>(data + j * ROW_DATA, OFF_B, OFF_AS, OFF_AR, w);
     }
 
     __host__ __device__ static void pair_members(int, int* a, int* b) { *a = 0; *b = 0; }
@@ -490,11 +473,12 @@ struct AffineEqualitySet {
     static constexpr int OFF_GINV   = OFF_D + N_ROWS;
     static constexpr int OFF_CCOL   = OFF_GINV + N_ROWS * N_ROWS;
 
-    static constexpr int  COPIES         = 1;
-    static constexpr int  PAIRS          = 0;
-    static constexpr int  DATA_SIZE      = OFF_CCOL + W * N_ROWS;
-    static constexpr bool MASKED         = true;
-    static constexpr bool TRAJ_DEPENDENT = false;
+    static constexpr int  COPIES           = 1;
+    static constexpr int  PAIRS            = 0;
+    static constexpr int  DATA_SIZE        = OFF_CCOL + W * N_ROWS;
+    static constexpr bool MASKED           = true;
+    static constexpr bool TRAJ_DEPENDENT   = false;
+    static constexpr bool HAS_WARP_PROJECT = true;
 
     __device__ static constexpr bool in_copy(int /*j*/, int /*i*/) { return true; }
 
@@ -570,36 +554,22 @@ struct AffineEqualitySet {
         const SolverVectors<NX_BAR, Traits::NU>*,
         const Params&
     ) {
-        const int n_act = detail::load_i32(data + OFF_NACT);
-        if (n_act <= 0) return;
-        const float* col    = data + OFF_COL;
-        const float* invrho = data + OFF_INVRHO;
-        const float* Ginv   = data + OFF_GINV;
-        const float* Ccol   = data + OFF_CCOL;
-        float res[N_ROWS], lam[N_ROWS];
-        #pragma unroll
-        for (int r = 0; r < N_ROWS; ++r) res[r] = -data[OFF_D + r];
-        for (int t = 0; t < n_act; ++t) {
-            const float wc = w[detail::load_i32(col + t)];
-            const float* cc = Ccol + t * N_ROWS;
-            #pragma unroll
-            for (int r = 0; r < N_ROWS; ++r) res[r] += cc[r] * wc;
-        }
-        #pragma unroll
-        for (int r = 0; r < N_ROWS; ++r) {
-            float s = 0.0f;
-            #pragma unroll
-            for (int q = 0; q < N_ROWS; ++q) s += Ginv[r * N_ROWS + q] * res[q];
-            lam[r] = s;
-        }
-        for (int t = 0; t < n_act; ++t) {
-            const int c = detail::load_i32(col + t);
-            const float* cc = Ccol + t * N_ROWS;
-            float corr = 0.0f;
-            #pragma unroll
-            for (int r = 0; r < N_ROWS; ++r) corr += cc[r] * lam[r];
-            w[c] -= corr * invrho[t];
-        }
+        detail::project_affine_subspace<N_ROWS>(
+            w, detail::load_i32(data + OFF_NACT),
+            data + OFF_COL, data + OFF_INVRHO, data + OFF_D, data + OFF_GINV, data + OFF_CCOL
+        );
+    }
+
+    __device__ static void project_stage_warp(
+        int /*j*/, float* w, const float* data,
+        const SolverVectors<NX_BAR, Traits::NU>*,
+        const Params&, int sub_lane, int G, unsigned group_mask
+    ) {
+        detail::project_affine_subspace_warp<N_ROWS>(
+            w, detail::load_i32(data + OFF_NACT),
+            data + OFF_COL, data + OFF_INVRHO, data + OFF_D, data + OFF_GINV, data + OFF_CCOL,
+            sub_lane, G, group_mask
+        );
     }
 
     __host__ __device__ static void pair_members(int, int* a, int* b) { *a = 0; *b = 0; }
@@ -663,11 +633,12 @@ struct AffineSOCImpl {
     static constexpr int OFF_GINV   = OFF_RHS + N_EQ;
     static constexpr int OFF_CCOL   = OFF_GINV + N_EQ * N_EQ;
 
-    static constexpr int  COPIES         = 2;
-    static constexpr int  PAIRS          = 0;
-    static constexpr int  DATA_SIZE      = OFF_CCOL + NX_BAR * N_EQ;
-    static constexpr bool MASKED         = true;
-    static constexpr bool TRAJ_DEPENDENT = false;
+    static constexpr int  COPIES           = 2;
+    static constexpr int  PAIRS            = 0;
+    static constexpr int  DATA_SIZE        = OFF_CCOL + NX_BAR * N_EQ;
+    static constexpr bool MASKED           = true;
+    static constexpr bool TRAJ_DEPENDENT   = false;
+    static constexpr bool HAS_WARP_PROJECT = true;
 
     __host__ __device__ static constexpr bool is_slack(int j) {
         return (j == IT) || ((j == IU) || ...);
@@ -764,36 +735,27 @@ struct AffineSOCImpl {
             return;
         }
         if (j != 0) return;
-        const int n_act = detail::load_i32(data + OFF_NACT);
-        if (n_act <= 0) return;
-        const float* col    = data + OFF_COL;
-        const float* invrho = data + OFF_INVRHO;
-        const float* Ginv   = data + OFF_GINV;
-        const float* Ccol   = data + OFF_CCOL;
-        float res[N_EQ], lam[N_EQ];
-        #pragma unroll
-        for (int r = 0; r < N_EQ; ++r) res[r] = -data[OFF_RHS + r];
-        for (int t = 0; t < n_act; ++t) {
-            const float wc = w[detail::load_i32(col + t)];
-            const float* cc = Ccol + t * N_EQ;
-            #pragma unroll
-            for (int r = 0; r < N_EQ; ++r) res[r] += cc[r] * wc;
+        detail::project_affine_subspace<N_EQ>(
+            w, detail::load_i32(data + OFF_NACT),
+            data + OFF_COL, data + OFF_INVRHO, data + OFF_RHS, data + OFF_GINV, data + OFF_CCOL
+        );
+    }
+
+    __device__ static void project_stage_warp(
+        int j, float* w, const float* data,
+        const SolverVectors<NX_BAR, Traits::NU>* sv,
+        const Params&, int sub_lane, int G, unsigned group_mask
+    ) {
+        if (j == 1) {
+            if (sub_lane == 0) Cone::project_stage(0, w, nullptr, sv, typename Cone::Params{});
+            return;
         }
-        #pragma unroll
-        for (int r = 0; r < N_EQ; ++r) {
-            float s = 0.0f;
-            #pragma unroll
-            for (int q = 0; q < N_EQ; ++q) s += Ginv[r * N_EQ + q] * res[q];
-            lam[r] = s;
-        }
-        for (int t = 0; t < n_act; ++t) {
-            const int c = detail::load_i32(col + t);
-            const float* cc = Ccol + t * N_EQ;
-            float corr = 0.0f;
-            #pragma unroll
-            for (int r = 0; r < N_EQ; ++r) corr += cc[r] * lam[r];
-            w[c] -= corr * invrho[t];
-        }
+        if (j != 0) return;
+        detail::project_affine_subspace_warp<N_EQ>(
+            w, detail::load_i32(data + OFF_NACT),
+            data + OFF_COL, data + OFF_INVRHO, data + OFF_RHS, data + OFF_GINV, data + OFF_CCOL,
+            sub_lane, G, group_mask
+        );
     }
 
     __host__ __device__ static void pair_members(int, int* a, int* b) { *a = 0; *b = 0; }
@@ -913,6 +875,9 @@ struct CompositeDispatch<CopyOff, PairOff, DataOff, Idx> {
     template <typename SV, typename P>
     __device__ static void project_stage(int, float*, const float*, const SV*, const P&) {}
 
+    template <typename SV, typename P>
+    __device__ static void project_stage_warp(int, float*, const float*, const SV*, const P&, int, int, unsigned) {}
+
     __host__ __device__ static void pair_members(int, int* a, int* b) { *a = 0; *b = 0; }
     __host__ __device__ static int  pair_of(int, int* partner, float* sign) { *partner = -1; *sign = 0.0f; return -1; }
 
@@ -987,6 +952,22 @@ struct CompositeDispatch<CopyOff, PairOff, DataOff, Idx, Head, Tail...> {
             return;
         }
         Next::project_stage(j, w, data, sv, p);
+    }
+
+    template <typename SV, typename P>
+    __device__ static void project_stage_warp(
+        int j, float* w, const float* data, const SV* sv, const P& p,
+        int sub_lane, int G, unsigned group_mask
+    ) {
+        if (j >= CopyOff && j < CopyOff + Head::COPIES) {
+            if constexpr (has_warp_project_of<Head>::value) {
+                Head::project_stage_warp(j - CopyOff, w, data + DataOff, sv, p.template get<Idx>(), sub_lane, G, group_mask);
+            } else {
+                if (sub_lane == 0) Head::project_stage(j - CopyOff, w, data + DataOff, sv, p.template get<Idx>());
+            }
+            return;
+        }
+        Next::project_stage_warp(j, w, data, sv, p, sub_lane, G, group_mask);
     }
 
     __host__ __device__ static void pair_members(int pair_idx, int* a, int* b) {
@@ -1123,12 +1104,13 @@ struct CompositeConstraint {
         return any;
     }
 
-    static constexpr int  COPIES          = (0 + ... + Cs::COPIES);
-    static constexpr int  PAIRS           = (0 + ... + Cs::PAIRS);
-    static constexpr int  DATA_SIZE       = (0 + ... + Cs::DATA_SIZE);
-    static constexpr bool MASKED          = (false || ... || Cs::MASKED);
-    static constexpr bool TRAJ_DEPENDENT  = (false || ... || detail::traj_dependent_of<Cs>::value);
-    static constexpr bool HAS_STATIC_DATA = (false || ... || (Cs::DATA_SIZE > 0 && !detail::traj_dependent_of<Cs>::value));
+    static constexpr int  COPIES           = (0 + ... + Cs::COPIES);
+    static constexpr int  PAIRS            = (0 + ... + Cs::PAIRS);
+    static constexpr int  DATA_SIZE        = (0 + ... + Cs::DATA_SIZE);
+    static constexpr bool MASKED           = (false || ... || Cs::MASKED);
+    static constexpr bool TRAJ_DEPENDENT   = (false || ... || detail::traj_dependent_of<Cs>::value);
+    static constexpr bool HAS_STATIC_DATA  = (false || ... || (Cs::DATA_SIZE > 0 && !detail::traj_dependent_of<Cs>::value));
+    static constexpr bool HAS_WARP_PROJECT = (false || ... || detail::has_warp_project_of<Cs>::value);
     // Number of constraints in the list: bit i of a per-node on/off mask (Solver::set_stage_constraint_mask)
     // switches constraint i, the one returned by Params::get<i>(), on or off at that node
     static constexpr int  NUM_CONSTRAINTS = (int)sizeof...(Cs);
@@ -1206,6 +1188,14 @@ struct CompositeConstraint {
         const Params& p
     ) {
         Impl::project_stage(j, w, data, sv, p);
+    }
+
+    __device__ static void project_stage_warp(
+        int j, float* w, const float* data,
+        const SolverVectors<Traits::NX_BAR, Traits::NU>* sv,
+        const Params& p, int sub_lane, int G, unsigned group_mask
+    ) {
+        Impl::project_stage_warp(j, w, data, sv, p, sub_lane, G, group_mask);
     }
 
     __host__ __device__ static void pair_members(int pair_idx, int* a, int* b) {

@@ -60,7 +60,7 @@ struct KeepOutAnalytic : KeepOutFD {
 using NLFD = cuda_mpc::NonlinearInequalitySet<PointMass, KeepOutFD>;
 using NLAN = cuda_mpc::NonlinearInequalitySet<PointMass, KeepOutAnalytic>;
 static_assert(!NLFD::ANALYTIC_JACOBIAN && NLAN::ANALYTIC_JACOBIAN, "Jacobian detection");
-static_assert(NLFD::COPIES == 2 && NLFD::DATA_SIZE == 2 * (NXB + 2), "layout");
+static_assert(NLFD::COPIES == 2 && NLFD::DATA_SIZE == 2 * NLFD::ROW_DATA, "layout");
 
 template <typename NL>
 __global__ void k_lin_proj(int n, int row, const float* wbar, float* w, float* data, const SV* sv, typename NL::Params p) {
@@ -197,11 +197,96 @@ static void metrics(const std::vector<float>& X, double* min_dist, double* max_r
     *goal = std::hypot(X[(size_t)N * NXB] - 4.0, X[(size_t)N * NXB + 1] - 0.05);
 }
 
+template <int ROWS>
+__global__ void k_warp_affine_eq(
+    float* w_ref, float* w_warp, int W, int n_act,
+    const float* col, const float* invrho,
+    const float* rhs, const float* Ginv, const float* Acol,
+    int N_L, int w_lanes
+) {
+    const int lane = threadIdx.x & 31;
+    if (lane == 0) {
+        for (int kl = 0; kl < N_L; ++kl) {
+            cuda_mpc::detail::project_affine_subspace<ROWS>(
+                w_ref + kl * W, n_act, col, invrho, rhs, Ginv, Acol
+            );
+        }
+    }
+    __syncthreads();
+    if (lane < w_lanes) {
+        const auto sw = cuda_mpc::detail::SubwarpGroup::make(w_lanes, N_L, lane);
+        if (sw.group < sw.num_groups) {
+            for (int kl = sw.group; kl < N_L; kl += sw.num_groups) {
+                cuda_mpc::detail::project_affine_subspace_warp<ROWS>(
+                    w_warp + kl * W, n_act, col, invrho, rhs, Ginv, Acol,
+                    sw.sub_lane, sw.G, sw.mask
+                );
+            }
+        }
+    }
+}
+
+template <int ROWS>
+static bool test_warp_affine_case(std::mt19937& rng, int N_L, int w_lanes) {
+    constexpr int W = 64, n_act = 40;
+    std::uniform_real_distribution<float> U(-1.0f, 1.0f);
+    std::vector<float> h_w((size_t)N_L * W), h_col(W), h_ir(W), h_rhs(ROWS), h_Ginv(ROWS * ROWS), h_Acol(n_act * ROWS);
+    for (float& v : h_w) v = U(rng);
+    for (int t = 0; t < n_act; ++t) {
+        int c = t + 2;
+        std::memcpy(&h_col[t], &c, sizeof(int));
+        h_ir[t] = 0.5f + std::fabs(U(rng));
+    }
+    for (float& v : h_rhs) v = U(rng);
+    for (float& v : h_Ginv) v = U(rng) * 0.1f;
+    for (float& v : h_Acol) v = U(rng);
+
+    float *d_ref, *d_warp, *d_col, *d_ir, *d_rhs, *d_Ginv, *d_Acol;
+    CUDA_MPC_CHECK(cudaMalloc(&d_ref,  h_w.size() * sizeof(float)));
+    CUDA_MPC_CHECK(cudaMalloc(&d_warp, h_w.size() * sizeof(float)));
+    CUDA_MPC_CHECK(cudaMalloc(&d_col,  W * sizeof(float)));
+    CUDA_MPC_CHECK(cudaMalloc(&d_ir,   W * sizeof(float)));
+    CUDA_MPC_CHECK(cudaMalloc(&d_rhs,  ROWS * sizeof(float)));
+    CUDA_MPC_CHECK(cudaMalloc(&d_Ginv, ROWS * ROWS * sizeof(float)));
+    CUDA_MPC_CHECK(cudaMalloc(&d_Acol, n_act * ROWS * sizeof(float)));
+    CUDA_MPC_CHECK(cudaMemcpy(d_ref,  h_w.data(),    h_w.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_MPC_CHECK(cudaMemcpy(d_warp, h_w.data(),    h_w.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_MPC_CHECK(cudaMemcpy(d_col,  h_col.data(),  W * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_MPC_CHECK(cudaMemcpy(d_ir,   h_ir.data(),   W * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_MPC_CHECK(cudaMemcpy(d_rhs,  h_rhs.data(),  ROWS * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_MPC_CHECK(cudaMemcpy(d_Ginv, h_Ginv.data(), ROWS * ROWS * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_MPC_CHECK(cudaMemcpy(d_Acol, h_Acol.data(), n_act * ROWS * sizeof(float), cudaMemcpyHostToDevice));
+
+    k_warp_affine_eq<ROWS><<<1, 32>>>(d_ref, d_warp, W, n_act, d_col, d_ir, d_rhs, d_Ginv, d_Acol, N_L, w_lanes);
+    CUDA_MPC_CHECK(cudaDeviceSynchronize());
+
+    std::vector<float> o_ref(h_w.size()), o_warp(h_w.size());
+    CUDA_MPC_CHECK(cudaMemcpy(o_ref.data(),  d_ref,  h_w.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    CUDA_MPC_CHECK(cudaMemcpy(o_warp.data(), d_warp, h_w.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    cudaFree(d_ref); cudaFree(d_warp); cudaFree(d_col); cudaFree(d_ir); cudaFree(d_rhs); cudaFree(d_Ginv); cudaFree(d_Acol);
+
+    float max_err = 0.0f;
+    for (size_t i = 0; i < o_ref.size(); ++i) max_err = std::max(max_err, std::fabs(o_ref[i] - o_warp[i]));
+    return max_err == 0.0f;
+}
+
 int main() {
     std::mt19937 rng(11);
     bool ok = true;
     ok &= test_projection<NLAN>(rng, "analytic", 2e-4);
     ok &= test_projection<NLFD>(rng, "fin-diff", 2e-3);
+
+    bool warp_ok = true;
+    for (int nl : {1, 2, 3, 5, 17}) {
+        warp_ok &= test_warp_affine_case<4>(rng, nl, 32);
+        warp_ok &= test_warp_affine_case<7>(rng, nl, 32);
+        warp_ok &= test_warp_affine_case<9>(rng, nl, 32);
+        warp_ok &= test_warp_affine_case<15>(rng, nl, 32);
+    }
+    warp_ok &= test_warp_affine_case<4>(rng, 2, 4);
+    warp_ok &= test_warp_affine_case<15>(rng, 2, 18);
+    printf("[warp] affine subspace warp vs 1-lane (bit-identical): %s\n", warp_ok ? "ok" : "FAIL");
+    ok &= warp_ok;
 
     using Free = cuda_mpc::BoxConstraint<PointMass>;
     using CAN  = cuda_mpc::CompositeConstraint<PointMass, cuda_mpc::BoxSet<PointMass>, NLAN>;

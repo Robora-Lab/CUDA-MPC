@@ -15,6 +15,8 @@
 #include <vector>
 #include <algorithm>
 
+#include "common.cuh"
+
 namespace cuda_mpc {
 
 // ============================================
@@ -141,6 +143,151 @@ __device__ __forceinline__ float warp_reduce_sum(float val) {
     }
     return val;
 }
+
+namespace detail {
+
+// Exact R^-1-weighted half-space projection from bitmask + packed (a_s, a_r).
+// HasDenom = false: a_r = a_s / (rho * denom), scale = viol (LinearInequalitySet).
+// HasDenom = true:  a_r = a_s / rho, scale = viol / row[off_b + 1] (NonlinearInequalitySet).
+template <int MASK_WORDS, bool HasDenom = false>
+__device__ __forceinline__ void project_packed_halfspace(
+    const float* row, int off_b, int off_as, int off_ar, float* w
+) {
+    const float* as = row + off_as;
+    const float* ar = row + off_ar;
+    float aw = 0.0f;
+    int t = 0;
+    #pragma unroll
+    for (int mw = 0; mw < MASK_WORDS; ++mw) {
+        unsigned m = load_u32(row + mw);
+        while (m) {
+            const int c = (mw << 5) + (__ffs(m) - 1);
+            aw += as[t++] * w[c];
+            m &= m - 1u;
+        }
+    }
+    if (t == 0) return;
+    const float viol = aw - row[off_b];
+    if (viol > 0.0f) {
+        const float scale = HasDenom ? (viol / row[off_b + 1]) : viol;
+        t = 0;
+        #pragma unroll
+        for (int mw = 0; mw < MASK_WORDS; ++mw) {
+            unsigned m = load_u32(row + mw);
+            while (m) {
+                const int c = (mw << 5) + (__ffs(m) - 1);
+                w[c] -= scale * ar[t++];
+                m &= m - 1u;
+            }
+        }
+    }
+}
+
+// Exact R^-1-weighted affine subspace projection (single thread):
+//   w <- w - R^-1 A^T G^-1 (A w - rhs),  with G^-1 = (A R^-1 A^T)^-1 and column-major Acol (n_act x ROWS).
+template <int ROWS>
+__device__ __forceinline__ void project_affine_subspace(
+    float* w, int n_act,
+    const float* col, const float* invrho,
+    const float* rhs, const float* Ginv, const float* Acol
+) {
+    if (n_act <= 0) return;
+    float res[ROWS], lam[ROWS];
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r) res[r] = -rhs[r];
+    for (int t = 0; t < n_act; ++t) {
+        const float wc = w[load_i32(col + t)];
+        const float* ac = Acol + t * ROWS;
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r) res[r] += ac[r] * wc;
+    }
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        float s = 0.0f;
+        #pragma unroll
+        for (int q = 0; q < ROWS; ++q) s += Ginv[r * ROWS + q] * res[q];
+        lam[r] = s;
+    }
+    for (int t = 0; t < n_act; ++t) {
+        const int c = load_i32(col + t);
+        const float* ac = Acol + t * ROWS;
+        float corr = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r) corr += ac[r] * lam[r];
+        w[c] -= corr * invrho[t];
+    }
+}
+
+// Sub-warp partition of a warp's active lanes into power-of-two G-lane groups (one per stage kl).
+struct SubwarpGroup {
+    int      G;
+    int      num_groups;
+    int      group;
+    int      sub_lane;
+    unsigned mask;
+
+    __device__ __forceinline__ static SubwarpGroup make(int w_lanes, int N_L, int lane) {
+        int g = 1;
+        while ((g << 1) <= w_lanes && (g << 1) * N_L <= w_lanes) g <<= 1;
+        const unsigned m = (g == 32) ? 0xffffffffu : (((1u << g) - 1u) << (lane & ~(g - 1)));
+        return {g, w_lanes / g, lane / g, lane & (g - 1), m};
+    }
+};
+
+// Sub-warp-cooperative affine subspace projection across G (power of 2) lanes of a warp.
+// Bit-identical accumulation order to project_affine_subspace: splits rows across G lanes
+// (up to 2 rows/lane for ROWS <= 2*G, falling back to 1-lane for larger ROWS) and active
+// columns across G lanes for the final write-back.
+template <int ROWS>
+__device__ __forceinline__ void project_affine_subspace_warp(
+    float* w, int n_act,
+    const float* col, const float* invrho,
+    const float* rhs, const float* Ginv, const float* Acol,
+    int sub_lane, int G, unsigned group_mask
+) {
+    if (G <= 1 || ROWS > 2 * G) {
+        if (sub_lane == 0) project_affine_subspace<ROWS>(w, n_act, col, invrho, rhs, Ginv, Acol);
+        return;
+    }
+    if (n_act <= 0) return;
+
+    const int r0 = sub_lane;
+    const int r1 = sub_lane + G;
+    float my_res0 = (r0 < ROWS) ? -rhs[r0] : 0.0f;
+    float my_res1 = (r1 < ROWS) ? -rhs[r1] : 0.0f;
+    for (int t = 0; t < n_act; ++t) {
+        const float wc = w[load_i32(col + t)];
+        const float* ac = Acol + t * ROWS;
+        if (r0 < ROWS) my_res0 += ac[r0] * wc;
+        if (r1 < ROWS) my_res1 += ac[r1] * wc;
+    }
+
+    float my_lam0 = 0.0f, my_lam1 = 0.0f;
+    #pragma unroll
+    for (int q = 0; q < ROWS; ++q) {
+        const float rq = __shfl_sync(group_mask, (q < G) ? my_res0 : my_res1, q & (G - 1), G);
+        if (r0 < ROWS) my_lam0 += Ginv[r0 * ROWS + q] * rq;
+        if (r1 < ROWS) my_lam1 += Ginv[r1 * ROWS + q] * rq;
+    }
+
+    float lam[ROWS];
+    #pragma unroll
+    for (int r = 0; r < ROWS; ++r) {
+        lam[r] = __shfl_sync(group_mask, (r < G) ? my_lam0 : my_lam1, r & (G - 1), G);
+    }
+
+    // Active column indices col[0..n_act-1] are strictly increasing and unique, so parallel updates are race-free
+    for (int t = sub_lane; t < n_act; t += G) {
+        const int c = load_i32(col + t);
+        const float* ac = Acol + t * ROWS;
+        float corr = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r) corr += ac[r] * lam[r];
+        w[c] -= corr * invrho[t];
+    }
+}
+
+} // namespace detail
 
 // ============================================
 //      HOST DOUBLE-PRECISION LINEAR ALGEBRA
