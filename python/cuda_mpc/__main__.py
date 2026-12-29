@@ -5,7 +5,8 @@
 # B. Akbari and M. Greeff, "CUDA MPC: A GPU-Native Solver for Model Predictive Control,"
 # arXiv:2608.03051, 2026.
 
-"""python -m cuda_mpc: check the GPU, driver and compilers, then compile and solve a small example."""
+"""python -m cuda_mpc: check the GPU, driver and compilers, then compile and solve a small example.
+python -m cuda_mpc examples [name] [options]: list the examples, or run one."""
 
 import ctypes
 import re
@@ -59,7 +60,21 @@ def _example() -> str:
     return f"cart moved to its target, solved in {stats['solve_ms']:.2f} ms"
 
 
+def _examples(args) -> int:
+    from . import examples
+    if not args:
+        print(examples.__doc__)
+        return 0
+    try:
+        return examples._run_script(args[0], args[1:])
+    except ValueError as e:
+        print(e)
+        return 1
+
+
 def main() -> int:
+    if sys.argv[1:2] == ["examples"]:
+        return _examples(sys.argv[2:])
     print(f"cuda_mpc {cuda_mpc.__version__}")
     for name, check in (("GPU", _gpu), ("nvcc", _nvcc), ("g++", _host_compiler), ("example", _example)):
         print(f"  {name:<8} ", end="", flush=True)
@@ -70,7 +85,7 @@ def main() -> int:
         except (RuntimeError, OSError) as e:
             print(f"FAILED\n\n{e}")
             return 1
-    print("\nReady. Next: help(cuda_mpc) in Python, or the examples at https://github.com/Robora-Lab/CUDA-MPC")
+    print("\nReady. Next: help(cuda_mpc) in Python, or python -m cuda_mpc examples")
     return 0
 
 

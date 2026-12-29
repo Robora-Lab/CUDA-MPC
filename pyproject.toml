@@ -4,7 +4,7 @@ build-backend = "setuptools.build_meta"
 
 [project]
 name = "cuda-mpc"
-version = "1.3.0"
+version = "1.4.0"
 description = "GPU-native solver for nonlinear model predictive control: header-only CUDA library with Python bindings"
 readme = "README.md"
 requires-python = ">=3.8"
@@ -29,10 +29,14 @@ Homepage = "https://github.com/Robora-Lab/CUDA-MPC"
 Paper = "https://arxiv.org/abs/2608.03051"
 
 # The wheel carries the C++ headers of include/ next to the Python code: solvers are compiled from
-# them on the user's machine, for the GPU found there
+# them on the user's machine, for the GPU found there. It also carries the Python examples, in the
+# folder layout their scripts expect
 [tool.setuptools]
 packages = [
     "cuda_mpc",
+    "cuda_mpc.examples",
+    "cuda_mpc.examples.python",
+    "cuda_mpc.examples.common",
     "cuda_mpc.include.cuda_mpc",
     "cuda_mpc.include.cuda_mpc.constraints",
     "cuda_mpc.include.cuda_mpc.kernels",
@@ -41,6 +45,8 @@ packages = [
 [tool.setuptools.package-dir]
 "cuda_mpc" = "python/cuda_mpc"
 "cuda_mpc.include.cuda_mpc" = "include/cuda_mpc"
+"cuda_mpc.examples.python" = "python/examples"
+"cuda_mpc.examples.common" = "examples/common"
 
 [tool.setuptools.package-data]
 "*" = ["*.cuh"]

@@ -52,11 +52,17 @@ Constraints
 
 More help
     help(cuda_mpc.compile_solver), help(cuda_mpc.SolverOptions), help(cuda_mpc.OBCA3D), ...
-    python -m cuda_mpc      check the GPU, driver and compilers, and solve the example above
-    https://github.com/Robora-Lab/CUDA-MPC      examples and documentation
+    python -m cuda_mpc               check the GPU, driver and compilers, and solve the example above
+    python -m cuda_mpc examples      robots and vehicles to run, also with: from cuda_mpc import examples
+    https://github.com/Robora-Lab/CUDA-MPC      documentation
+
+Copyright (c) 2026 Babak Akbari and Melissa Greeff, MIT License
+    If you use this code in your research, please cite:
+    B. Akbari and M. Greeff, "CUDA MPC: A GPU-Native Solver for Model Predictive Control,"
+    arXiv:2608.03051, 2026.
 """
 
-__version__ = "1.3.0"  # the version in pyproject.toml
+__version__ = "1.4.0"  # the version in pyproject.toml
 
 from . import models
 from .compiler import MPCSolver, SolverOptions, compile_solver

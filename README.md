@@ -188,6 +188,17 @@ plan = solver.predicted_trajectory()                                            
 
 `python -m cuda_mpc` checks your GPU, driver and compilers and solves a small example. `help(cuda_mpc)` is a one-page guide, and every function and constraint has its own `help(...)`.
 
+The Python examples come with the package. Their animations need `matplotlib`:
+
+```python
+from cuda_mpc import examples
+
+examples.run("rocket_landing")   # solve it and save the animation; a notebook also shows it
+examples.copy()                  # copy the scripts to a folder, to read and change them
+```
+
+`help(examples)` or `python -m cuda_mpc examples` lists them.
+
 ### C++
 
 The same problem in C++. The library is header-only: include `cuda_mpc/cuda_mpc.cuh`.

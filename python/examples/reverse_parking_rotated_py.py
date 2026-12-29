@@ -24,8 +24,6 @@ Plant:       a numpy twin of the same kinematic bicycle, RK4 at the control step
 MPC:         one constant target and identical settings on every step: N = 1000, dt = 100 ms (100 s
              horizon), up to 20 SQP x 200 ADMM per solve with full warm start and early exit at
              tol = 1e-3.
-Animation:   written as logs in the format of the C++ example and rendered by
-             examples/car_parking/animate.py.
 
 Usage:
   python3 python/examples/reverse_parking_rotated_py.py
@@ -35,7 +33,6 @@ Usage:
 """
 import argparse
 import os
-import subprocess
 import sys
 
 import numpy as np
@@ -45,11 +42,10 @@ sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "..", "examples
 import cuda_mpc
 from timing_utils import median_solve_hz, status_summary, tail_solve_ms
 
-REPO = os.path.abspath(os.path.join(os.path.dirname(__file__), "..", ".."))
-
 # Vehicle (rear-axle origin, matching the bicycle model): front/rear overhang and width
 L_F, L_R, W_CAR = 3.5, 1.0, 2.0
 WHEEL_BASE = 2.5
+WHEEL_LEN, WHEEL_WIDTH = 0.6, 0.2
 
 # Scene in the bay frame (bay along +x, target at the origin), rotated by BAY_THETA into the world
 BAY_THETA = 0.3                                   # rad, counter-clockwise
@@ -91,6 +87,12 @@ def vehicle_corners(x, y, theta):
     local = np.array([[L_F, W_CAR / 2], [L_F, -W_CAR / 2], [-L_R, -W_CAR / 2], [-L_R, W_CAR / 2]])
     c, s = np.cos(theta), np.sin(theta)
     return local @ np.array([[c, s], [-s, c]]) + np.array([x, y])
+
+
+def wheel_corners(x, y, angle):
+    hl, hw = WHEEL_LEN / 2, WHEEL_WIDTH / 2
+    c, s = np.cos(angle), np.sin(angle)
+    return np.array([[hl, hw], [hl, -hw], [-hl, -hw], [-hl, hw]]) @ np.array([[c, s], [-s, c]]) + np.array([x, y])
 
 
 def polygon_clearance(p1, p2):
@@ -163,35 +165,135 @@ def run_reverse_parking(steps: int = 150, N: int = 1000, dt: float = 0.1, checks
     return times, states, controls, stats, horizons, N
 
 
-def write_logs(log_dir, times, states, controls, stats, horizons, N):
-    """Logs in the format of examples/car_parking, plus a config with the rotated obstacles."""
-    os.makedirs(log_dir, exist_ok=True)
-    with open(os.path.join(log_dir, "car_parking_log.csv"), "w") as f:
-        f.write("time,x,y,theta,v,a,delta,solve_ms,freq_hz,iters_total,residual\n")
-        for t, s, c, st in zip(times, states, controls, stats):
-            f.write(f"{t:.6f},{s[0]:.6f},{s[1]:.6f},{s[2]:.6f},{s[3]:.6f},{c[0]:.6f},{c[1]:.6f},"
-                    f"{st['solve_ms']:.6f},{st['freq_hz']:.6f},{st['iters_total']},{st['residual']:.6f}\n")
-    with open(os.path.join(log_dir, "car_parking_horizon_log.csv"), "w") as f:
-        f.write("time" + "".join(f",x_{j},y_{j},theta_{j},v_{j},a_{j},steer_{j}" for j in range(N + 1)) + "\n")
-        for t, h in zip(times, horizons):
-            f.write(f"{t:.4f}," + ",".join(f"{v:.4f}" for v in h.reshape(-1)) + "\n")
-    with open(os.path.join(log_dir, "config.yaml"), "w") as f:
-        f.write(f"obs_min: {[round(float(v), 6) for v in OBS_MIN]}\nobs_max: {[round(float(v), 6) for v in OBS_MAX]}\n"
-                f"obs_theta: {[float(v) for v in OBS_THETA]}\nd_min: {float(D_MIN)}\ncar_geom: [{L_F}, {L_R}, {W_CAR}]\n"
-                f"target: [{float(TARGET[0])}, {float(TARGET[1])}, {float(TARGET[2])}]\n")
-
-
 # ---------------- animation ----------------
 def render_gif(gif_path, times, states, controls, stats, horizons, N, show=False):
     """write the animation to gif_path, or with show=True play it in a window (nothing saved)."""
-    import tempfile
-    with tempfile.TemporaryDirectory() as log_dir:
-        write_logs(log_dir, times, states, controls, stats, horizons, N)
-        cmd = [sys.executable, os.path.join(REPO, "examples", "car_parking", "animate.py"),
-               "--log-dir", log_dir, "--config", os.path.join(log_dir, "config.yaml"),
-               "--title", "CUDA MPC (Python): Reverse Parking, Rotated Obstacles"]
-        cmd += ["--show", "--output", ""] if show else ["--output", gif_path]
-        subprocess.run(cmd, check=True)
+    import matplotlib
+    if not show:
+        matplotlib.use("Agg")
+    import matplotlib.pyplot as plt
+    import matplotlib.patches as patches
+    import matplotlib.gridspec as gridspec
+    from gif_utils import save_clean_gif
+
+    x_act, y_act, th_act, v_act = states.T
+    steer_act = controls[:, 1]
+    freqs = np.array([st["freq_hz"] for st in stats])
+    med_hz = median_solve_hz(freq_hz=freqs)
+    errs = np.sqrt((x_act - TARGET[0]) ** 2 + (y_act - TARGET[1]) ** 2 + (th_act - TARGET[2]) ** 2 + v_act**2)
+    rmse, max_err = float(np.sqrt(np.mean(errs**2))), float(np.max(errs))
+
+    plt.style.use("seaborn-v0_8-whitegrid")
+    fig = plt.figure(figsize=(14, 9), dpi=100)
+    gs = gridspec.GridSpec(5, 2, width_ratios=[1.2, 1.0], wspace=0.25, hspace=0.4)
+
+    # Left: top-down view of the bay
+    ax = fig.add_subplot(gs[:, 0])
+    ax.set_aspect("equal")
+    ax.set_facecolor("#ffffff")
+    ax.grid(True, linestyle="--", lw=1.5, alpha=0.5, color="#adb5bd")
+    ax.set_title("CUDA MPC (Python): Reverse Parking, Rotated Obstacles", fontsize=14, fontweight="bold", color="#111111", pad=10)
+    ax.set_xlabel("X Position [m]", fontsize=12)
+    ax.set_ylabel("Y Position [m]", fontsize=12)
+    ax.tick_params(axis="both", which="major", labelsize=10)
+    ax.set_xlim(-10, 10)
+    ax.set_ylim(-8, 8)
+
+    for m in range(len(BAY_CARS)):
+        ax.add_patch(patches.Polygon(obstacle_corners(m), closed=True, facecolor="#3a86ff", edgecolor="#293241", lw=2,
+                                     zorder=2, label="Obstacles" if m == 0 else None))
+    # Start and target poses: vehicle footprint, rear axle point and heading arrow
+    for (px, py, pth), col, lbl in (((x_act[0], y_act[0], th_act[0]), "#8E44AD", "Start Pose"), (TARGET, "#33b149", "Target Pose")):
+        ax.add_patch(patches.Polygon(vehicle_corners(px, py, pth), closed=True, facecolor="none", edgecolor=col, lw=1.8,
+                                     linestyle="--", zorder=3, label=lbl))
+        ax.plot(px, py, marker="o", color=col, markersize=7, linestyle="None", zorder=3.5)
+        ax.add_patch(patches.FancyArrowPatch((px, py), (px + 1.8 * np.cos(pth), py + 1.8 * np.sin(pth)),
+                                             color=col, arrowstyle="-|>", mutation_scale=18, lw=2.5, zorder=3.5))
+
+    # Car, wheels, heading, predicted paths and history
+    car_poly = ax.add_patch(patches.Polygon(np.zeros((4, 2)), closed=True, facecolor="#ee6c4d", edgecolor="black", lw=2, zorder=4))
+    wheel_patches = [ax.add_patch(patches.Polygon(np.zeros((4, 2)), closed=True, facecolor="black", edgecolor="black",
+                                                  alpha=0.9, zorder=5)) for _ in range(4)]
+    horizon_line, = ax.plot([], [], color="#454653", linestyle="--", lw=2.0, alpha=0.8, zorder=3, label="Predicted Path")
+    fl_pred_line, = ax.plot([], [], color="#f77f00", linestyle="--", lw=1.5, alpha=0.9, zorder=3, label="Predicted Front-Left Wheel")
+    fr_pred_line, = ax.plot([], [], color="#00a6b4", linestyle="--", lw=1.5, alpha=0.9, zorder=3, label="Predicted Front-Right Wheel")
+    history_line, = ax.plot([], [], color="#1d3557", lw=2.0, zorder=1, label="History")
+    heading_arrow = ax.add_patch(patches.FancyArrowPatch((0, 0), (0, 0), color="#28396c", arrowstyle="-|>", mutation_scale=20,
+                                                         lw=2, zorder=6))
+    hud = ax.text(0.04, 0.96, "", transform=ax.transAxes, fontsize=10.5, fontweight="bold", family="monospace",
+                  verticalalignment="top", zorder=100,
+                  bbox=dict(boxstyle="round,pad=0.4", facecolor="white", edgecolor="#888888", alpha=0.94))
+    ax.legend(loc="upper center", bbox_to_anchor=(0.5, -0.09), ncol=3, fontsize=9.5, frameon=True,
+              facecolor="#ffffff", edgecolor="black", framealpha=1.0)
+
+    # Right: 5 stacked telemetry plots: the whole run in gray, the part up to the current frame in color
+    panels = []
+    for row, (data, label, color, step) in enumerate([(x_act, r"$x$ [m]", "#1f77b4", False), (y_act, r"$y$ [m]", "#d81b60", False),
+                                                      (v_act, "Vel [m/s]", "#9467bd", True), (steer_act, "Steer [rad]", "#2ca02c", True),
+                                                      (freqs, "Freq [Hz]", "#8c564b", False)]):
+        a = fig.add_subplot(gs[row, 1], sharex=panels[0][0] if panels else None)
+        style = "steps-post" if step else "default"
+        a.plot(times, data, drawstyle=style, lw=1.4, color="gray", alpha=0.3)
+        a.set_ylabel(label, fontsize=11.5)
+        a.set_xlim(0.0, times[-1])
+        a.grid(True, linestyle="-", lw=1.2, alpha=0.3, color="#adb5bd")
+        a.tick_params(axis="both", which="major", labelsize=10)
+        line, = a.plot([], [], drawstyle=style, lw=2.3 if row < 3 else 2.0, color=color)
+        point, = a.plot([], [], "o", color=color, markersize=5.5)
+        panels.append((a, data, line, point))
+    ax_x, ax_y, ax_v, ax_s, ax_f = (p[0] for p in panels)
+    ax_x.set_title(f"States, Controls & Solver Frequency (N = {N})", fontsize=13.5, fontweight="bold", color="#111111")
+    ax_f.set_xlabel("Time [s]", fontsize=11.5)
+    ax_x.axhline(TARGET[0], color="black", linestyle="--", alpha=0.5, label="Target x")
+    ax_y.axhline(TARGET[1], color="black", linestyle="--", alpha=0.5, label="Target y")
+    ax_v.axhline(0.0, color="black", linestyle="--", alpha=0.5)
+    ax_s.axhline(0.6, color="red", linestyle="--", alpha=0.5, label="Constraint")
+    ax_s.axhline(-0.6, color="red", linestyle="--", alpha=0.5)
+    ax_f.axhline(med_hz, color="#8c564b", linestyle="--", alpha=0.65, lw=1.2, label=f"Median: {med_hz:,.0f} Hz")
+    for a, loc in ((ax_x, "upper right"), (ax_y, "upper right"), (ax_s, "upper right"), (ax_f, "lower right")):
+        a.legend(loc=loc, fontsize=9.5)
+
+    def pad_lim(a, d, pad=0.12):  # the first value is left out: the first solve is much slower
+        lo, hi = float(np.min(d[1:])), float(np.max(d[1:]))
+        a.set_ylim(lo - pad * (hi - lo), hi + pad * (hi - lo))
+
+    pad_lim(ax_x, x_act)
+    pad_lim(ax_y, y_act)
+    pad_lim(ax_v, v_act)
+    ax_s.set_ylim(-0.744, 0.744)
+    pad_lim(ax_f, freqs, pad=0.2)
+
+    wheel_offsets = [(WHEEL_BASE, W_CAR / 2), (WHEEL_BASE, -W_CAR / 2), (0.0, W_CAR / 2), (0.0, -W_CAR / 2)]
+
+    def draw_frame(i):
+        xc, yc, thc = x_act[i], y_act[i], th_act[i]
+        car_poly.set_xy(vehicle_corners(xc, yc, thc))
+        heading_arrow.set_positions((xc, yc), (xc + L_F * np.cos(thc), yc + L_F * np.sin(thc)))
+        c, s = np.cos(thc), np.sin(thc)
+        for w, (ox, oy) in enumerate(wheel_offsets):
+            wheel_patches[w].set_xy(wheel_corners(xc + c * ox - s * oy, yc + s * ox + c * oy, thc + (steer_act[i] if w < 2 else 0.0)))
+
+        # Predicted horizon: rear axle and front wheels
+        hx, hy, hth = horizons[i, :, 0], horizons[i, :, 1], horizons[i, :, 2]
+        ch, sh = np.cos(hth), np.sin(hth)
+        horizon_line.set_data(hx, hy)
+        fl_pred_line.set_data(hx + WHEEL_BASE * ch - (W_CAR / 2) * sh, hy + WHEEL_BASE * sh + (W_CAR / 2) * ch)
+        fr_pred_line.set_data(hx + WHEEL_BASE * ch + (W_CAR / 2) * sh, hy + WHEEL_BASE * sh - (W_CAR / 2) * ch)
+        history_line.set_data(x_act[:i + 1], y_act[:i + 1])
+        hud.set_text(f"Time  : {times[i]:5.2f} s\nFreq  : {freqs[i]:5.1f} Hz\nRMSE  : {rmse:.3f}\nMaxErr: {max_err:.3f}")
+        for _, data, line, point in panels:
+            line.set_data(times[:i + 1], data[:i + 1])
+            point.set_data([times[i]], [data[i]])
+
+    frame_ids = list(range(len(times)))
+    if show:
+        from matplotlib.animation import FuncAnimation
+        anim = FuncAnimation(fig, draw_frame, frames=frame_ids, interval=1000.0 / 15, repeat=True)  # noqa: F841
+        plt.show()
+        return
+    save_clean_gif(fig, draw_frame, frame_ids, gif_path, fps=15)
+    plt.close(fig)
+    print(f"Saved reverse parking animation to {gif_path}")
 
 
 def main():
