@@ -12,7 +12,9 @@ shared library (.so) and exposes a fast, zero-dependency NumPy interface.
 """
 
 import ctypes
+import glob
 import hashlib
+import importlib.util
 import os
 import re
 import shutil
@@ -932,14 +934,32 @@ def _visible_gpu_archs() -> str:
     return ",".join(sorted(archs))
 
 
+def _driver_cuda_version() -> Tuple[int, int]:
+    """Newest CUDA version the installed NVIDIA driver supports, e.g. (12, 2)."""
+    version = ctypes.c_int()
+    ctypes.CDLL("libcuda.so.1").cuDriverGetVersion(ctypes.byref(version))
+    return version.value // 1000, version.value % 1000 // 10
+
+
 def _find_nvcc() -> str:
+    """nvcc on PATH, or else the one installed by pip install "cuda-mpc[cuda13]", if the driver can run what it compiles."""
     nvcc = shutil.which("nvcc")
     if not nvcc:
-        raise RuntimeError("nvcc not found on PATH. Install the CUDA Toolkit to compile cuda_mpc solvers.")
+        spec = importlib.util.find_spec("nvidia")  # NVIDIA's pip packages install into nvidia/cu<major>/
+        roots = list(spec.submodule_search_locations or []) if spec else []
+        found = sorted(f for r in roots for f in glob.glob(os.path.join(r, "cu*", "bin", "nvcc")))
+        nvcc = found[-1] if found else None
+    driver = _driver_cuda_version()
+    if not nvcc:
+        pip_hint = ' or run: pip install "cuda-mpc[cuda13]"' if driver[0] >= 13 else ""
+        raise RuntimeError(f"nvcc not found. Install the CUDA Toolkit ({driver[0]}.x for your NVIDIA driver) and put nvcc on PATH{pip_hint}.")
     out = subprocess.run([nvcc, "--version"], stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True).stdout
     release = re.search(r"release (\d+)\.(\d+)", out)
     if release and (int(release.group(1)), int(release.group(2))) < (11, 8):
         raise RuntimeError(f"cuda_mpc needs CUDA Toolkit 11.8 or newer, but {nvcc} is {release.group(0)}.")
+    if release and int(release.group(1)) > driver[0]:
+        raise RuntimeError(f"{nvcc} is CUDA {release.group(1)}.{release.group(2)}, but your NVIDIA driver only supports CUDA "
+                           f"{driver[0]}.x. Update the driver, or install CUDA Toolkit {driver[0]}.x and put its nvcc on PATH.")
     return nvcc
 
 

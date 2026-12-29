@@ -12,10 +12,13 @@ horizon, horizon that does not fit in one cooperative launch) surface as Python
 RuntimeError with the library's message instead of terminating the interpreter, and the
 interpreter keeps working afterwards. Constraint parameters of another layout than the compiled
 list (other constraints, order or compile-time arguments) raise ValueError instead of being
-misread, and the compiled wrapper rejects a parameter array of the wrong length.
+misread, and the compiled wrapper rejects a parameter array of the wrong length. nvcc is found on
+PATH or in NVIDIA's pip packages, and one the driver is too old for is refused before compiling.
 """
 import os
 import sys
+import tempfile
+from unittest import mock
 import numpy as np
 
 sys.path.insert(0, os.path.join(os.path.dirname(__file__), "..", "python"))
@@ -55,8 +58,42 @@ def _expect_runtime_error(name, fn, must_contain):
     return False
 
 
-def main():
+def _test_find_nvcc():
+    """_find_nvcc with stand-ins for nvcc (scripts that print a version), PATH, the pip packages and the driver."""
+    from cuda_mpc import compiler
+
+    def script(folder, release):
+        os.makedirs(folder)
+        path = os.path.join(folder, "nvcc")
+        with open(path, "w") as f:
+            f.write(f"#!/bin/sh\necho 'Cuda compilation tools, release {release}, V{release}.0'\n")
+        os.chmod(path, 0o755)
+        return path
+
     ok = True
+    with tempfile.TemporaryDirectory() as tmp:
+        on_path = script(os.path.join(tmp, "toolkit"), "12.4")
+        from_pip = script(os.path.join(tmp, "nvidia", "cu13", "bin"), "13.5")
+
+        def find(driver, path="", pip=False):
+            spec = mock.Mock(submodule_search_locations=[os.path.join(tmp, "nvidia")]) if pip else None
+            with mock.patch.dict(os.environ, PATH=path), mock.patch.object(compiler.importlib.util, "find_spec", return_value=spec), \
+                    mock.patch.object(compiler, "_driver_cuda_version", return_value=driver):
+                return compiler._find_nvcc()
+
+        toolkit = os.path.dirname(on_path)
+        for name, got, want in (("nvcc: from pip", find((13, 0), pip=True), from_pip), ("nvcc: PATH first", find((13, 0), toolkit, True), on_path),
+                                ("nvcc: newer minor release", find((12, 2), toolkit), on_path)):
+            print(f"[{'ok' if got == want else 'FAIL'}] {name:<28} {os.path.relpath(got, tmp)}")
+            ok &= got == want
+        ok &= _expect_runtime_error("nvcc: missing, new driver", lambda: find((13, 0)), 'pip install "cuda-mpc[cuda13]"')
+        ok &= _expect_runtime_error("nvcc: missing, old driver", lambda: find((12, 2)), "CUDA Toolkit (12.x for your NVIDIA driver)")
+        ok &= _expect_runtime_error("nvcc: driver too old", lambda: find((12, 2), pip=True), "only supports CUDA 12.x")
+    return ok
+
+
+def main():
+    ok = _test_find_nvcc()
     ok &= _expect_runtime_error("horizon N = 0", lambda: cuda_mpc.compile_solver(_model(), N=0), "horizon N must be >= 1")
 
     def oversized():

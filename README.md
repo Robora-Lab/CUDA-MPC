@@ -139,6 +139,8 @@ You need an NVIDIA GPU (compute capability 7.0+), CUDA Toolkit 11.8+ and a C++17
 pip install cuda-mpc
 ```
 
+If you do not have the CUDA Toolkit and your driver supports CUDA 13 (see `nvidia-smi`), pip can install `nvcc` too: `pip install "cuda-mpc[cuda13]"`.
+
 Solvers are compiled for your GPU on first use, then cached.
 
 For the examples, the C++ library or development, clone the repository (the C++ build needs CMake 3.18+):
