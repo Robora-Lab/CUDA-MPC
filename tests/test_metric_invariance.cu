@@ -11,7 +11,7 @@
 //  1. Projection unit tests (random anisotropic RhoVec, non-unit E): every projection P(y)
 //     onto a convex set C must be feasible and satisfy the variational inequality
 //     (y - P)^T R (x - P) <= 0 for feasible x (checked along sampled feasible directions).
-//     Covers OBCA pair disks, swarm truncated dual cones and swarm Hildreth half-spaces.
+//     Covers OBCA pair disks, the joint projection of 3D OBCA, swarm truncated dual cones and swarm Hildreth half-spaces.
 //  2. OBCA end-to-end: an exact ADMM converges to the same QP optimum for any RhoVec, so a
 //     uniform and an anisotropic dual RhoVec must agree up to the float32 floor of this
 //     degenerate problem (~2e-2; two uniform RhoVec scales differ by ~1.4e-2). A biased pair
@@ -224,6 +224,168 @@ static bool test_swarm(std::mt19937& rng, int copy) {
 }
 
 // ============================================================
+//  3D OBCA: joint projection of an obstacle copy, pose Jacobian
+// ============================================================
+struct Body3D {
+    static constexpr int NX = 13, NU_CTRL = 4, NU = 4 + 24;
+    struct Params {};
+    __host__ __device__ static void dynamics(const float*, const float*, float*, const Params&) {}
+    __host__ __device__ static void jacobian(const float*, const float*, float*, float*, const Params&) {}
+};
+using Quat = cuda_mpc::QuaternionPose<13, 0, 1, 2, 3, 4, 5, 6>;
+struct QuatFD { // the same pose without its analytic Jacobian: finite differences
+    using Params = Quat::Params;
+    __host__ __device__ static void eval(const float* x, const Params& p, float* pos, float* R) { Quat::eval(x, p, pos, R); }
+};
+using OB3 = cuda_mpc::OBCA3DConstraint<Body3D, 2, Quat>;
+constexpr int NB3 = OB3::NX_BAR;
+using SV3 = cuda_mpc::SolverVectors<NB3, Body3D::NU>;
+
+__global__ void k_obca3d(int n, const float* wbar, float* w, float* data, const SV3* sv, OB3::Params p) {
+    const int t = blockIdx.x;
+    if (t >= n || threadIdx.x != 0) return;
+    float* d = data + (size_t)t * OB3::DATA_SIZE;
+    OB3::linearize(0, wbar + t * NB3, wbar + t * NB3, sv, p, d);
+    OB3::project_stage(1 + t % 2, w + t * NB3, d, sv, p);
+}
+
+// The 4 constraint functions of obstacle m, from their definition: G^T mu + R^T A^T lambda, and the distance
+static void obca3d_rows(const std::vector<double>& z, int m, const OB3::Params& p, double out[4]) {
+    const double w = z[3], a = z[4], b = z[5], c = z[6], s = 2 / (w * w + a * a + b * b + c * c);
+    const double R[9] = {1 - s * (b * b + c * c), s * (a * b - w * c), s * (a * c + w * b), s * (a * b + w * c), 1 - s * (a * a + c * c),
+                         s * (b * c - w * a), s * (a * c - w * b), s * (b * c + w * a), 1 - s * (a * a + b * b)};
+    const double *l = &z[17 + 12 * m], *mu = l + 6;
+    const float* Ro = p.obs_rot + 9 * m;
+    double L[3];
+    for (int i = 0; i < 3; ++i) L[i] = Ro[3 * i] * (l[0] - l[1]) + Ro[3 * i + 1] * (l[2] - l[3]) + Ro[3 * i + 2] * (l[4] - l[5]);
+    out[3] = 0;
+    for (int r = 0; r < 3; ++r) {
+        out[r] = mu[2 * r] - mu[2 * r + 1] + R[r] * L[0] + R[3 + r] * L[1] + R[6 + r] * L[2];
+        out[3] += L[r] * (z[r] - p.obs_center[3 * m + r]) - p.obs_half[3 * m + r] * (l[2 * r] + l[2 * r + 1])
+                - p.ego_g[2 * r] * mu[2 * r] - p.ego_g[2 * r + 1] * mu[2 * r + 1];
+    }
+}
+
+// The projected point satisfies the KKT conditions of min ||w - w0||_R over the linearized constraints
+static bool test_obca3d(std::mt19937& rng) {
+    constexpr int T = 2000;
+    std::uniform_real_distribution<float> U(-1.0f, 1.0f);
+    OB3::Params p;
+    for (int m = 0; m < 2; ++m) {
+        float x[13] = {}, pos[3];
+        for (int i = 3; i < 7; ++i) x[i] = U(rng);
+        Quat::eval(x, {}, pos, p.obs_rot + 9 * m);
+        for (int i = 0; i < 3; ++i) { p.obs_center[3 * m + i] = U(rng); p.obs_half[3 * m + i] = 0.6f + 0.4f * U(rng); }
+    }
+    for (float& g : p.ego_g) g = 0.3f + 0.2f * U(rng);
+
+    SV3 sv{};
+    for (int i = 0; i < NB3; ++i) { sv.EVec[i] = std::exp(0.5f * U(rng)); sv.EInvVec[i] = 1.0f / sv.EVec[i]; sv.RhoVec[i] = std::exp(2.0f * U(rng)); }
+    std::vector<float> wb((size_t)T * NB3), w0(wb.size()), w1(wb.size());
+    for (float& v : wb) v = U(rng);
+    for (float& v : w0) v = 2.0f * U(rng);
+    float *d_wb, *d_w, *d_data;
+    SV3* d_sv;
+    CUDA_MPC_CHECK(cudaMalloc(&d_wb, wb.size() * sizeof(float)));
+    CUDA_MPC_CHECK(cudaMalloc(&d_w, w0.size() * sizeof(float)));
+    CUDA_MPC_CHECK(cudaMalloc(&d_data, (size_t)T * OB3::DATA_SIZE * sizeof(float)));
+    CUDA_MPC_CHECK(cudaMalloc(&d_sv, sizeof(SV3)));
+    CUDA_MPC_CHECK(cudaMemcpy(d_wb, wb.data(), wb.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_MPC_CHECK(cudaMemcpy(d_w, w0.data(), w0.size() * sizeof(float), cudaMemcpyHostToDevice));
+    CUDA_MPC_CHECK(cudaMemcpy(d_sv, &sv, sizeof(SV3), cudaMemcpyHostToDevice));
+    k_obca3d<<<T, 32>>>(T, d_wb, d_w, d_data, d_sv, p);
+    CUDA_MPC_CHECK(cudaDeviceSynchronize());
+    CUDA_MPC_CHECK(cudaMemcpy(w1.data(), d_w, w1.size() * sizeof(float), cudaMemcpyDeviceToHost));
+    cudaFree(d_wb); cudaFree(d_w); cudaFree(d_data); cudaFree(d_sv);
+
+    double feas = 0, stat = 0, comp = 0;
+    int n_act = 0;
+    for (int t = 0; t < T; ++t) {
+        std::vector<double> z(NB3), J[4], g(NB3);
+        double res[4], gn = 0;
+        for (int i = 0; i < NB3; ++i) z[i] = (double)wb[t * NB3 + i] * sv.EInvVec[i];
+        for (auto& r : J) r.assign(NB3, 0.0);
+        obca3d_rows(z, t % 2, p, res);
+        res[3] -= p.d_min;
+        for (int i = 0; i < NB3; ++i) {
+            const double z0 = z[i], h = 1e-5;
+            double fp[4], fm[4];
+            z[i] = z0 + h; obca3d_rows(z, t % 2, p, fp);
+            z[i] = z0 - h; obca3d_rows(z, t % 2, p, fm);
+            z[i] = z0;
+            for (int r = 0; r < 4; ++r) {
+                J[r][i] = (fp[r] - fm[r]) / (2 * h) * sv.EInvVec[i];
+                res[r] += J[r][i] * ((double)w1[t * NB3 + i] - wb[t * NB3 + i]); // linearized rows at the projection
+            }
+            g[i] = sv.RhoVec[i] * ((double)w1[t * NB3 + i] - w0[t * NB3 + i]);
+            gn  += g[i] * g[i];
+        }
+        // R (w1 - w0) = J^T y with y_3 >= 0 and y_3 * distance = 0: y by least squares, then the residual
+        double A[4][5] = {}, y[4], rr = 0;
+        for (int r = 0; r < 4; ++r)
+            for (int i = 0; i < NB3; ++i) {
+                for (int q = 0; q < 4; ++q) A[r][q] += J[r][i] * J[q][i];
+                A[r][4] += J[r][i] * g[i];
+            }
+        for (int c = 0; c < 4; ++c)
+            for (int r = 0; r < 4; ++r) {
+                const double k = A[r][c] / A[c][c];
+                if (r != c) for (int q = c; q < 5; ++q) A[r][q] -= k * A[c][q];
+            }
+        for (int r = 0; r < 4; ++r) y[r] = A[r][4] / A[r][r];
+        for (int i = 0; i < NB3; ++i) {
+            double v = g[i];
+            for (int r = 0; r < 4; ++r) v -= J[r][i] * y[r];
+            rr += v * v;
+        }
+        gn = std::sqrt(gn) + 1e-6;
+        feas = std::max({feas, std::fabs(res[0]), std::fabs(res[1]), std::fabs(res[2]), -res[3]});
+        stat = std::max(stat, std::sqrt(rr) / gn);
+        comp = std::max({comp, -y[3] / gn, std::fabs(y[3] * res[3]) / gn});
+        n_act += res[3] < 1e-3;
+    }
+
+    double jerr = 0;
+    for (int t = 0; t < 200; ++t) {
+        float x[13], pos[3], R[9], J[2][39], F[2][39], n2 = 0;
+        for (float& v : x) v = U(rng);
+        for (int i = 3; i < 7; ++i) n2 += x[i] * x[i];
+        for (int i = 3; i < 7; ++i) x[i] /= std::sqrt(n2);
+        Quat::eval(x, {}, pos, R);
+        OB3::pose_jacobian(x, {}, R, J[0], J[1]);
+        cuda_mpc::OBCA3DConstraint<Body3D, 2, QuatFD>::pose_jacobian(x, {}, R, F[0], F[1]);
+        for (int i = 0; i < 39; ++i) jerr = std::max({jerr, (double)std::fabs(J[0][i] - F[0][i]), (double)std::fabs(J[1][i] - F[1][i])});
+    }
+    // {lambda >= 0, ||A^T lambda|| <= 1}: (l0 - l) / r = nu * (+-d) - m with nu, m >= 0, m . l = 0, nu (||d|| - 1) = 0
+    double nerr = 0;
+    int n_norm = 0;
+    for (int t = 0; t < 20000; ++t) {
+        float l[6], l0[6], r[6];
+        const float size = (t % 5 == 0) ? 30.0f : 2.0f;
+        for (int i = 0; i < 6; ++i) { l0[i] = l[i] = size * U(rng); r[i] = (t % 4 == 0) ? 0.5f : std::exp(2.0f * U(rng)); }
+        cuda_mpc::detail::project_obca_normal<1>(l, r);
+        double d[3], dn = 0, num = 0, den = 1e-12;
+        for (int i = 0; i < 3; ++i) { d[i] = (double)l[2 * i] - l[2 * i + 1]; dn += d[i] * d[i]; }
+        dn = std::sqrt(dn);
+        for (int i = 0; i < 6; ++i) {
+            const double c = (i & 1) ? -d[i / 2] : d[i / 2];
+            if (l[i] > 0) { num += c * ((double)l0[i] - l[i]) / r[i]; den += c * c; }
+        }
+        const double nu = num / den, scale = size / 0.13; // largest gradient size: |l0| / r
+        nerr = std::max({nerr, dn - 1.0, -nu / scale, dn < 1.0 - 1e-4 ? std::fabs(nu) / scale : 0.0});
+        for (int i = 0; i < 6; ++i) {
+            const double g = ((double)l0[i] - l[i]) / r[i] - nu * ((i & 1) ? -d[i / 2] : d[i / 2]);
+            nerr = std::max({nerr, -(double)l[i], (l[i] > 0 ? std::fabs(g) : g) / scale});
+        }
+        n_norm += nu > 1e-3;
+    }
+    const bool ok = feas < 2e-3 && stat < 2e-3 && comp < 2e-3 && n_act > T / 10 && n_act < 9 * T / 10 && jerr < 2e-3 && nerr < 1e-4;
+    printf("[proj] 3D OBCA joint projection            infeasibility %.1e  stationarity %.1e  complementarity %.1e  (%d of %d active)  "
+           "pose Jacobian %.1e  dual norm %.1e (%d of 20000 active)  %s\n", feas, stat, comp, n_act, T, jerr, nerr, n_norm, ok ? "ok" : "FAIL");
+    return ok;
+}
+
+// ============================================================
 //  OBCA end-to-end metric invariance
 // ============================================================
 static std::vector<float> solve_obca(bool anisotropic, std::vector<float>& traj_out) {
@@ -271,6 +433,7 @@ int main() {
     std::mt19937 rng(1234);
     bool ok = true;
     ok &= test_obca_pairs(rng);
+    ok &= test_obca3d(rng);
     ok &= test_swarm(rng, 2);
     ok &= test_swarm(rng, 1);
 

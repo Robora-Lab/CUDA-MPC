@@ -59,6 +59,12 @@ All constraints act on the stage vector `z = (x_k, u_{k-1})` of each horizon nod
   - `obs_min`, `obs_max`: the lower-left and upper-right corners of each obstacle before rotation, as `[x0, y0, x1, y1, ...]`. `obs_theta`: each obstacle's rotation about its center (rad, counter-clockwise; default 0).
   - `ego_g`: the vehicle's box as distances from its reference point `[front, rear, left, right]` (m). `d_min`: the minimum distance (m).
   - The method needs `8` dual variables per obstacle (`>= 0`), which the solver adds itself. To place them yourself, give the model `8 * n_obs` passive inputs after the controls (`NU = NU_CTRL + 8 * n_obs`; Python: `bicycle(n_obs=...)`).
+- **OBCA3D**: keeps a box-shaped body (a quadcopter, a robot's gripper or tool) at least `d_min` away from box obstacles, each with any rotation.
+  - `n_obs`: the number of obstacles.
+  - `pose`: where the body is. Either the 7 indices of its position and unit quaternion `(x, y, z, qw, qx, qy, qz)` among the model's states (C++: `QuaternionPose<NX, ...>`), or C++/CUDA statements that set `pos[0..2]` and `R[0..8]` (row-major, body to world) from the state `x`, e.g. a robot arm's forward kinematics (C++: a struct with `eval` and optionally `jacobian`). `params`: runtime parameters `p[...]` of these statements. `jacobian_body`: their geometric Jacobian (default: finite differences).
+  - `obs_min`, `obs_max`: the corners of each obstacle before rotation, as `[x0, y0, z0, x1, ...]`. `obs_rot`: a 3x3 rotation matrix per obstacle about its center (default: none).
+  - `ego_g`: the body's box as distances from its reference point along its own axes `[+x, -x, +y, -y, +z, -z]` (m). `d_min`: the minimum distance (m).
+  - The method needs `12` dual variables per obstacle (`>= 0`), which the solver adds itself. Several bodies of one model can each have their own OBCA3D.
 - **SwarmCollision**: keeps every pair of planar agents at least `2 * radius + epsilon` apart.
   - `n_agents`: the number of agents. Each agent has state `[px, py, vx, vy]` and control `[ax, ay]`. The method needs `3` dual variables per pair of agents, which the solver adds itself when the model has `NU = 2 * n_agents`. To place them yourself (e.g. to warm-start them through `u_prev`, as the swarm example does), use `NU = 2 * n_agents + 3 * n_agents (n_agents - 1) / 2`.
   - `radius`: each agent's radius (m). `epsilon`: extra safety gap (m).

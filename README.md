@@ -55,69 +55,74 @@ Closed-loop simulations from [`examples/`](examples/) (C++) and [`python/example
   </tr>
   <tr>
     <td align="center" width="50%">
+      <strong>Franka FR3 Peg Pick-and-Insert, 7-DOF (Python)</strong><br/>
+      <sub><code>N = 75</code> · <code>NX_BAR = 111</code> · <code>Box + 2×OBCA3D (6 Obstacles) + NonlinearEq + AffineEq + 2×VanishingQuadratic + SecondOrderCone</code> · <strong>69 Hz</strong></sub><br/><br/>
+      <img src="media/franka_pick_and_insert_py.gif" alt="Franka FR3 Peg Pick-and-Insert CUDA MPC" width="100%" />
+    </td>
+    <td align="center" width="50%">
       <strong>3D Quadrotor Vertical Loop at 1.5 g (Python)</strong><br/>
       <sub><code>N = 100</code> · <code>NX_BAR = 17</code> · <code>Box</code> · <strong>2,378 Hz</strong></sub><br/><br/>
       <img src="media/quad_flip_circle_py.gif" alt="3D Quadrotor Circle with Flips CUDA MPC" width="100%" />
     </td>
+  </tr>
+  <tr>
     <td align="center" width="50%">
       <strong>3D Quadrotor + Inverted Pendulum (C++)</strong><br/>
       <sub><code>N = 240</code> · <code>NX_BAR = 21</code> · Unconstrained · <strong>5,544 Hz</strong></sub><br/><br/>
       <img src="media/quadpend.gif" alt="Quadrotor Inverted Pendulum 3D CUDA MPC" width="100%" />
     </td>
-  </tr>
-  <tr>
     <td align="center" width="50%">
       <strong>3D Rocket Powered-Descent Soft Landing (Python)</strong><br/>
       <sub><code>N = 100</code> · <code>NX_BAR = 9</code> · <code>Box + 2×AffineSOC + 2×L2Ball</code> · <strong>19,051 Hz</strong></sub><br/><br/>
       <img src="media/rocket_landing_py.gif" alt="3D Rocket Powered Descent CUDA MPC" width="100%" />
     </td>
+  </tr>
+  <tr>
     <td align="center" width="50%">
       <strong>3D Spacecraft Orbital Rendezvous &amp; Docking (Python)</strong><br/>
       <sub><code>N = 80</code> · <code>NX_BAR = 9</code> · <code>Box + AffineSOC + 3×LinearIneq + 2×L2Ball</code> · <strong>27,971 Hz</strong></sub><br/><br/>
       <img src="media/orbital_docking_py.gif" alt="3D Spacecraft Orbital Rendezvous and Docking CUDA MPC" width="100%" />
     </td>
-  </tr>
-  <tr>
     <td align="center" width="50%">
       <strong>10-Agent Swarm Antipodal Swap (C++)</strong><br/>
       <sub><code>N = 100</code> · <code>NX_BAR = 195</code> · <code>Box + SwarmCollision (45 Pairs)</code> · <strong>199 Hz</strong></sub><br/><br/>
       <img src="media/swarm.gif" alt="10-Agent Swarm CUDA MPC" width="100%" />
     </td>
+  </tr>
+  <tr>
     <td align="center" width="50%">
       <strong>High-Speed Drift Parking, Pacejka Tires (Python)</strong><br/>
       <sub><code>N = 90</code> · <code>NX_BAR = 32</code> · <code>Box + OBCA (3 Obstacles)</code> · <strong>1,864 Hz</strong></sub><br/><br/>
       <img src="media/drift_parking_py.gif" alt="High-Speed Drift Parking CUDA MPC" width="100%" />
     </td>
-  </tr>
-  <tr>
     <td align="center" width="50%">
       <strong>Truck + Trailer Reverse Parking (C++)</strong><br/>
       <sub><code>N = 600</code> · <code>NX_BAR = 43</code> · <code>Box + 2×OBCA</code> · <strong>573 Hz</strong></sub><br/><br/>
       <img src="media/truck_parking.gif" alt="Truck and Trailer Reverse Parking CUDA MPC" width="100%" />
     </td>
+  </tr>
+  <tr>
     <td align="center" width="50%">
       <strong>Curbside Parallel Parking (Python)</strong><br/>
       <sub><code>N = 200</code> · <code>NX_BAR = 30</code> · <code>Box + OBCA (3 Obstacles)</code> · <strong>6,518 Hz</strong></sub><br/><br/>
       <img src="media/parallel_parking_py.gif" alt="Python Parallel Parking OBCA CUDA MPC" width="100%" />
     </td>
-  </tr>
-  <tr>
     <td align="center" width="50%">
       <strong>Reverse Parking into a Rotated Bay (Python)</strong><br/>
       <sub><code>N = 1000</code> · <code>NX_BAR = 22</code> · <code>Box + OBCA (2 Rotated Obstacles)</code> · <strong>4,864 Hz</strong></sub><br/><br/>
       <img src="media/reverse_parking_rotated_py.gif" alt="Reverse Parking Rotated Obstacles OBCA CUDA MPC" width="100%" />
     </td>
+  </tr>
+  <tr>
     <td align="center" width="50%">
       <strong>Cart-Pole Swing-Up (C++)</strong><br/>
       <sub><code>N = 480</code> · <code>NX_BAR = 5</code> · Unconstrained · <strong>5,276 Hz</strong></sub><br/><br/>
       <img src="media/cartpole.gif" alt="Cart-Pole Swing-Up CUDA MPC" width="100%" />
     </td>
-  </tr>
-  <tr>
-    <td align="center" colspan="2">
+    <td align="center" width="50%">
       <strong>Inverted Pendulum Swing-Up (C++)</strong><br/>
       <sub><code>N = 480</code> · <code>NX_BAR = 3</code> · Unconstrained · <strong>41,437 Hz</strong></sub><br/><br/>
-      <img src="media/pendulum.gif" alt="Inverted Pendulum Swing-Up CUDA MPC" width="50%" />
+      <img src="media/pendulum.gif" alt="Inverted Pendulum Swing-Up CUDA MPC" width="100%" />
     </td>
   </tr>
 </table>
@@ -275,6 +280,7 @@ List constraints in Python, or combine them with `CompositeConstraint<Model, ...
 | Mode switch | `SwitchComplementaritySet<Model, IS, N_G, N_R, IDX...>` | `cuda_mpc.SwitchComplementarity(is_idx, ir, ig, cone_slope)` | `(z[is] = 0, z[ig] = 0)` or `(z[ir] = 0, \|\|z[ig]\|\|_2 <= M z[is])` |
 | Vanishing quadratic | `VanishingQuadraticSet<Model, IS, IDX...>` / `SoftVanishingQuadraticSet<Model, IS, IDX...>` | `cuda_mpc.VanishingQuadratic(is_idx, indices, radius, center, direction, penalty)` | `z[is] >= 0, z[is] (\|\|z[indices] - center\|\|^2 - radius^2) <= 0`; with `penalty`, `<= sigma` at cost `penalty * sigma` |
 | Obstacle avoidance (OBCA) | `OBCAConstraint<Model, N_OBS, IX, IY, ITHETA>` | `cuda_mpc.OBCA(n_obs, pose, obs_min, obs_max, ego_g, d_min, obs_theta)` | Ego box with pose `(z[IX], z[IY], z[ITHETA])` keeps distance `>= d_min` from each rectangular obstacle |
+| 3D obstacle avoidance (OBCA3D) | `OBCA3DConstraint<Model, N_OBS, Pose>` | `cuda_mpc.OBCA3D(n_obs, pose, obs_min, obs_max, ego_g, d_min, obs_rot)` | Box-shaped body (quadcopter, gripper) with a pose from its states or from forward kinematics keeps distance `>= d_min` from each rotated box obstacle |
 | Multi-agent collision | `MultiAgentCollisionConstraint<Model, N_AGENTS, HILDRETH_SWEEPS>` | `cuda_mpc.SwarmCollision(n_agents, radius, epsilon, hildreth_sweeps, hildreth_tol)` | Pairwise `\|\|p_i - p_j\|\|_2 >= 2 * radius + epsilon` |
 | Combination | `CompositeConstraint<Model, Cs...>` | `constraints=[c1, c2, ...]` | Intersection of the listed sets; custom C++ constraint structs are also accepted |
 
@@ -326,9 +332,11 @@ Solve time is the CPU wall-clock time of the full synchronous `solver.solve(x, u
 | [`drift_parking_py`](python/examples/drift_parking_py.py) | Python | 90 | 32 | `Box + OBCA (3 Obstacles)` | 0.536 ms | **1,864 Hz** | From 43 km/h, handbrake spin (89.6° sideslip) into a parallel slot: stops `0.062 m` from center, clearance `+0.150 m` |
 | [`unitree_g1_flip_py --flip front`](python/examples/unitree_g1_flip_py.py) | Python | 90 | 34 | `Box + NonlinearEq (heel/toe contact, clearances, uprightness) + AffineEq (friction cone) + 6×Complementarity (contact/stick/slide) + 4×VanishingQuadratic (inelastic/upright)` | 0.658 ms | **1,519 Hz** | Full 6-DOF Unitree G1 humanoid standing frontflip (−360°): lands flat on both heel and toe `4 mm` from the target mark at `x = +0.40 m` (pitch error `1.23°`, peak foot height `1.30 m`, min head height `0.44 m`); crouch, launch, tuck and landing are not scheduled, and every solve, the first included, uses the same problem and settings |
 | [`unitree_g1_flip_py`](python/examples/unitree_g1_flip_py.py) | Python | 90 | 34 | `Box + NonlinearEq (heel/toe contact, clearances, uprightness) + AffineEq (friction cone) + 6×Complementarity (contact/stick/slide) + 4×VanishingQuadratic (inelastic/upright)` | 0.885 ms | **1,130 Hz** | Full 6-DOF Unitree G1 humanoid standing backflip (+360°): lands flat on both heel and toe `14 mm` from the target mark at `x = −0.40 m` (pitch error `2.84°`, peak foot height `1.02 m`, min head height `0.21 m`); crouch, launch, tuck and landing are not scheduled, and every solve, the first included, uses the same problem and settings |
+| [`franka_peg_in_hole_py`](python/examples/franka_peg_in_hole_py.py) | Python | 50 | 81 | `Box + 2×OBCA3D (5 Obstacles)` | 1.567 ms | **638 Hz** | 7-DOF Franka FR3 (full rigid-body dynamics, torque control) puts a held 40 mm square peg into a tilted 44 mm square hole: `59.7 mm` deep (target `60 mm`), `0.27 mm` off the axis, clearance `+0.25 mm`; one constant target |
 | [`truck_parking`](examples/truck_parking/) | C++ | 600 | 43 | `Box + 2×OBCA (2 Obstacles)` | 1.745 ms | **573 Hz** | Pulls forward, then reverses into a 3 m bay tilted 15°, truck and trailer clear by `0.201 m` |
 | [`swarm`](examples/swarm/) | C++ | 100 | 195 | `Box + SwarmCollision (45 Pairs)` | 5.038 ms | **199 Hz** | 10-agent swap (`goal_err = 0.001 m`, `min_sep = 1.589 m`) |
 | [`unitree_g1_walk_py`](python/examples/unitree_g1_walk_py.py) | Python | 60 | 56 | `Box + NonlinearEq (4 heel/toe contacts) + AffineEq (4 friction cones) + 12×Complementarity (contact/stick/slide) + 4×VanishingQuadratic (inelastic) + NonlinearIneq (ankle clearance) + LinearIneq (virtual-leg symmetry)` | 8.403 ms | **119 Hz** | Full 7-link, 9-DOF Unitree G1 humanoid (separate left/right hips, knees, ankles & heel/toe contacts) starts flat-footed from rest and walks `5.98 m` at a relaxed pace (`avg_vx = 0.85 m/s`, max pitch `7.66°`) with alternating heel-to-toe steps (`0.07 m` median swing sole clearance, `13%` of stance on the toe alone); no gait clock, phase schedule, footstep plan, or reference trajectory, and every solve, the first included, uses the same problem and `hold_state` initial guess |
+| [`franka_pick_and_insert_py`](python/examples/franka_pick_and_insert_py.py) | Python | 75 | 111 | `Box + 2×OBCA3D (6 Obstacles) + NonlinearEq (grasp offset) + AffineEq + 2×VanishingQuadratic (grasp only at the peg, lift only when held) + SecondOrderCone (approach cone)` | 14.430 ms | **69 Hz** | The same arm picks the peg from a stand and inserts it `59.8 mm` deep, `0.30 mm` off the axis, clearance `+1.45 mm`; no grasp schedule or waypoints |
 | [`unitree_g1_box_push_py`](python/examples/unitree_g1_box_push_py.py) | Python | 60 | 65 | `Box + NonlinearEq (heel/toe and hand contacts) + AffineEq (hand/box friction cones, box slip) + 4×SecondOrderCone (foot friction cones) + 9×Complementarity (contact, stick/slide) + 5×VanishingQuadratic (loaded feet stick, gentle touchdown) + 2×NonlinearIneq (box tipping, hands on the face, leg and ankle clearance) + LinearIneq (virtual-leg symmetry)` | 15.723 ms | **64 Hz** | 12-DOF Unitree G1 humanoid with arms starts upright `15 cm` from a `0.5 m` high, `10 kg` box, bends down and pushes it `1.49 m` to a target at `1.50 m` (`-1.5 cm` error, `0.04 m` foot slide, `95%` hand contact) in `6` alternating steps, then stops and holds; contacts, steps and push are not scheduled, there is no reference trajectory, and every solve, the first included, uses the same problem and settings |
 
 ---
@@ -337,7 +345,7 @@ Solve time is the CPU wall-clock time of the full synchronous `solver.solve(x, u
 
 ```bash
 ./build/examples/example_rocket --config examples/rocket/config.yaml --log-dir logs/rocket   # any of the 8 C++ examples
-python3 python/examples/orbital_docking_py.py --gif media/orbital_docking_py.gif           # any of the 9 Python examples
+python3 python/examples/orbital_docking_py.py --gif media/orbital_docking_py.gif           # any of the 11 Python examples
 python3 tests/run_all_tests.py                                                              # build and run the whole test suite on the GPU
 python3 scripts/generate_gifs.py                                                            # re-render the 8 C++ GIFs into media/
 ```
@@ -363,7 +371,7 @@ include/cuda_mpc/      Header-only library: solver.cuh (MPCSolver), common.cuh (
   constraints/         box, composite (cones, balls, linear), nonlinear, complementarity, OBCA and swarm constraints
   kernels/             linearization, trajectory and fused ADMM kernels
 python/cuda_mpc/       Python package: ModelSpec, constraint specs, cached nvcc compiler
-python/examples/       9 Python examples
+python/examples/       11 Python examples
 examples/              8 C++ examples (main.cu, config.yaml, animate.py) and shared helpers
 docs/constraints.md    Every constraint parameter, per-node values and masks
 tests/                 C++ and Python tests; run_all_tests.py runs them all

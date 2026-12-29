@@ -5,10 +5,14 @@
 // B. Akbari and M. Greeff, "CUDA MPC: A GPU-Native Solver for Model Predictive Control,"
 // arXiv:2608.03051, 2026.
 //
-// OBCAConstraint: optimization-based collision avoidance between a rectangular vehicle (or several
-// bodies of one model) and rectangular obstacles, through dual multipliers the solver places itself.
+// Optimization-based collision avoidance (OBCA) through dual multipliers the solver places itself:
+//   OBCAConstraint:   planar, a rectangular vehicle (or several bodies of one model) and rectangular obstacles
+//   OBCA3DConstraint: 3D, a box-shaped body (a quadcopter, a robot's gripper or tool) and rotated box obstacles
 
 #pragma once
+
+#include <type_traits>
+#include <utility>
 
 #include "../common.cuh"
 #include "../linalg.cuh"
@@ -481,5 +485,358 @@ struct OBCAConstraint {
     }
 };
 
-} // namespace cuda_mpc
+// ============================================
+//      3D OBCA: BOX-SHAPED BODY VS. BOX OBSTACLES
+// ============================================
+// The body is the box {pos + R y : G y <= g} with pose (pos, R) = Pose(x); obstacle m is {q : A_m q <= b_m}.
+// They are at least d_min apart iff there are lambda_m, mu_m >= 0 (6 each) with
+//     (A_m pos - b_m)^T lambda_m - g^T mu_m >= d_min,    G^T mu_m + R^T A_m^T lambda_m = 0,    ||A_m^T lambda_m|| <= 1.
+//
+// Pose is a user struct, evaluated once per stage and SQP iteration at the current state x (physical units):
+//     struct Pose {
+//         struct Params { ... };                                       // trivially copyable; may be empty
+//         __host__ __device__ static void eval(const float* x, const Params& p, float* pos, float* R);
+//                                                                      // pos[3], R[9] row-major, body to world
+//         // Optional geometric Jacobian, row-major 3 x NX (pre-zeroed): d(pos) = Jv dx and the world-frame
+//         // rotation increment Jw dx. Without it central finite differences of eval are used.
+//         __host__ __device__ static void jacobian(const float* x, const Params& p, float* Jv, float* Jw);
+//     };
+// QuaternionPose below is the one of a free rigid body; a robot arm gives its forward kinematics. Several
+// bodies of one model can each have their own OBCA3DConstraint in a CompositeConstraint.
+//
+// Uses 12 * N_OBS dual multipliers (>= 0) from index D0 on: lambda_m at D0 + 12 m + 0..5, mu_m at D0 + 12 m + 6..11,
+// each ordered (+axis 0, -axis 0, +axis 1, -axis 1, +axis 2, -axis 2). The solver places them itself (hidden) for a model
+// without passive inputs, or the model carries them (NU = NU_CTRL + 12 * N_OBS), as for OBCAConstraint.
+//
+// Consensus copies (COPIES = 1 + N_OBS, no pair constraints):
+//   Copy 0:     box bounds [XMin, XMax] (inputs & mu >= 0), and exactly {lambda_m >= 0, ||A_m^T lambda_m|| <= 1} on each
+//               lambda_m, where A_m^T lambda_m = (lambda_0 - lambda_1, lambda_2 - lambda_3, lambda_4 - lambda_5) in the obstacle's axes
+//   Copy 1 + m: exact joint projection onto obstacle m's linearized distance half-space and 3 alignment equations;
+//               it holds only the pose states and obstacle m's own duals
 
+namespace detail {
+
+template <typename Pose, typename P, typename = void>
+struct has_pose_jacobian : std::false_type {};
+template <typename Pose, typename P>
+struct has_pose_jacobian<Pose, P, std::void_t<decltype(Pose::jacobian(
+    static_cast<const float*>(nullptr), std::declval<const P&>(), static_cast<float*>(nullptr), static_cast<float*>(nullptr)))>>
+    : std::true_type {};
+
+// Exact projection of l = (l0+, l0-, l1+, l1-, l2+, l2-) onto {l >= 0, ||(l0+ - l0-, l1+ - l1-, l2+ - l2-)|| <= 1} in the metric
+// diag(1 / r), r[STRIDE * t] the inverse weight of entry t. For a multiplier nu >= 0 of the norm the axes separate, each in
+// closed form (a pair pulled together, or one entry at 0); nu solves ||d(nu)|| = 1, found by Newton on 1 / ||d|| (nearly linear in nu),
+// with bisection where a step leaves the bracket.
+template <int STRIDE>
+__host__ __device__ __forceinline__ void project_obca_normal(float* l, const float* r) {
+    const float l0[6] = {l[0], l[1], l[2], l[3], l[4], l[5]};
+    float nu = 0.0f, lo = 0.0f, hi = 1e30f;
+    for (int it = 0; it < 12; ++it) {
+        float dd = 0.0f, dg = 0.0f; // ||d||^2 and -d . d'(nu)
+        #pragma unroll
+        for (int i = 0; i < 3; ++i) {
+            const float ra = r[STRIDE * 2 * i], rb = r[STRIDE * (2 * i + 1)], a0 = l0[2 * i], b0 = l0[2 * i + 1];
+            float ri = ra + rb, q = 1.0f / (1.0f + nu * ri), d = (a0 - b0) * q;
+            float a = a0 - nu * ra * d, b = b0 + nu * rb * d;
+            if (b0 < 0.0f && b < 0.0f)      { ri = ra; q = 1.0f / (1.0f + nu * ra); a = fmaxf(a0 * q, 0.0f); b = 0.0f; d = a; }
+            else if (a0 < 0.0f && a < 0.0f) { ri = rb; q = 1.0f / (1.0f + nu * rb); b = fmaxf(b0 * q, 0.0f); a = 0.0f; d = -b; }
+            l[2 * i] = a;
+            l[2 * i + 1] = b;
+            dd += d * d;
+            dg += d * d * ri * q;
+        }
+        if ((nu == 0.0f && dd <= 1.0f) || fabsf(dd - 1.0f) < 2e-6f) return;
+        if (dd > 1.0f) lo = nu; else hi = nu;
+        nu += (sqrtf(dd) - 1.0f) * dd / dg;
+        if (!(nu > lo && nu < hi)) nu = 0.5f * (lo + hi);
+    }
+}
+
+} // namespace detail
+
+// Pose of a free rigid body (e.g. a quadcopter): position x[IX], x[IY], x[IZ] and unit quaternion x[QW], x[QX], x[QY], x[QZ]
+template <int NX, int IX, int IY, int IZ, int QW, int QX, int QY, int QZ>
+struct QuaternionPose {
+    static_assert(IX >= 0 && IX < NX && IY >= 0 && IY < NX && IZ >= 0 && IZ < NX && QW >= 0 && QW < NX
+                  && QX >= 0 && QX < NX && QY >= 0 && QY < NX && QZ >= 0 && QZ < NX,
+                  "QuaternionPose: the pose indices must be states (0 .. NX - 1)");
+    struct Params {};
+
+    __host__ __device__ static void eval(const float* x, const Params&, float* pos, float* R) {
+        pos[0] = x[IX]; pos[1] = x[IY]; pos[2] = x[IZ];
+        const float s = 2.0f / (x[QW] * x[QW] + x[QX] * x[QX] + x[QY] * x[QY] + x[QZ] * x[QZ]);
+        const float w = x[QW], a = x[QX], b = x[QY], c = x[QZ];
+        R[0] = 1.0f - s * (b * b + c * c); R[1] = s * (a * b - w * c);        R[2] = s * (a * c + w * b);
+        R[3] = s * (a * b + w * c);        R[4] = 1.0f - s * (a * a + c * c); R[5] = s * (b * c - w * a);
+        R[6] = s * (a * c - w * b);        R[7] = s * (b * c + w * a);        R[8] = 1.0f - s * (a * a + b * b);
+    }
+
+    __host__ __device__ static void jacobian(const float* x, const Params&, float* Jv, float* Jw) {
+        Jv[IX] = 1.0f; Jv[NX + IY] = 1.0f; Jv[2 * NX + IZ] = 1.0f;
+        const float s = 2.0f / (x[QW] * x[QW] + x[QX] * x[QX] + x[QY] * x[QY] + x[QZ] * x[QZ]);
+        const float w = s * x[QW], a = s * x[QX], b = s * x[QY], c = s * x[QZ];
+        Jw[QW] = -a;          Jw[QX] = w;           Jw[QY] = -c;          Jw[QZ] = b;
+        Jw[NX + QW] = -b;     Jw[NX + QX] = c;      Jw[NX + QY] = w;      Jw[NX + QZ] = -a;
+        Jw[2 * NX + QW] = -c; Jw[2 * NX + QX] = -b; Jw[2 * NX + QY] = a;  Jw[2 * NX + QZ] = w;
+    }
+};
+
+template <typename Model, int N_OBS, typename Pose, int DUAL0 = -1>
+struct OBCA3DConstraint {
+    using Traits = ModelTraits<Model>;
+    static constexpr int NX      = Traits::NX;
+    static constexpr int NU_CTRL = Traits::NU_CTRL;
+    static constexpr int NX_BAR  = Traits::NX_BAR;
+    static constexpr int NU      = Traits::NU;
+    static constexpr int N_DUAL  = 12;             // per obstacle
+    static constexpr int D0      = (DUAL0 >= 0) ? DUAL0 : NX + NU_CTRL;
+
+    static_assert(N_OBS >= 1, "OBCA3DConstraint requires N_OBS >= 1");
+    static_assert(DUAL0 >= 0 ? (D0 >= NX + NU_CTRL && D0 + N_DUAL * N_OBS <= NX_BAR)
+                             : (Traits::N_DUAL == 0 || Traits::N_DUAL == N_DUAL * N_OBS),
+                  "OBCA3DConstraint: give the model no passive inputs (the solver adds the 12 * N_OBS duals) "
+                  "or exactly NU - NU_CTRL = 12 * N_OBS of them");
+
+    // Duals placed by the solver when the model has none
+    static constexpr int AUX = (DUAL0 < 0 && Traits::N_DUAL == 0) ? N_DUAL * N_OBS : 0;
+    template <typename LM, int OFF, int> using Rebind = OBCA3DConstraint<LM, N_OBS, Pose, (AUX > 0) ? OFF : D0>;
+    __host__ static void aux_bounds(int, float* lo, float*) { *lo = 0.0f; } // lambda, mu >= 0
+
+    static constexpr int  COPIES       = 1 + N_OBS;
+    static constexpr int  PAIRS        = 0;
+    static constexpr bool MASKED       = true;
+    static constexpr bool HAS_WARP_PROJECT = true;
+    static constexpr bool BUILT_IN_BOX = true; // copy 0 projects onto the box bounds (a listed box merges into it)
+
+    // Per obstacle, cached once per SQP iteration: bitmask of the pose states in use, their number n and indices, then
+    // for the n + 12 active columns c (the pose states, then the duals): R^-1_c, E_c (3 rows), and f_c, the distance row
+    // made R^-1-orthogonal to E; right-hand sides e (3) and h; (E R^-1 E^T)^-1; 1 / (f R^-1 f^T)
+    static constexpr int MASK_WORDS = (NX + 31) / 32;
+    static constexpr int MAX_COLS   = NX + N_DUAL;
+    static constexpr int OFF_N      = MASK_WORDS;
+    static constexpr int OFF_IDX    = OFF_N + 1;
+    static constexpr int OFF_COL    = OFF_IDX + NX;
+    static constexpr int COL_DATA   = 5;               // R^-1, E (3), f
+    static constexpr int OFF_E      = OFF_COL + COL_DATA * MAX_COLS;
+    static constexpr int OFF_H      = OFF_E + 3;
+    static constexpr int OFF_GINV   = OFF_H + 1;
+    static constexpr int OFF_FINV   = OFF_GINV + 9;
+    static constexpr int OBS_DATA   = OFF_FINV + 1;
+    static constexpr int DATA_SIZE  = N_OBS * OBS_DATA;
+
+    struct Params {
+        float obs_center[3 * N_OBS];   // obstacle centers (world)
+        float obs_half[3 * N_OBS];     // half-extents along the obstacle's own axes
+        float obs_rot[9 * N_OBS];      // rotations, row-major, obstacle to world
+        float ego_g[6];                // the body box from its reference point: extents along +x, -x, +y, -y, +z, -z
+        float d_min;                   // minimum distance (m)
+        typename Pose::Params pose;
+
+        __host__ Params() : ego_g{0.5f, 0.5f, 0.5f, 0.5f, 0.5f, 0.5f}, d_min(0.1f), pose{} {
+            for (int i = 0; i < 3 * N_OBS; ++i) { obs_center[i] = 100.0f; obs_half[i] = 0.5f; }
+            for (int i = 0; i < 9 * N_OBS; ++i) obs_rot[i] = (i % 9 % 4 == 0) ? 1.0f : 0.0f;
+        }
+    };
+
+    __host__ __device__ static constexpr bool is_lambda(int i) {
+        return i >= D0 && i < D0 + N_DUAL * N_OBS && (i - D0) % N_DUAL < 6;
+    }
+
+    __device__ static constexpr bool in_copy(int j, int i) {
+        return j == 0 || i < NX || (i >= D0 + N_DUAL * (j - 1) && i < D0 + N_DUAL * j);
+    }
+
+    __device__ static bool in_copy(int j, int i, const float* data) {
+        if (j == 0) return true;
+        if (i >= NX) return i >= D0 + N_DUAL * (j - 1) && i < D0 + N_DUAL * j;
+        return ((detail::load_u32(data + (j - 1) * OBS_DATA + (i >> 5)) >> (i & 31)) & 1u) != 0u;
+    }
+
+    // Geometric Jacobian of the pose at x, by central differences if Pose has none
+    __host__ __device__ static void pose_jacobian(const float* x, const typename Pose::Params& p, const float* R, float* Jv, float* Jw) {
+        for (int i = 0; i < 3 * NX; ++i) { Jv[i] = 0.0f; Jw[i] = 0.0f; }
+        if constexpr (detail::has_pose_jacobian<Pose, typename Pose::Params>::value) {
+            Pose::jacobian(x, p, Jv, Jw);
+        } else {
+            constexpr float eps = 1e-2f;
+            float xt[NX], p0[3], p1[3], R0[9], R1[9];
+            for (int i = 0; i < NX; ++i) xt[i] = x[i];
+            for (int c = 0; c < NX; ++c) {
+                xt[c] = x[c] + eps; Pose::eval(xt, p, p1, R1);
+                xt[c] = x[c] - eps; Pose::eval(xt, p, p0, R0);
+                xt[c] = x[c];
+                for (int i = 0; i < 3; ++i) Jv[i * NX + c] = (p1[i] - p0[i]) / (2.0f * eps);
+                float S[9]; // dR R^T, skew-symmetric to first order
+                for (int i = 0; i < 3; ++i)
+                    for (int j = 0; j < 3; ++j) {
+                        S[i * 3 + j] = 0.0f;
+                        for (int k = 0; k < 3; ++k) S[i * 3 + j] += (R1[i * 3 + k] - R0[i * 3 + k]) * R[j * 3 + k];
+                    }
+                Jw[c]          = (S[7] - S[5]) / (4.0f * eps);
+                Jw[NX + c]     = (S[2] - S[6]) / (4.0f * eps);
+                Jw[2 * NX + c] = (S[3] - S[1]) / (4.0f * eps);
+            }
+        }
+    }
+
+    __device__ static void linearize(
+        int /*k*/, const float* w, const float* /*wp*/,
+        const SolverVectors<NX_BAR, NU>* sv,
+        const Params& p, float* data
+    ) {
+        float x[NX], pos[3], R[9], Jv[3 * NX], Jw[3 * NX];
+        for (int i = 0; i < NX; ++i) x[i] = w[i] * sv->EInvVec[i];
+        Pose::eval(x, p.pose, pos, R);
+        pose_jacobian(x, p.pose, R, Jv, Jw);
+
+        for (int m = 0; m < N_OBS; ++m) {
+            float* d = data + m * OBS_DATA;
+            const float* Ro = p.obs_rot + 9 * m;
+            const int l0 = D0 + N_DUAL * m;
+
+            // Normal L = A^T lambda, the obstacle-frame offset of the body, and L in the body frame's axes
+            float dl[3], L[3];
+            for (int i = 0; i < 3; ++i) dl[i] = w[l0 + 2 * i] * sv->EInvVec[l0 + 2 * i] - w[l0 + 2 * i + 1] * sv->EInvVec[l0 + 2 * i + 1];
+            for (int i = 0; i < 3; ++i) L[i] = Ro[3 * i] * dl[0] + Ro[3 * i + 1] * dl[1] + Ro[3 * i + 2] * dl[2];
+
+            float e[3] = {0.0f, 0.0f, 0.0f}, h = p.d_min;
+            unsigned mask[MASK_WORDS] = {};
+            int n = 0;
+            float* col = d + OFF_COL;
+
+            // Pose states: d(distance) = L . Jv dx,  d(R^T L) = R^T (L x Jw dx)
+            for (int c = 0; c < NX; ++c) {
+                const float v0 = Jv[c], v1 = Jv[NX + c], v2 = Jv[2 * NX + c];
+                const float w0 = Jw[c], w1 = Jw[NX + c], w2 = Jw[2 * NX + c];
+                if (v0 == 0.0f && v1 == 0.0f && v2 == 0.0f && w0 == 0.0f && w1 == 0.0f && w2 == 0.0f) continue;
+                const float t0 = L[1] * w2 - L[2] * w1, t1 = L[2] * w0 - L[0] * w2, t2 = L[0] * w1 - L[1] * w0;
+                const float ei = sv->EInvVec[c];
+                col[0] = 1.0f / fmaxf(sv->RhoVec[c], 1e-12f);
+                for (int r = 0; r < 3; ++r) {
+                    const float ec = R[r] * t0 + R[3 + r] * t1 + R[6 + r] * t2;
+                    e[r] += ec * x[c];
+                    col[1 + r] = ec * ei;
+                }
+                const float fc = L[0] * v0 + L[1] * v1 + L[2] * v2;
+                h += fc * x[c];
+                col[4] = fc * ei;
+                detail::store_i32(d + OFF_IDX + n, c);
+                mask[c >> 5] |= (1u << (c & 31));
+                ++n;
+                col += COL_DATA;
+            }
+            for (int mw = 0; mw < MASK_WORDS; ++mw) detail::store_u32(d + mw, mask[mw]);
+            detail::store_i32(d + OFF_N, n);
+
+            // Duals: lambda_(+-i) has the obstacle's normal +-a_i, mu_(+-r) the body's normal +-r
+            for (int t = 0; t < N_DUAL; ++t, col += COL_DATA) {
+                const int  i  = (t % 6) / 2;
+                const float s = (t & 1) ? -1.0f : 1.0f, ei = sv->EInvVec[l0 + t];
+                col[0] = 1.0f / fmaxf(sv->RhoVec[l0 + t], 1e-12f);
+                if (t < 6) {
+                    const float a0 = Ro[i], a1 = Ro[3 + i], a2 = Ro[6 + i];
+                    for (int r = 0; r < 3; ++r) col[1 + r] = s * (R[r] * a0 + R[3 + r] * a1 + R[6 + r] * a2) * ei;
+                    const float off = a0 * (pos[0] - p.obs_center[3 * m]) + a1 * (pos[1] - p.obs_center[3 * m + 1])
+                                    + a2 * (pos[2] - p.obs_center[3 * m + 2]);
+                    col[4] = (s * off - p.obs_half[3 * m + i]) * ei;
+                } else {
+                    for (int r = 0; r < 3; ++r) col[1 + r] = (r == i) ? s * ei : 0.0f;
+                    col[4] = -p.ego_g[t - 6] * ei;
+                }
+            }
+
+            // G = E R^-1 E^T and f <- f - (f R^-1 E^T) G^-1 E, so the two projections decouple
+            const int nc = n + N_DUAL;
+            float G[9] = {1e-8f, 0.0f, 0.0f, 0.0f, 1e-8f, 0.0f, 0.0f, 0.0f, 1e-8f}, fE[3] = {0.0f, 0.0f, 0.0f};
+            col = d + OFF_COL;
+            for (int t = 0; t < nc; ++t, col += COL_DATA)
+                for (int r = 0; r < 3; ++r) {
+                    const float a = col[0] * col[1 + r];
+                    for (int q = 0; q < 3; ++q) G[3 * r + q] += a * col[1 + q];
+                    fE[r] += a * col[4];
+                }
+            float* Gi = d + OFF_GINV;
+            spd_inverse<3>(G, Gi);
+            float y[3], ff = 0.0f;
+            for (int r = 0; r < 3; ++r) y[r] = Gi[3 * r] * fE[0] + Gi[3 * r + 1] * fE[1] + Gi[3 * r + 2] * fE[2];
+            col = d + OFF_COL;
+            for (int t = 0; t < nc; ++t, col += COL_DATA) {
+                col[4] -= y[0] * col[1] + y[1] * col[2] + y[2] * col[3];
+                ff += col[0] * col[4] * col[4];
+            }
+            for (int r = 0; r < 3; ++r) d[OFF_E + r] = e[r];
+            d[OFF_H]    = h - (y[0] * e[0] + y[1] * e[1] + y[2] * e[2]);
+            d[OFF_FINV] = (ff > 1e-12f) ? 1.0f / ff : 0.0f;
+        }
+    }
+
+    __device__ static float project_elem(int j, int i, float w, const SolverVectors<NX_BAR, NU>* sv, const Params&) {
+        return (j == 0 && !is_lambda(i)) ? fmaxf(sv->XMin[i], fminf(sv->XMax[i], w)) : w;
+    }
+
+    // Node-aware form used by the solver: honours per-node box bounds (set_stage_constraint_params)
+    __device__ static float project_elem(int j, int i, int node, float w, const SolverVectors<NX_BAR, NU>* sv, const Params&) {
+        return (j == 0 && !is_lambda(i)) ? clamp_to_bounds(sv, node, i, w) : w;
+    }
+
+    // Exact metric projection of copy j onto {E w = e, f w >= h} of obstacle j - 1. With f R^-1 E^T = 0 the step onto
+    // the subspace leaves f w unchanged, so both steps follow from one pass over the active columns. The G lanes of a
+    // sub-warp (G a power of two) share the columns; G = 1 is the single-lane form.
+    __device__ __forceinline__ static void project_obstacle(int m, float* w, const float* data, int sub_lane, int G, unsigned group_mask) {
+        const float* d  = data + m * OBS_DATA;
+        const int    n  = detail::load_i32(d + OFF_N);
+        const int    l0 = D0 + N_DUAL * m;
+
+        float r0 = 0.0f, r1 = 0.0f, r2 = 0.0f, fw = 0.0f;
+        for (int t = sub_lane; t < n + N_DUAL; t += G) {
+            const float* col = d + OFF_COL + COL_DATA * t;
+            const float  v   = w[(t < n) ? detail::load_i32(d + OFF_IDX + t) : l0 + t - n];
+            r0 += col[1] * v;
+            r1 += col[2] * v;
+            r2 += col[3] * v;
+            fw += col[4] * v;
+        }
+        for (int o = G >> 1; o > 0; o >>= 1) {
+            r0 += __shfl_xor_sync(group_mask, r0, o);
+            r1 += __shfl_xor_sync(group_mask, r1, o);
+            r2 += __shfl_xor_sync(group_mask, r2, o);
+            fw += __shfl_xor_sync(group_mask, fw, o);
+        }
+        r0 -= d[OFF_E]; r1 -= d[OFF_E + 1]; r2 -= d[OFF_E + 2];
+
+        const float* Gi = d + OFF_GINV;
+        const float y0 = Gi[0] * r0 + Gi[1] * r1 + Gi[2] * r2;
+        const float y1 = Gi[3] * r0 + Gi[4] * r1 + Gi[5] * r2;
+        const float y2 = Gi[6] * r0 + Gi[7] * r1 + Gi[8] * r2;
+        const float yf = fmaxf(d[OFF_H] - fw, 0.0f) * d[OFF_FINV];
+        for (int t = sub_lane; t < n + N_DUAL; t += G) { // distinct columns: the lanes never write the same entry
+            const float* col = d + OFF_COL + COL_DATA * t;
+            const int    c   = (t < n) ? detail::load_i32(d + OFF_IDX + t) : l0 + t - n;
+            w[c] += col[0] * (yf * col[4] - y0 * col[1] - y1 * col[2] - y2 * col[3]);
+        }
+    }
+
+    // Sets of copy j; obstacles of copy 0 and columns of the others are shared by the G lanes of a sub-warp
+    __device__ static void project_stage_warp(
+        int j, float* w, const float* data, const SolverVectors<NX_BAR, NU>*, const Params&, int sub_lane, int G, unsigned group_mask
+    ) {
+        if (j == 0) {
+            for (int m = sub_lane; m < N_OBS; m += G) {
+                const float* d = data + m * OBS_DATA;
+                detail::project_obca_normal<COL_DATA>(w + D0 + N_DUAL * m, d + OFF_COL + COL_DATA * detail::load_i32(d + OFF_N));
+            }
+        } else if (j <= N_OBS) {
+            project_obstacle(j - 1, w, data, sub_lane, G, group_mask);
+        }
+    }
+
+    __device__ static void project_stage(int j, float* w, const float* data, const SolverVectors<NX_BAR, NU>* sv, const Params& p) {
+        project_stage_warp(j, w, data, sv, p, 0, 1, 0u);
+    }
+
+    __host__ __device__ static void pair_members(int, int* a, int* b) { *a = 0; *b = 0; }
+    __host__ __device__ static int  pair_of(int, int* partner, float* sign) { *partner = -1; *sign = 0.0f; return -1; }
+    __device__ static void project_pairs(float*, const float*, const Params&) {}
+};
+
+} // namespace cuda_mpc

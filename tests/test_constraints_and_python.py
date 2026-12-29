@@ -1958,6 +1958,76 @@ def test_static_constraint_data_follows_changes():
     assert all(v == 0.0 for v in errs.values()), f"stale constraint data after a change: {errs}"
 
 
+
+def test_obca3d_quadcopter():
+    """
+    OBCA3D with the pose given as states: a quadcopter (13 states) flies past two rotated boxes to a goal behind them.
+    The true distance between its box and the obstacles (accelerated projected gradient) must stay above zero in closed loop,
+    and the straight line to the goal must be blocked.
+    """
+    def rot(q):
+        w, a, b, c = q / np.linalg.norm(q)
+        return np.array([[1 - 2 * (b * b + c * c), 2 * (a * b - w * c), 2 * (a * c + w * b)],
+                         [2 * (a * b + w * c), 1 - 2 * (a * a + c * c), 2 * (b * c - w * a)],
+                         [2 * (a * c - w * b), 2 * (b * c + w * a), 1 - 2 * (a * a + b * b)]])
+
+    def dist(pa, Ra, ha, pb, Rb, hb):
+        y, z, t, h = np.zeros(6), np.zeros(6), 1.0, np.r_[ha, hb]
+        for _ in range(300):
+            d = pa + Ra @ y[:3] - pb - Rb @ y[3:]
+            new, t1 = np.clip(y - 0.5 * np.r_[Ra.T @ d, -Rb.T @ d], -h, h), (1 + np.sqrt(1 + 4 * t * t)) / 2
+            y, z, t = new + (t - 1) / t1 * (new - z), new, t1
+        return float(np.linalg.norm(pa + Ra @ z[:3] - pb - Rb @ z[3:]))
+
+    def f(x, u):
+        w, a, b, c = x[3:7]
+        p, q, r = x[10:13]
+        return np.r_[x[7:10], 0.5 * np.array([-a * p - b * q - c * r, w * p + b * r - c * q, w * q - a * r + c * p, w * r + a * q - b * p]),
+                     rot(x[3:7])[:, 2] * u[0] - [0, 0, 9.81], u[1:4]]
+
+    dynamics = """
+        const float qw = x[3], qx = x[4], qy = x[5], qz = x[6], wx = x[10], wy = x[11], wz = x[12];
+        for (int i = 0; i < 3; ++i) { dx[i] = x[7 + i]; dx[10 + i] = u[1 + i]; }
+        dx[3] = 0.5f*(-qx*wx - qy*wy - qz*wz);  dx[4] = 0.5f*(qw*wx + qy*wz - qz*wy);
+        dx[5] = 0.5f*(qw*wy - qx*wz + qz*wx);   dx[6] = 0.5f*(qw*wz + qx*wy - qy*wx);
+        dx[7] = 2.f*(qx*qz + qw*qy)*u[0];       dx[8] = 2.f*(qy*qz - qw*qx)*u[0];
+        dx[9] = (1.f - 2.f*(qx*qx + qy*qy))*u[0] - 9.81f;
+    """
+    c, s = np.cos(0.6), np.sin(0.6)
+    centers, halves = np.array([[2.0, 0.2, 1.0], [3.6, -0.3, 1.4]]), np.array([[0.2, 0.9, 0.5], [0.25, 0.25, 1.2]])
+    rots = [np.array([[c, -s, 0], [s, c, 0], [0, 0, 1]]), np.array([[c, 0, s], [0, 1, 0], [-s, 0, c]])]
+    body, goal, dt = np.array([0.3, 0.3, 0.08]), np.array([5.0, 0.0, 1.0]), 0.05
+    big = 1e7
+    solver = cuda_mpc.compile_solver(
+        cuda_mpc.ModelSpec(name="Quad3DOBCA", nx=13, nu=4, dynamics_body=dynamics, exact_rk4_jacobian=True), N=60, verbose=False,
+        constraints=[cuda_mpc.Box(x_min=[-big] * 7 + [-1.5] * 3 + [-6] * 3, x_max=[big] * 7 + [1.5] * 3 + [6] * 3,
+                                  u_min=[2, -20, -20, -8], u_max=[20, 20, 20, 8]),
+                     cuda_mpc.OBCA3D(n_obs=2, pose=list(range(7)), obs_min=(centers - halves).ravel(), obs_max=(centers + halves).ravel(),
+                                     obs_rot=rots, ego_g=np.repeat(body, 2), d_min=0.05)])
+    solver.set_options(sqp_iterations=5, admm_iterations=400, dt=dt, exit_tol=1e-3, rel_tol=1e-3, sqp_tol=1e-3, rho=60.0,
+                       initial_guess="hold_state")
+    solver.set_cost(Q=[4, 4, 4, 0, 2, 2, 2, 1, 1, 1, 0.3, 0.3, 0.3], R=[0.1, 0.02, 0.02, 0.05],
+                    Q_terminal=[20, 20, 20, 0, 5, 5, 5, 4, 4, 4, 1, 1, 1])
+    solver.set_reference([*goal, 1, 0, 0, 0, 0, 0, 0, 0, 0, 0])
+    x, u = np.zeros(13), np.array([9.81, 0, 0, 0])
+    x[2] = x[3] = 1.0
+    line = min(dist(x[:3] + a * (goal - x[:3]), np.eye(3), body, centers[0], rots[0], halves[0]) for a in np.linspace(0, 1, 26))
+    clearance = np.inf
+    for _ in range(120):
+        u = np.asarray(solver.solve(x, u)[0], float)
+        for _ in range(5):
+            h = dt / 5
+            k1 = f(x, u); k2 = f(x + h / 2 * k1, u); k3 = f(x + h / 2 * k2, u); k4 = f(x + h * k3, u)
+            x = x + h / 6 * (k1 + 2 * k2 + 2 * k3 + k4)
+            x[3:7] /= np.linalg.norm(x[3:7])
+        clearance = min(clearance, min(dist(x[:3], rot(x[3:7]), body, *o) for o in zip(centers, rots, halves)))
+    err = float(np.linalg.norm(x[:3] - goal))
+    print(f"[OBCA3D quadcopter]  goal error={err:.3f} m | min true clearance={clearance:.3f} m (d_min 0.05) | straight line={line:.3f} m")
+    assert line < 1e-3, "the straight line should be blocked"
+    assert clearance > 0.04, f"clearance {clearance:.3f} m"
+    assert err < 0.05, f"goal error {err:.3f} m"
+
+
 if __name__ == "__main__":
     test_all_5_primitives_vs_scipy_optimum()
     test_all_5_primitives_preconditioned_vs_scipy_optimum()
@@ -1986,4 +2056,5 @@ if __name__ == "__main__":
     test_state_input_api_matches_stage_vector_api()
     test_custom_nonlinear_dynamics_auto_jacobian()
     test_5_obstacle_obca_exact_splitting()
+    test_obca3d_quadcopter()
     print("\nALL EXACT PROJECTION, CUSTOM DYNAMICS & PYTHON BINDING CHECKS PASSED!")

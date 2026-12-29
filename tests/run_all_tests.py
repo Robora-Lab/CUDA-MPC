@@ -10,8 +10,8 @@
 
 Configures a CMake build with CUDA_MPC_BUILD_TESTS=ON, builds the examples and C++ tests,
 then runs everything registered with CTest:
-  * C++  : test_layout_paths, test_metric_invariance, test_error_handling
-  * Python: test_constraints_and_python.py, test_python_errors.py, the 3 Python examples
+  * C++  : test_layout_paths, test_metric_invariance, test_error_handling, ...
+  * Python: test_constraints_and_python.py, test_python_errors.py, ..., the Python examples
   * Examples: verify_examples.py (all 8 C++ examples)
 Exits nonzero if any step fails.
 

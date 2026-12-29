@@ -26,7 +26,7 @@ A constraint can be restricted to some horizon nodes with ``.at_nodes(...)``; it
 """
 
 from dataclasses import dataclass, field
-from typing import List, Optional, Sequence
+from typing import List, Optional, Sequence, Union
 import hashlib
 import numpy as np
 
@@ -424,6 +424,95 @@ class OBCA(ConstraintSpec):
             f"for (int _k = 0; _k < {self.n_obs}; ++_k) {var_expr}.obs_theta[_k] = {ptr_expr}[{offset + 2 * n2 + 5} + _k];",
         ]
         return lines, offset + 2 * n2 + 5 + self.n_obs
+
+
+@dataclass
+class OBCA3D(ConstraintSpec):
+    """3D Optimization-Based Collision Avoidance (OBCA): a box-shaped body (a quadcopter, a robot's gripper or
+    tool) stays at least d_min away from n_obs box obstacles, each with any rotation.
+
+    Args:
+        n_obs: number of obstacles.
+        pose: where the body is, given as either
+            - the 7 indices in w of its position and unit quaternion [x, y, z, qw, qx, qy, qz], states of the
+              model (a free rigid body such as a quadcopter), or
+            - C++/CUDA statements that set pos[0..2] and R[0..8] (row-major, body to world) from the state x,
+              e.g. a robot arm's forward kinematics. Available names: x, NX, p (the params array), sq(v).
+        obs_min, obs_max: 3 * n_obs values [x0, y0, z0, x1, ...], the corners of each obstacle before rotation.
+        ego_g: extents of the body's box from its reference point along its own axes [+x, -x, +y, -y, +z, -z] (m).
+        d_min: minimum body-obstacle distance (m).
+        obs_rot: n_obs 3x3 rotation matrices of the obstacles about their centers; None = axis-aligned.
+        params: runtime parameters p[0..] of a pose given as statements.
+        jacobian_body: optional statements that set the geometric Jacobian of such a pose, Jv[r * NX + c] (position)
+            and Jw[r * NX + c] (world-frame rotation), both 3 x NX and pre-zeroed; default: finite differences.
+    Several bodies of one model can each have their own OBCA3D. The 12 * n_obs dual multipliers are added by the
+    solver (hidden, >= 0) when the model has no passive inputs; a model may also carry them itself after its
+    controls (nu = nu_ctrl + 12 * n_obs).
+    """
+    n_obs: int
+    pose: Union[str, Sequence[int]]
+    obs_min: Sequence[float]
+    obs_max: Sequence[float]
+    ego_g: Sequence[float]
+    d_min: float = 0.05
+    obs_rot: Optional[Sequence[float]] = None
+    params: Sequence[float] = ()
+    jacobian_body: Optional[str] = None
+
+    def _pose_type(self, model_name: str) -> str:
+        if isinstance(self.pose, str):
+            key = f"{model_name}|{len(self.params)}|{self.pose}|{self.jacobian_body}"
+            return "Pose_" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
+        if len(self.pose) != 7:
+            raise ValueError(f"OBCA3D: pose takes the 7 indices of (x, y, z, qw, qx, qy, qz) or C++ statements, got {list(self.pose)}")
+        return f"cuda_mpc::QuaternionPose<{model_name}::NX, " + ", ".join(str(int(i)) for i in self.pose) + ">"
+
+    def cpp_preamble(self, model_name: str, nx_bar: int) -> str:
+        if not isinstance(self.pose, str):
+            return ""
+        names = f"""        constexpr int NX = {model_name}::NX; (void)NX;
+        const float* p = P.p; (void)p;
+        auto sq = [](float v) {{ return v * v; }}; (void)sq;"""
+        jac = ""
+        if self.jacobian_body is not None:
+            jac = f"""
+    __host__ __device__ static void jacobian(const float* x, const Params& P, float* Jv, float* Jw) {{
+{names}
+{self.jacobian_body}
+    }}"""
+        return f"""
+struct {self._pose_type(model_name)} {{
+    struct Params {{ float p[{max(1, len(self.params))}] = {{}}; }};
+    __host__ __device__ static void eval(const float* x, const Params& P, float* pos, float* R) {{
+{names}
+{self.pose}
+    }}{jac}
+}};
+"""
+
+    def cpp_type(self, model_name: str, nx_bar: int) -> str:
+        return f"cuda_mpc::OBCA3DConstraint<{model_name}, {int(self.n_obs)}, {self._pose_type(model_name)}>"
+
+    def pack_params(self, nx_bar: int) -> np.ndarray:
+        n = self.n_obs
+        lo = np.asarray(self.obs_min, dtype=np.float32).reshape(3 * n)
+        hi = np.asarray(self.obs_max, dtype=np.float32).reshape(3 * n)
+        rot = np.tile(np.eye(3), (n, 1, 1)) if self.obs_rot is None else np.asarray(self.obs_rot, dtype=np.float64).reshape(n, 3, 3)
+        if not np.allclose(rot @ rot.transpose(0, 2, 1), np.eye(3), atol=1e-4):
+            raise ValueError("OBCA3D: obs_rot must hold rotation matrices")
+        ego = np.asarray(self.ego_g, dtype=np.float32).reshape(6)
+        return np.concatenate((0.5 * (lo + hi), 0.5 * (hi - lo), rot.reshape(-1), ego, [self.d_min], self.params)).astype(np.float32)
+
+    def cpp_unpack_params(self, var_expr: str, ptr_expr: str, offset: int, nx_bar: int) -> tuple:
+        lines = []
+        for name, size in (("obs_center", 3 * self.n_obs), ("obs_half", 3 * self.n_obs), ("obs_rot", 9 * self.n_obs), ("ego_g", 6)):
+            lines.append(f"for (int _k = 0; _k < {size}; ++_k) {var_expr}.{name}[_k] = {ptr_expr}[{offset} + _k];")
+            offset += size
+        lines.append(f"{var_expr}.d_min = {ptr_expr}[{offset}];")
+        offset += 1
+        if len(self.params):
+            lines.append(f"for (int _k = 0; _k < {len(self.params)}; ++_k) {var_expr}.pose.p[_k] = {ptr_expr}[{offset} + _k];")
+        return lines, offset + len(self.params)
 
 
 @dataclass
