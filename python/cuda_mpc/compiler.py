@@ -36,30 +36,47 @@ if not os.path.isdir(_DEFAULT_INCLUDE_DIR):
 
 @dataclass
 class SolverOptions:
+    """Options of MPCSolver.set_options, which also takes them as keywords.
+
+    If a problem converges poorly, tune rho first: try values 10 times larger and smaller, then
+    rho_x / rho_u for single entries. A larger rho pulls the plan onto the constraints faster.
+
+    Args:
+        sqp_iterations: linearizations of the dynamics and constraints per solve.
+        admm_iterations: most ADMM iterations per SQP iteration.
+        dt: time step of the horizon in seconds.
+        exit_tol, rel_tol: ADMM stops once its residual is below exit_tol + rel_tol * its first value.
+            0 for both runs all admm_iterations.
+        sqp_tol: SQP stops once ADMM has converged and the plan's largest relative change is at most this
+            (0: always run sqp_iterations).
+        warm_start: what each solve takes over from the previous one: "full" (the plan and the ADMM
+            state, shifted one step), "plan" (the shifted plan; ADMM state from zero) or "off" (every
+            solve starts cold).
+        initial_guess: the plan a cold start begins from: "zero" (x and u_prev at node 0, zeros
+            elsewhere) or "hold_state" (x and u_prev at every node). set_initial_trajectory gives one
+            explicitly.
+        carry_passive_inputs: linear time-invariant models: keep node 0's passive inputs from the
+            previous plan instead of fixing them to u_prev (always on for the inputs the solver adds).
+        rho: ADMM penalty of every entry of (x, u), used by set_cost and the Box bounds.
+        rho_x, rho_u: the penalty per entry (NX and NU values), instead of rho.
+        preconditioning: scaling of (x, u) that ADMM works in: "dynamics" (from the discretized
+            dynamics at precond_x, precond_u), "off", or "auto" ("dynamics" if the model sets
+            use_preconditioning, otherwise "off"). Results are always unscaled.
+        precond_x, precond_u: the point "dynamics" is computed at (NX and NU values, default 0).
+        scaling: an explicit scaling (NX + NU values), instead of preconditioning.
+    """
     sqp_iterations: int = 2
     admm_iterations: int = 200
     dt: float = 0.05
     exit_tol: float = 1e-3
     rel_tol: float = 1e-3
     sqp_tol: float = 0.0
-    # What each solve takes over from the previous one: "full" (the plan and the ADMM state, shifted
-    # one step), "plan" (the shifted plan; ADMM state from zero) or "off" (every solve starts cold)
     warm_start: str = "full"
-    # The plan a cold start begins from: "zero" (x and u_prev at node 0, zeros elsewhere) or
-    # "hold_state" (x and u_prev at every node); set_initial_trajectory gives one explicitly
     initial_guess: str = "zero"
-    # LTI models: keep node 0's passive inputs from the previous plan instead of fixing them to u_prev
-    # (always on for the inputs the solver adds itself)
     carry_passive_inputs: bool = False
-    # ADMM penalty of every stage entry, used by set_cost and the Box bounds; rho_x (NX values) and rho_u
-    # (NU values) set it per entry instead
     rho: float = 100.0
     rho_x: Optional[Sequence[float]] = None
     rho_u: Optional[Sequence[float]] = None
-    # Diagonal scaling of the stage vector z = (x, u) that ADMM works in: "auto" ("dynamics" if the
-    # model sets use_preconditioning, otherwise "off"), "dynamics" (column norms of the discretized
-    # dynamics at precond_x (NX), precond_u (NU), default 0) or "off". An explicit scaling (NX + NU
-    # values) replaces it.
     preconditioning: str = "auto"
     precond_x: Optional[Sequence[float]] = None
     precond_u: Optional[Sequence[float]] = None
@@ -113,7 +130,15 @@ _STATUS = ("converged", "iteration_limit", "non_finite")  # cuda_mpc::SolveStatu
 
 
 class MPCSolver:
-    """Reusable Python handle around a compiled CUDA MPCSolver<Model, Constraint>."""
+    """A compiled solver, returned by compile_solver. NX and NU are the model's numbers of states and inputs.
+
+    Set up:            set_options, set_cost, set_reference
+    In the loop:       solve, then predicted_trajectory for the whole plan
+    Start over:        reset, set_initial_trajectory
+    Change at runtime: set_constraint_params (moving obstacles, new limits), without recompiling
+    Per time step:     set_reference_trajectory, set_stage_cost, set_stage_constraint_params,
+                       set_stage_constraint_mask
+    """
 
     def __init__(
         self,
@@ -237,11 +262,15 @@ class MPCSolver:
             self._handle = None
 
     def reset(self):
+        """Forget the previous plan and ADMM state: the next solve starts cold, e.g. for a new start state.
+        Options, cost, reference and constraint parameters are kept."""
         self._check(self._lib.cmpc_reset(self._handle))
 
     def set_options(self, opts: Optional[SolverOptions] = None, **kwargs):
-        """Solver options, as a SolverOptions or as keywords (fields not given take their defaults).
-        A cost from set_cost (with the Box bounds) follows changes of dt, rho and scaling."""
+        """Solver options, as a SolverOptions or as keywords, e.g. set_options(dt=0.05, rho=10.0). See
+        help(cuda_mpc.SolverOptions) for all of them. Each call sets every option: those not given go
+        back to their defaults. A cost from set_cost (with the Box bounds) follows changes of dt, rho
+        and scaling."""
         opts = SolverOptions(**kwargs) if opts is None else replace(opts, **kwargs)
         nx, nu = self.nx, self.nu
 
@@ -583,7 +612,24 @@ class MPCSolver:
         self._check(self._lib.cmpc_set_init_traj(self._handle, arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))))
 
     def solve(self, x_curr: Sequence[float], u_prev: Sequence[float]) -> Tuple[np.ndarray, Dict[str, float]]:
-        """Solve MPC on GPU. Returns (u_opt[NU_CTRL], stats_dict) with CPU wall-clock timing."""
+        """Solve for the current state. Call it once per control step: each solve starts from the
+        previous plan, shifted by one step (see SolverOptions.warm_start).
+
+        Args:
+            x_curr: the current (measured) state, NX values.
+            u_prev: the input applied before this step, NU values.
+
+        Returns:
+            (u, stats): the input to apply now, and a dict with
+            status: "converged", "iteration_limit" (ADMM used all its iterations; the input is often still
+                good) or "non_finite" (NaN or Inf: u is u_prev and the solver was reset).
+            solve_ms, freq_hz: wall-clock time of this call and the rate it allows.
+            iters_total, sqp_iters_used: ADMM iterations in total, and SQP iterations.
+            primal_residual, dual_residual: ADMM residuals at the end; residual is what the tolerances
+                are compared with.
+            sqp_step: last change of the plan (only with sqp_tol > 0).
+            solver_ms, admm_blocks, stages_per_block, used_smem_cache: details of the GPU run.
+        """
         x_arr = np.ascontiguousarray(np.asarray(x_curr, dtype=np.float32).reshape(self.nx))
         u_arr = np.ascontiguousarray(np.asarray(u_prev, dtype=np.float32).reshape(-1))
         u_out = np.empty(self.nu_ctrl, dtype=np.float32)
@@ -618,8 +664,9 @@ class MPCSolver:
         return u_out, stats
 
     def predicted_trajectory(self, include_slacks: bool = False) -> np.ndarray:
-        """Download the unscaled predicted horizon trajectory, shape (N + 1, NX + NU); with
-        include_slacks, also the columns of the slack inputs compile_solver added (if any)."""
+        """The plan of the last solve, shape (N + 1, NX + NU). Row k is the state at time step k followed
+        by the input that led to it: states are plan[:, :NX], and the planned inputs u_0 ... u_{N-1} are
+        plan[1:, NX:]. With include_slacks, also the columns of the slack inputs the solver added (if any)."""
         if include_slacks and self.n_slack > 0:
             out = np.empty((self.N + 1, self.nx_bar + self.n_slack), dtype=np.float32)
             self._check(self._lib.cmpc_predicted_traj_full(self._handle, out.ctypes.data_as(ctypes.POINTER(ctypes.c_float))))
@@ -972,7 +1019,25 @@ def compile_solver(
     cache_dir: Optional[str] = None,
     verbose: bool = False,
 ) -> MPCSolver:
-    """Compile (with caching) and instantiate a CUDA MPCSolver for any model + constraints."""
+    """Build a solver for a model and its constraints.
+
+    The first call compiles it for your GPU with nvcc, which can take from seconds to minutes. Later calls
+    with the same model, constraint types and GPU load it from the cache; N and the constraints'
+    parameters (limits, obstacles, ...) can change without recompiling.
+
+    Args:
+        model: the system, a ModelSpec.
+        N: horizon length, the number of time steps (their length is SolverOptions.dt).
+        constraints: a constraint or a list of them, e.g. [Box(...), OBCA3D(...)]. None: no limits.
+        arch: GPU architecture to compile for, e.g. "sm_86". Default: this machine's GPU.
+        include_dir: folder of the cuda_mpc C++ headers. Default: the ones of this package.
+        cache_dir: folder for compiled solvers. Default: ~/.cache/cuda_mpc_py
+        verbose: print the nvcc command when compiling.
+
+    Returns:
+        MPCSolver. Next: set_options, set_cost, set_reference, then solve. See help(cuda_mpc) for a
+        complete example.
+    """
     if constraints is None:
         cons_list: List[ConstraintSpec] = []
     elif isinstance(constraints, ConstraintSpec):

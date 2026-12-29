@@ -19,7 +19,7 @@ if(NOT DEFINED CMAKE_CUDA_ARCHITECTURES)
     endif()
 endif()
 
-project(cuda_mpc VERSION 1.2.0 LANGUAGES CXX CUDA)
+project(cuda_mpc VERSION 1.3.0 LANGUAGES CXX CUDA)
 
 set(CMAKE_CXX_STANDARD 17)
 set(CMAKE_CXX_STANDARD_REQUIRED ON)
@@ -111,6 +111,8 @@ if(CUDA_MPC_BUILD_TESTS)
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_complementarity_python.py)
         add_test(NAME python_errors
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_python_errors.py)
+        add_test(NAME python_help
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_python_help.py)
         foreach(PYEX rocket_landing_py orbital_docking_py parallel_parking_py reverse_parking_rotated_py drift_parking_py
                 quad_flip_circle_py unitree_g1_walk_py
                 unitree_g1_box_push_py franka_peg_in_hole_py franka_pick_and_insert_py)

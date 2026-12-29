@@ -13,10 +13,30 @@ from typing import Dict, Optional
 
 @dataclass
 class ModelSpec:
-    """Defines a continuous-time dynamical system compiled directly onto the GPU.
+    """A system dx/dt = f(x, u), written as a few lines of C++ that run on the GPU. Presets:
+    models.pendulum(), models.cartpole(), models.bicycle(), models.rocket().
 
-    Users can either pick a preset (e.g., ``models.rocket()``, ``models.bicycle(n_obs=5)``)
-    or supply their own C++/CUDA ``dynamics_body`` and ``jacobian_body`` expressions.
+        pendulum = ModelSpec(
+            name="Pendulum", nx=2, nu=1,
+            params_struct="float g = 9.81f; float l = 1.0f;",
+            dynamics_body="dx[0] = x[1]; dx[1] = -(p.g / p.l) * sinf(x[0]) + u[0];",
+        )
+
+    Args:
+        name: a C++ identifier.
+        nx, nu: numbers of states and inputs.
+        dynamics_body: C++ statements that set dx[0..nx-1] from x, u and the parameters p.
+        jacobian_body: C++ statements that set the nonzero derivatives: Jx[r * NX + c] of dx[r] by x[c], and
+            Ju[r * NU_CTRL + c] of dx[r] by u[c]. Default: finite differences.
+        nu_ctrl: inputs that act on the dynamics, if the last nu - nu_ctrl do not (e.g. slacks). Default: nu.
+        params_struct: C++ members of the parameters p, with their values.
+        exact_rk4_jacobian: derivatives of the full RK4 step instead of a cheaper approximation; more
+            accurate for fast or stiff dynamics.
+        use_preconditioning: scale (x, u) from the dynamics (see SolverOptions.preconditioning).
+        is_lti: the dynamics are linear and never change, so they are discretized only once.
+        has_state_projection: the state must stay on a surface, e.g. a unit quaternion:
+            project_state_body sets x back onto it and project_jacobian_body sets that step's derivative P.
+        big_layout, use_smem_cache: memory layout on the GPU, for tuning very large models.
     """
     name: str
     nx: int
@@ -95,6 +115,7 @@ struct {self.name} {{
 # ============================================
 
 def pendulum(m: float = 1.0, l: float = 1.0, g: float = 9.81) -> ModelSpec:
+    """Pendulum: state [angle, angular velocity] (0 = hanging down), input [torque]; mass m, length l."""
     return ModelSpec(
         name="PyPendulumModel",
         nx=2, nu=1,
@@ -113,6 +134,8 @@ def pendulum(m: float = 1.0, l: float = 1.0, g: float = 9.81) -> ModelSpec:
 
 
 def cartpole(M: float = 1.0, m: float = 0.1, l: float = 5.0, g: float = 9.81) -> ModelSpec:
+    """Cart-pole: state [position, velocity, angle, angular velocity] (angle 0 = upright), input [force on the
+    cart]; cart mass M, pole mass m, pole length l."""
     return ModelSpec(
         name="PyCartPoleModel",
         nx=4, nu=1,

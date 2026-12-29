@@ -186,6 +186,8 @@ u, stats = solver.solve(x_curr=[35, -25, 60, -4, 3, -8], u_prev=[0, 0, 9.81])
 plan = solver.predicted_trajectory()                                              # (N + 1) x (NX + NU)
 ```
 
+`python -m cuda_mpc` checks your GPU, driver and compilers and solves a small example. `help(cuda_mpc)` is a one-page guide, and every function and constraint has its own `help(...)`.
+
 ### C++
 
 The same problem in C++. The library is header-only: include `cuda_mpc/cuda_mpc.cuh`.

@@ -5,7 +5,58 @@
 # B. Akbari and M. Greeff, "CUDA MPC: A GPU-Native Solver for Model Predictive Control,"
 # arXiv:2608.03051, 2026.
 
-"""Python bindings for cuda_mpc: header-only GPU Model Predictive Control."""
+"""CUDA MPC: a GPU-native solver for model predictive control (MPC).
+
+How it works
+    1. Describe the system with a ModelSpec (or take a preset from cuda_mpc.models).
+    2. List the constraints.
+    3. compile_solver() builds a solver for your GPU, once; later runs load it from a cache.
+    4. Call solver.solve(x, u_prev) in your control loop: it returns the input to apply now.
+
+Example: move a cart 1 m and stop, with a limited force
+
+    import cuda_mpc
+
+    cart = cuda_mpc.ModelSpec(
+        name="Cart", nx=2, nu=1,                       # state (position, velocity), input force
+        dynamics_body="dx[0] = x[1]; dx[1] = u[0];",   # C++ code: dx/dt from x and u
+    )
+    limits = cuda_mpc.Box(u_min=[-2.0], u_max=[2.0])
+
+    solver = cuda_mpc.compile_solver(cart, N=50, constraints=[limits])
+    solver.set_options(dt=0.05, admm_iterations=500, rho=20.0)
+    solver.set_cost(Q=[10.0, 1.0], R=[0.1])
+    solver.set_reference([1.0, 0.0])                   # target state
+
+    u, stats = solver.solve([0.0, 0.0], u_prev=[0.0])
+    print(u, stats["status"], stats["solve_ms"])
+    plan = solver.predicted_trajectory()               # one row (x, u) per time step
+
+Constraints
+    Box                     limits on the states and inputs
+    LinearInequality        A w <= b
+    AffineEquality          C w = d
+    L2Ball                  norm limit, e.g. a maximum speed or thrust
+    SecondOrderCone         friction cone, glideslope, thrust tilt
+    AffineSecondOrderCone   any other second-order cone
+    NonlinearInequality     g(w) <= 0, from your own C++ code
+    NonlinearEquality       g(w) = 0, from your own C++ code
+    OBCA                    2D collision avoidance between polygons, e.g. a car
+    OBCA3D                  3D collision avoidance between boxes, e.g. a drone or a gripper
+    SwarmCollision          agents keep apart from each other
+    Complementarity         0 <= a, 0 <= b, and at least one of them is zero, e.g. contact
+    AffineComplementarity   the same with an affine expression
+    SwitchComplementarity   switch between two modes
+    VanishingQuadratic      a limit that applies only where a variable is positive
+    Here w = (x, u) is the state followed by the input: entry i is x[i], entry nx + i is u[i].
+
+More help
+    help(cuda_mpc.compile_solver), help(cuda_mpc.SolverOptions), help(cuda_mpc.OBCA3D), ...
+    python -m cuda_mpc      check the GPU, driver and compilers, and solve the example above
+    https://github.com/Robora-Lab/CUDA-MPC      examples and documentation
+"""
+
+__version__ = "1.3.0"  # the version in pyproject.toml
 
 from . import models
 from .compiler import MPCSolver, SolverOptions, compile_solver
