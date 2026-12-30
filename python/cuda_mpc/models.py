@@ -74,6 +74,7 @@ class ModelSpec:
             f"static constexpr bool IS_LTI               = {'true' if self.is_lti else 'false'};",
             f"static constexpr bool BIG_LAYOUT           = {'true' if self.big_layout else 'false'};",
             f"static constexpr bool USE_SMEM_CACHE       = {'true' if self.use_smem_cache else 'false'};",
+            f"static constexpr bool FINITE_DIFF_JACOBIAN = {'true' if self.jacobian_body is None else 'false'};",
         ]
         proj_code = ""
         if self.has_state_projection:

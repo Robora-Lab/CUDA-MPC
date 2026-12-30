@@ -171,6 +171,19 @@ namespace detail {
     template <typename T> struct use_smem_cache_of<T, std::void_t<decltype(T::USE_SMEM_CACHE)>> {
         static constexpr bool value = T::USE_SMEM_CACHE;
     };
+
+    template <typename T, typename = void> struct fd_jacobian_of : std::false_type {};
+    template <typename T> struct fd_jacobian_of<T, std::void_t<decltype(T::FINITE_DIFF_JACOBIAN)>> {
+        static constexpr bool value = T::FINITE_DIFF_JACOBIAN;
+    };
+
+    template <typename T, typename = void> struct has_warp_jacobian_of : std::false_type {};
+    template <typename T>
+    struct has_warp_jacobian_of<T, std::void_t<decltype(
+        T::jacobian_warp(static_cast<const float*>(nullptr), static_cast<const float*>(nullptr),
+                         static_cast<float*>(nullptr), static_cast<float*>(nullptr),
+                         std::declval<const typename params_type<T>::type&>(), 0)
+    )>> : std::true_type {};
 } // namespace detail
 
 template <typename Model>
@@ -191,6 +204,8 @@ struct ModelTraits {
     static constexpr bool BIG_LAYOUT           = detail::big_layout_of<Model>::value;
     static constexpr bool BLOCK_DIAGONAL_DUALS = detail::block_diag_of<Model>::value;
     static constexpr bool USE_SMEM_CACHE       = detail::use_smem_cache_of<Model>::value;
+    static constexpr bool FINITE_DIFF_JACOBIAN = detail::fd_jacobian_of<Model>::value;
+    static constexpr bool HAS_WARP_JACOBIAN    = detail::has_warp_jacobian_of<Model>::value;
     // The thread-per-stage kernel only emits the full row-major layout, so compact
     // block-diagonal and transposed BIG_LAYOUT models always use the warp kernel.
     static constexpr bool USE_WARP_LIN         = !IS_LTI && (NX_BAR > 8 || BLOCK_DIAGONAL_DUALS || BIG_LAYOUT);
@@ -303,6 +318,27 @@ struct has_warp_project_of<C, std::void_t<decltype(C::HAS_WARP_PROJECT)>> {
     static constexpr bool value = C::HAS_WARP_PROJECT;
 };
 
+// Detects whether a constraint has a non-empty project_stage(). Purely elementwise constraints
+// (BoxSet) opt out with HAS_STAGE_PROJECT = false so leading no-op copies are skipped in
+// fused_admm_kernel's warp-per-copy stage projection loop.
+template <typename C, typename = void>
+struct has_stage_project_of : std::true_type {};
+
+template <typename C>
+struct has_stage_project_of<C, std::void_t<decltype(C::HAS_STAGE_PROJECT)>> {
+    static constexpr bool value = C::HAS_STAGE_PROJECT;
+};
+
+template <typename C, typename = void>
+struct stage_copy_start_of {
+    static constexpr int value = has_stage_project_of<C>::value ? 0 : C::COPIES;
+};
+
+template <typename C>
+struct stage_copy_start_of<C, std::void_t<decltype(C::STAGE_COPY_START)>> {
+    static constexpr int value = C::STAGE_COPY_START;
+};
+
 // Detects whether a constraint's linearize() depends on the trajectory w_bar.
 // Defaults to true whenever DATA_SIZE > 0 so nonlinear/custom constraints re-linearize every SQP;
 // linear/affine constraints opt out (TRAJ_DEPENDENT = false) so their precomputed data is updated
@@ -326,6 +362,40 @@ struct has_static_data_of {
 template <typename C>
 struct has_static_data_of<C, std::void_t<decltype(C::HAS_STATIC_DATA)>> {
     static constexpr bool value = C::HAS_STATIC_DATA;
+};
+
+// Detects whether a constraint's linearize() uses the previous-node trajectory wp. Defaults to true when it
+// depends on the trajectory, so custom constraints always get wp; the ones that only use w opt out with
+// NEEDS_PREV_TRAJ = false, which skips loading it.
+template <typename C, typename = void>
+struct needs_prev_traj_of : traj_dependent_of<C> {};
+template <typename C>
+struct needs_prev_traj_of<C, std::void_t<decltype(C::NEEDS_PREV_TRAJ)>> {
+    static constexpr bool value = C::NEEDS_PREV_TRAJ;
+};
+
+// Detects optional warp-cooperative constraint linearization (linearize_warp), whether the
+// constraint benefits from launching cons_data_kernel_warp (USE_WARP_LINEARIZE), and its
+// per-warp shared-memory scratch size in floats.
+template <typename C, typename = void>
+struct has_warp_linearize_of : std::false_type {};
+template <typename C>
+struct has_warp_linearize_of<C, std::void_t<decltype(C::HAS_WARP_LINEARIZE)>> {
+    static constexpr bool value = C::HAS_WARP_LINEARIZE;
+};
+
+template <typename C, typename = void>
+struct use_warp_linearize_of : has_warp_linearize_of<C> {};
+template <typename C>
+struct use_warp_linearize_of<C, std::void_t<decltype(C::USE_WARP_LINEARIZE)>> {
+    static constexpr bool value = C::USE_WARP_LINEARIZE;
+};
+
+template <typename C, typename = void>
+struct warp_lin_smem_floats_of { static constexpr int value = 0; };
+template <typename C>
+struct warp_lin_smem_floats_of<C, std::void_t<decltype(C::WARP_LIN_SMEM_FLOATS)>> {
+    static constexpr int value = C::WARP_LIN_SMEM_FLOATS;
 };
 
 // Strict-aliasing-safe, FTZ-safe packing of 32-bit integers / bitmasks into float* constraint data
@@ -427,6 +497,49 @@ __device__ __forceinline__ void linearize_filtered_masked(int k, const float* w,
                       (Mode == detail::LinearizeMode::StaticOnly && !is_dyn) ||
                       (Mode == detail::LinearizeMode::DynamicOnly && is_dyn)) {
             if (mask & 1u) C::linearize(k, w, wp, sv, p, data);
+        }
+    }
+}
+
+template <typename C, detail::LinearizeMode Mode, typename SV, typename P>
+__device__ __forceinline__ void linearize_filtered_warp(int k, const float* w, const float* wp, const SV* sv,
+                                                        const P& p, float* data, float* scratch, int lane) {
+    if constexpr (detail::composite_of<C>::value) {
+        C::template linearize_mode_warp<Mode>(k, w, wp, sv, p, data, scratch, lane);
+    } else {
+        constexpr bool is_dyn = detail::traj_dependent_of<C>::value;
+        if constexpr (Mode == detail::LinearizeMode::All ||
+                      (Mode == detail::LinearizeMode::StaticOnly && !is_dyn) ||
+                      (Mode == detail::LinearizeMode::DynamicOnly && is_dyn)) {
+            if constexpr (detail::has_warp_linearize_of<C>::value) {
+                C::linearize_warp(k, w, wp, sv, p, data, scratch, lane);
+            } else {
+                if (lane == 0) C::linearize(k, w, wp, sv, p, data);
+                __syncwarp();
+            }
+        }
+    }
+}
+
+template <typename C, detail::LinearizeMode Mode, typename SV, typename P>
+__device__ __forceinline__ void linearize_filtered_masked_warp(int k, const float* w, const float* wp, const SV* sv,
+                                                               const P& p, float* data, unsigned mask,
+                                                               float* scratch, int lane) {
+    if constexpr (detail::composite_of<C>::value) {
+        C::template linearize_mode_warp<Mode>(k, w, wp, sv, p, data, mask, scratch, lane);
+    } else {
+        constexpr bool is_dyn = detail::traj_dependent_of<C>::value;
+        if constexpr (Mode == detail::LinearizeMode::All ||
+                      (Mode == detail::LinearizeMode::StaticOnly && !is_dyn) ||
+                      (Mode == detail::LinearizeMode::DynamicOnly && is_dyn)) {
+            if (mask & 1u) {
+                if constexpr (detail::has_warp_linearize_of<C>::value) {
+                    C::linearize_warp(k, w, wp, sv, p, data, scratch, lane);
+                } else {
+                    if (lane == 0) C::linearize(k, w, wp, sv, p, data);
+                    __syncwarp();
+                }
+            }
         }
     }
 }
@@ -590,6 +703,42 @@ __host__ __device__ inline void finite_diff_jacobian(
     }
 }
 
+// Warp-parallel central finite-difference Jacobian across all 32 lanes (bit-identical to finite_diff_jacobian).
+// Each lane perturbs disjoint state/input columns c = lane, lane + 32, ... and writes its columns to Jx / Ju.
+template <typename Model>
+__device__ __forceinline__ void finite_diff_jacobian_warp(
+    const float* x, const float* u, float* Jx, float* Ju,
+    const typename Model::Params& p, int lane, float eps = 1e-4f
+) {
+    using Traits = ModelTraits<Model>;
+    constexpr int NX   = Traits::NX;
+    constexpr int NU_J = Traits::NU_JAC;
+    constexpr int NTOT = NX + NU_J;
+    const float inv2e = 0.5f / eps;
+
+    for (int c = lane; c < NTOT; c += 32) {
+        float fp[NX], fm[NX];
+        if (c < NX) {
+            float xb[NX];
+            for (int i = 0; i < NX; ++i) xb[i] = x[i];
+            xb[c] = x[c] + eps;
+            Model::dynamics(xb, u, fp, p);
+            xb[c] = x[c] - eps;
+            Model::dynamics(xb, u, fm, p);
+            for (int r = 0; r < NX; ++r) Jx[r * NX + c] = (fp[r] - fm[r]) * inv2e;
+        } else {
+            const int j = c - NX;
+            float ub[NU_J];
+            for (int i = 0; i < NU_J; ++i) ub[i] = u[i];
+            ub[j] = u[j] + eps;
+            Model::dynamics(x, ub, fp, p);
+            ub[j] = u[j] - eps;
+            Model::dynamics(x, ub, fm, p);
+            for (int r = 0; r < NX; ++r) Ju[r * NU_J + j] = (fp[r] - fm[r]) * inv2e;
+        }
+    }
+}
+
 // ============================================
 //      AUTOMATICALLY PLACED PASSIVE INPUTS (SLACKS / DUALS)
 // ============================================
@@ -659,6 +808,7 @@ struct WithPassiveInputs {
 
     static constexpr int NU_JAC_BASE = BT::NU_JAC;
     static constexpr int NU_JAC_THIS = (NU_CTRL < NU && !IS_LTI) ? NU_CTRL : NU;
+    static constexpr bool FINITE_DIFF_JACOBIAN = BT::FINITE_DIFF_JACOBIAN && (NU_JAC_BASE == NU_JAC_THIS);
 
     __host__ __device__ static void dynamics(const float* x, const float* u, float* dx, const Params& p) {
         Base::dynamics(x, u, dx, p);

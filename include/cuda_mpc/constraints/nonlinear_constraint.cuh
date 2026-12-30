@@ -99,12 +99,16 @@ struct NonlinearInequalitySet {
     static constexpr int OFF_AR     = OFF_AS + W;
     static constexpr int ROW_DATA   = OFF_AR + W;
 
-    static constexpr int  COPIES    = ROWS;
-    static constexpr int  PAIRS     = 0;
-    static constexpr int  DATA_SIZE = ROWS * ROW_DATA;
-    static constexpr bool MASKED    = true;
-
-    static constexpr bool ANALYTIC_JACOBIAN = detail::has_nl_jacobian<G, Params>::value;
+    static constexpr int  COPIES               = ROWS;
+    static constexpr int  PAIRS                = 0;
+    static constexpr int  DATA_SIZE            = ROWS * ROW_DATA;
+    static constexpr bool MASKED               = true;
+    static constexpr bool NEEDS_PREV_TRAJ      = false;
+    static constexpr bool ANALYTIC_JACOBIAN    = detail::has_nl_jacobian<G, Params>::value;
+    static constexpr bool HAS_WARP_LINEARIZE   = true;
+    // Launch warp-per-stage linearization when J >= 2 KB or finite-difference Jacobian is wide enough
+    static constexpr bool USE_WARP_LINEARIZE   = (ROWS * W >= 512) || (!ANALYTIC_JACOBIAN && W >= 16);
+    static constexpr int  WARP_LIN_SMEM_FLOATS = W + ROWS + ROWS * W;
 
     __device__ static constexpr bool in_copy(int /*j*/, int /*i*/) { return true; }
 
@@ -177,6 +181,73 @@ struct NonlinearInequalitySet {
         }
     }
 
+    // Warp-cooperative linearization in shared memory (bit-identical to linearize(), zero J stack spill)
+    __device__ static void linearize_warp(
+        int, const float* w_bar, const float*,
+        const SolverVectors<NX_BAR, Traits::NU>* sv,
+        const Params& p, float* data, float* scratch, int lane
+    ) {
+        float* const wph = scratch;
+        float* const g   = wph + W;
+        float* const J   = g   + ROWS;
+        for (int c = lane; c < W; c += 32) wph[c] = w_bar[c] * sv->EInvVec[c];
+        if constexpr (ANALYTIC_JACOBIAN) {
+            for (int idx = lane; idx < ROWS * W; idx += 32) J[idx] = 0.0f;
+            __syncwarp();
+            if (lane == 0) {
+                G::eval(wph, p, g);
+                G::jacobian(wph, p, J);
+            }
+        } else {
+            __syncwarp();
+            if (lane == 0) G::eval(wph, p, g);
+            float wl[W], gp[ROWS], gm[ROWS];
+            for (int i = 0; i < W; ++i) wl[i] = wph[i];
+            for (int c = lane; c < W; c += 32) {
+                const float wc = wl[c];
+                const float h  = 4e-3f * fmaxf(1.0f, fabsf(wc));
+                wl[c] = wc + h;  G::eval(wl, p, gp);
+                wl[c] = wc - h;  G::eval(wl, p, gm);
+                wl[c] = wc;
+                const float inv2h = 0.5f / h;
+                for (int r = 0; r < ROWS; ++r) J[r * W + c] = (gp[r] - gm[r]) * inv2h;
+            }
+        }
+        __syncwarp();
+
+        for (int r = lane; r < ROWS; r += 32) {
+            float* row = data + r * ROW_DATA;
+            unsigned mask[MASK_WORDS];
+            #pragma unroll
+            for (int mw = 0; mw < MASK_WORDS; ++mw) mask[mw] = 0u;
+
+            float b = -g[r], denom = 0.0f;
+            int nnz = 0;
+            for (int c = 0; c < W; ++c) {
+                const float jc = J[r * W + c];
+                b += jc * wph[c];
+                const float a_s = jc * sv->EInvVec[c];
+                const float rho_c = fmaxf(sv->RhoVec[c], 1e-12f);
+                denom += (a_s * a_s) / rho_c;
+                if (a_s != 0.0f) {
+                    row[OFF_AS + nnz] = a_s;
+                    row[OFF_AR + nnz] = a_s / rho_c;
+                    mask[c >> 5] |= (1u << (c & 31));
+                    ++nnz;
+                }
+            }
+            if (!(denom > 1e-12f) || nnz == 0) {
+                #pragma unroll
+                for (int mw = 0; mw < MASK_WORDS; ++mw) mask[mw] = 0u;
+            }
+            #pragma unroll
+            for (int mw = 0; mw < MASK_WORDS; ++mw) detail::store_u32(row + mw, mask[mw]);
+            row[OFF_B]     = b;
+            row[OFF_DENOM] = denom;
+        }
+        __syncwarp();
+    }
+
     __device__ static float project_elem(
         int, int, float w,
         const SolverVectors<NX_BAR, Traits::NU>*,
@@ -220,11 +291,16 @@ struct NonlinearEqualitySet {
     static constexpr int OFF_B      = OFF_INVRHO + W;
     static constexpr int OFF_GINV   = OFF_B + ROWS;
     static constexpr int OFF_ACOL   = OFF_GINV + ROWS * ROWS;
-    static constexpr int  COPIES           = 1;
-    static constexpr int  PAIRS            = 0;
-    static constexpr int  DATA_SIZE        = OFF_ACOL + W * ROWS;
-    static constexpr bool MASKED           = true;
-    static constexpr bool HAS_WARP_PROJECT = true;
+    static constexpr int  COPIES               = 1;
+    static constexpr int  PAIRS                = 0;
+    static constexpr int  DATA_SIZE            = OFF_ACOL + W * ROWS;
+    static constexpr bool MASKED               = true;
+    static constexpr bool NEEDS_PREV_TRAJ      = false;
+    static constexpr bool HAS_WARP_PROJECT     = true;
+    static constexpr bool HAS_WARP_LINEARIZE   = true;
+    static constexpr bool USE_WARP_LINEARIZE   = (ROWS * W >= 512) || (!NonlinearInequalitySet<Model, G, W>::ANALYTIC_JACOBIAN && W >= 16);
+    static constexpr int  WARP_LIN_OVERLAY     = (ROWS * W > 3 * ROWS * ROWS + 2) ? (ROWS * W) : (3 * ROWS * ROWS + 2);
+    static constexpr int  WARP_LIN_SMEM_FLOATS = W + ROWS + WARP_LIN_OVERLAY;
 
     __device__ static constexpr bool in_copy(int /*j*/, int /*i*/) { return true; }
 
@@ -294,6 +370,111 @@ struct NonlinearEqualitySet {
             }
         }
         spd_inverse<ROWS>(Gm, data + OFF_GINV);
+    }
+
+    // Warp-cooperative linearization in shared memory: zero J/Gm/L/Li stack spill, parallel
+    // Gram assembly and warp_spd_inverse (bit-identical to linearize()).
+    __device__ static void linearize_warp(
+        int, const float* w_bar, const float*,
+        const SolverVectors<NX_BAR, Traits::NU>* sv,
+        const Params& p, float* data, float* scratch, int lane
+    ) {
+        float* const wph = scratch;
+        float* const g   = wph + W;
+        float* const ov  = g   + ROWS;
+        float* const J   = ov;
+
+        for (int c = lane; c < W; c += 32) wph[c] = w_bar[c] * sv->EInvVec[c];
+        if constexpr (NonlinearInequalitySet<Model, G, W>::ANALYTIC_JACOBIAN) {
+            for (int idx = lane; idx < ROWS * W; idx += 32) J[idx] = 0.0f;
+            __syncwarp();
+            if (lane == 0) {
+                G::eval(wph, p, g);
+                G::jacobian(wph, p, J);
+            }
+        } else {
+            __syncwarp();
+            if (lane == 0) G::eval(wph, p, g);
+            float wl[W], gp[ROWS], gm[ROWS];
+            for (int i = 0; i < W; ++i) wl[i] = wph[i];
+            for (int c = lane; c < W; c += 32) {
+                const float wc = wl[c];
+                const float h  = 4e-3f * fmaxf(1.0f, fabsf(wc));
+                wl[c] = wc + h;  G::eval(wl, p, gp);
+                wl[c] = wc - h;  G::eval(wl, p, gm);
+                wl[c] = wc;
+                const float inv2h = 0.5f / h;
+                for (int r = 0; r < ROWS; ++r) J[r * W + c] = (gp[r] - gm[r]) * inv2h;
+            }
+        }
+        __syncwarp();
+
+        float* const invrho = data + OFF_INVRHO;
+        for (int c = lane; c < W; c += 32) {
+            bool nz = false;
+            for (int r = 0; r < ROWS; ++r) {
+                if (J[r * W + c] != 0.0f) { nz = true; break; }
+            }
+            invrho[c] = nz ? 1.0f : 0.0f;
+        }
+        __syncwarp();
+
+        if (lane == 0) {
+            unsigned mask[MASK_WORDS];
+            #pragma unroll
+            for (int mw = 0; mw < MASK_WORDS; ++mw) mask[mw] = 0u;
+            int n_act = 0;
+            for (int c = 0; c < W; ++c) {
+                if (invrho[c] != 0.0f) {
+                    detail::store_i32(data + OFF_COL + n_act, c);
+                    mask[c >> 5] |= (1u << (c & 31));
+                    ++n_act;
+                }
+            }
+            #pragma unroll
+            for (int mw = 0; mw < MASK_WORDS; ++mw) detail::store_u32(data + mw, mask[mw]);
+            detail::store_i32(data + OFF_NACT, n_act);
+        }
+        __syncwarp();
+
+        const int n_act = detail::load_i32(data + OFF_NACT);
+        float* const Acol = data + OFF_ACOL;
+        for (int t = lane; t < n_act; t += 32) {
+            const int col = detail::load_i32(data + OFF_COL + t);
+            const float ei = sv->EInvVec[col];
+            invrho[t] = __fdiv_rn(1.0f, fmaxf(sv->RhoVec[col], 1e-12f));
+            for (int r = 0; r < ROWS; ++r) Acol[t * ROWS + r] = J[r * W + col] * ei;
+        }
+        for (int r = lane; r < ROWS; r += 32) {
+            float br = -g[r];
+            for (int t = 0; t < n_act; ++t) {
+                const int col = detail::load_i32(data + OFF_COL + t);
+                br += J[r * W + col] * wph[col];
+            }
+            data[OFF_B + r] = br;
+        }
+        __syncwarp();
+        if (n_act == 0) return;
+
+        // J is dead; overlay Gram matrix and Cholesky scratch in shared memory
+        float* const Gm  = ov;
+        float* const L   = Gm + ROWS * ROWS;
+        float* const Li  = L  + ROWS * ROWS;
+        float* const piv = Li + ROWS * ROWS;
+        constexpr int N_UPPER = ROWS * (ROWS + 1) / 2;
+        for (int p_idx = lane; p_idx < N_UPPER; p_idx += 32) {
+            int r = 0, rem = p_idx;
+            while (rem >= ROWS - r) { rem -= (ROWS - r); ++r; }
+            const int q = r + rem;
+            float s = (r == q) ? 1e-8f : 0.0f;
+            for (int t = 0; t < n_act; ++t) {
+                s += (Acol[t * ROWS + r] * Acol[t * ROWS + q]) * invrho[t];
+            }
+            Gm[r * ROWS + q] = s;
+            Gm[q * ROWS + r] = s;
+        }
+        __syncwarp();
+        warp_spd_inverse(Gm, L, Li, piv, data + OFF_GINV, ROWS, lane);
     }
 
     __device__ static float project_elem(

@@ -55,10 +55,11 @@ struct BoxSet {
     template <typename Q> using WithParams = BoxSet<Model, Q>;
     static constexpr bool IS_BOX = true;
 
-    static constexpr int  COPIES    = 1;
-    static constexpr int  PAIRS     = 0;
-    static constexpr int  DATA_SIZE = 0;
-    static constexpr bool MASKED    = false;
+    static constexpr int  COPIES            = 1;
+    static constexpr int  PAIRS             = 0;
+    static constexpr int  DATA_SIZE         = 0;
+    static constexpr bool MASKED            = false;
+    static constexpr bool HAS_STAGE_PROJECT = false;
 
     __device__ static constexpr bool in_copy(int /*j*/, int /*i*/) { return true; }
 
@@ -155,7 +156,9 @@ struct SecondOrderConeSet {
         for (int k = 0; k < DIM_X; ++k) {
             x0[k] = w[idxs[k]] * sv->EInvVec[idxs[k]];
             wt[k] = fmaxf(sv->RhoVec[idxs[k]], 1e-12f) * sv->EVec[idxs[k]] * sv->EVec[idxs[k]];
-            if (fabsf(wt[k] - wt0) > 1e-4f * fmaxf(wt0, wt[k])) isotropic_radial = false; // relative: weights rho*E^2 can be << 1
+            if constexpr (DIM_X >= 2) {
+                if (fabsf(wt[k] - wt0) > 1e-4f * fmaxf(wt0, wt[k])) isotropic_radial = false; // relative: weights rho*E^2 can be << 1
+            }
             r0_sq += x0[k] * x0[k];
         }
         const float r0 = sqrtf(r0_sq);
@@ -163,7 +166,7 @@ struct SecondOrderConeSet {
         // Case 1: already inside cone (r0 <= slope * t0)
         if (t0 >= 0.0f && r0 <= s_phys * t0) return;
 
-        if (isotropic_radial) {
+        if (DIM_X == 1 || isotropic_radial) {
             // Exact 0-iteration closed-form projection in whitened metric q_k = sqrt(wt_k) * x_k
             const float alpha_z = sqrtf(wt_z);
             const float alpha_x = sqrtf(wt0);
@@ -188,47 +191,49 @@ struct SecondOrderConeSet {
             return;
         }
 
-        // General anisotropic radial weights (DIM_X >= 2):
-        // Case 2: polar cone check in metric W = diag(wt_z, wt_0, ...): s * ||W_x x0|| + wt_z * t0 <= 0
-        float wx_sq = 0.0f;
-        #pragma unroll
-        for (int k = 0; k < DIM_X; ++k) wx_sq += (wt[k] * x0[k]) * (wt[k] * x0[k]);
-        if (s_phys * sqrtf(wx_sq) + wt_z * t0 <= 0.0f) {
+        if constexpr (DIM_X >= 2) {
+            // General anisotropic radial weights (DIM_X >= 2):
+            // Case 2: polar cone check in metric W = diag(wt_z, wt_0, ...): s * ||W_x x0|| + wt_z * t0 <= 0
+            float wx_sq = 0.0f;
             #pragma unroll
-            for (int k = 0; k < DIM_X; ++k) w[idxs[k]] = 0.0f;
-            w[IZ] = p.offset * sv->EVec[IZ];
-            return;
-        }
+            for (int k = 0; k < DIM_X; ++k) wx_sq += (wt[k] * x0[k]) * (wt[k] * x0[k]);
+            if (s_phys * sqrtf(wx_sq) + wt_z * t0 <= 0.0f) {
+                #pragma unroll
+                for (int k = 0; k < DIM_X; ++k) w[idxs[k]] = 0.0f;
+                w[IZ] = p.offset * sv->EVec[IZ];
+                return;
+            }
 
-        // Case 3: unique root gamma > 0 of strictly decreasing g(gamma) = (1 - c*gamma)*r(gamma) - s*t0 = 0
-        // where c = s^2 / wt_z, x_k(gamma) = wt_k * x0_k / (wt_k + gamma).
-        const float c = (s_phys * s_phys) / wt_z;
-        float gam = (t0 > 0.0f) ? (0.5f / c) : (2.0f / c);
-        for (int it = 0; it < 12; ++it) {
-            float r2 = 0.0f, dg_num = 0.0f;
+            // Case 3: unique root gamma > 0 of strictly decreasing g(gamma) = (1 - c*gamma)*r(gamma) - s*t0 = 0
+            // where c = s^2 / wt_z, x_k(gamma) = wt_k * x0_k / (wt_k + gamma).
+            const float c = (s_phys * s_phys) / wt_z;
+            float gam = (t0 > 0.0f) ? (0.5f / c) : (2.0f / c);
+            for (int it = 0; it < 12; ++it) {
+                float r2 = 0.0f, dg_num = 0.0f;
+                #pragma unroll
+                for (int k = 0; k < DIM_X; ++k) {
+                    const float denom = wt[k] + gam;
+                    const float xk = (wt[k] * x0[k]) / denom;
+                    r2 += xk * xk;
+                    dg_num += (xk * xk) * (1.0f + c * wt[k]) / denom;
+                }
+                const float r = sqrtf(fmaxf(r2, 1e-24f));
+                const float g = (1.0f - c * gam) * r - s_phys * t0;
+                const float dg = -dg_num / r;
+                if (fabsf(g) < 1e-6f * fmaxf(r0, 1.0f) || dg >= -1e-20f) break;
+                float gam_new = gam - g / dg;
+                if (gam_new < 0.0f) gam_new = 0.5f * gam;
+                gam = gam_new;
+            }
+            float r2_fin = 0.0f;
             #pragma unroll
             for (int k = 0; k < DIM_X; ++k) {
-                const float denom = wt[k] + gam;
-                const float xk = (wt[k] * x0[k]) / denom;
-                r2 += xk * xk;
-                dg_num += (xk * xk) * (1.0f + c * wt[k]) / denom;
+                const float xk = (wt[k] * x0[k]) / (wt[k] + gam);
+                w[idxs[k]] = xk * sv->EVec[idxs[k]];
+                r2_fin += xk * xk;
             }
-            const float r = sqrtf(fmaxf(r2, 1e-24f));
-            const float g = (1.0f - c * gam) * r - s_phys * t0;
-            const float dg = -dg_num / r;
-            if (fabsf(g) < 1e-6f * fmaxf(r0, 1.0f) || dg >= -1e-20f) break;
-            float gam_new = gam - g / dg;
-            if (gam_new < 0.0f) gam_new = 0.5f * gam;
-            gam = gam_new;
+            w[IZ] = (p.offset + sqrtf(r2_fin) / s_phys) * sv->EVec[IZ];
         }
-        float r2_fin = 0.0f;
-        #pragma unroll
-        for (int k = 0; k < DIM_X; ++k) {
-            const float xk = (wt[k] * x0[k]) / (wt[k] + gam);
-            w[idxs[k]] = xk * sv->EVec[idxs[k]];
-            r2_fin += xk * xk;
-        }
-        w[IZ] = (p.offset + sqrtf(r2_fin) / s_phys) * sv->EVec[IZ];
     }
 
     __host__ __device__ static void pair_members(int, int* a, int* b) { *a = 0; *b = 0; }
@@ -295,7 +300,9 @@ struct L2BallSet {
         const float r2 = p.radius * p.radius;
         if (norm2 <= r2 || norm2 < 1e-24f) return;
 
-        if (isotropic) {
+        if constexpr (DIM == 1) {
+            w[idxs[0]] = (p.center[0] + ((d[0] >= 0.0f) ? p.radius : -p.radius)) * sv->EVec[idxs[0]];
+        } else if (isotropic) {
             // Exact closed-form Euclidean projection
             const float scale = p.radius / sqrtf(norm2);
             #pragma unroll
@@ -895,6 +902,12 @@ struct CompositeDispatch<CopyOff, PairOff, DataOff, Idx> {
 
     template <LinearizeMode Mode, typename SV, typename P>
     __device__ static void linearize_mode(int, const float*, const float*, const SV*, const P&, float*, unsigned) {}
+
+    template <LinearizeMode Mode, typename SV, typename P>
+    __device__ static void linearize_mode_warp(int, const float*, const float*, const SV*, const P&, float*, float*, int) {}
+
+    template <LinearizeMode Mode, typename SV, typename P>
+    __device__ static void linearize_mode_warp(int, const float*, const float*, const SV*, const P&, float*, unsigned, float*, int) {}
 };
 
 template <int CopyOff, int PairOff, int DataOff, int Idx, typename Head, typename... Tail>
@@ -1039,6 +1052,44 @@ struct CompositeDispatch<CopyOff, PairOff, DataOff, Idx, Head, Tail...> {
         }
         Next::template linearize_mode<Mode>(k, w, wp, sv, p, data, mask);
     }
+
+    template <LinearizeMode Mode, typename SV, typename P>
+    __device__ static void linearize_mode_warp(int k, const float* w, const float* wp, const SV* sv, const P& p, float* data, float* scratch, int lane) {
+        if constexpr (Head::DATA_SIZE > 0) {
+            constexpr bool is_dyn = traj_dependent_of<Head>::value;
+            if constexpr (Mode == LinearizeMode::All ||
+                          (Mode == LinearizeMode::StaticOnly && !is_dyn) ||
+                          (Mode == LinearizeMode::DynamicOnly && is_dyn)) {
+                if constexpr (has_warp_linearize_of<Head>::value) {
+                    Head::linearize_warp(k, w, wp, sv, p.template get<Idx>(), data + DataOff, scratch, lane);
+                } else {
+                    if (lane == 0) Head::linearize(k, w, wp, sv, p.template get<Idx>(), data + DataOff);
+                    __syncwarp();
+                }
+            }
+        }
+        Next::template linearize_mode_warp<Mode>(k, w, wp, sv, p, data, scratch, lane);
+    }
+
+    template <LinearizeMode Mode, typename SV, typename P>
+    __device__ static void linearize_mode_warp(int k, const float* w, const float* wp, const SV* sv, const P& p, float* data, unsigned mask, float* scratch, int lane) {
+        if constexpr (Head::DATA_SIZE > 0) {
+            constexpr bool is_dyn = traj_dependent_of<Head>::value;
+            if constexpr (Mode == LinearizeMode::All ||
+                          (Mode == LinearizeMode::StaticOnly && !is_dyn) ||
+                          (Mode == LinearizeMode::DynamicOnly && is_dyn)) {
+                if ((mask >> Idx) & 1u) {
+                    if constexpr (has_warp_linearize_of<Head>::value) {
+                        Head::linearize_warp(k, w, wp, sv, p.template get<Idx>(), data + DataOff, scratch, lane);
+                    } else {
+                        if (lane == 0) Head::linearize(k, w, wp, sv, p.template get<Idx>(), data + DataOff);
+                        __syncwarp();
+                    }
+                }
+            }
+        }
+        Next::template linearize_mode_warp<Mode>(k, w, wp, sv, p, data, mask, scratch, lane);
+    }
 };
 
 } // namespace detail
@@ -1073,6 +1124,24 @@ struct composite_aux_bounds<H, T...> {
         else composite_aux_bounds<T...>::get(k - aux_of<H>::value, lo, hi);
     }
 };
+
+template <typename... Cs> struct leading_noop_copies;
+template <> struct leading_noop_copies<> { static constexpr int value = 0; };
+template <typename H, typename... T>
+struct leading_noop_copies<H, T...> {
+    static constexpr int value = has_stage_project_of<H>::value
+        ? 0
+        : (H::COPIES + leading_noop_copies<T...>::value);
+};
+
+template <typename... Cs> struct max_warp_lin_smem;
+template <> struct max_warp_lin_smem<> { static constexpr int value = 0; };
+template <typename H, typename... T>
+struct max_warp_lin_smem<H, T...> {
+    static constexpr int head_v = warp_lin_smem_floats_of<H>::value;
+    static constexpr int tail_v = max_warp_lin_smem<T...>::value;
+    static constexpr int value  = (head_v > tail_v) ? head_v : tail_v;
+};
 } // namespace detail
 
 template <typename Model, typename... Cs>
@@ -1104,13 +1173,18 @@ struct CompositeConstraint {
         return any;
     }
 
-    static constexpr int  COPIES           = (0 + ... + Cs::COPIES);
-    static constexpr int  PAIRS            = (0 + ... + Cs::PAIRS);
-    static constexpr int  DATA_SIZE        = (0 + ... + Cs::DATA_SIZE);
-    static constexpr bool MASKED           = (false || ... || Cs::MASKED);
-    static constexpr bool TRAJ_DEPENDENT   = (false || ... || detail::traj_dependent_of<Cs>::value);
-    static constexpr bool HAS_STATIC_DATA  = (false || ... || (Cs::DATA_SIZE > 0 && !detail::traj_dependent_of<Cs>::value));
-    static constexpr bool HAS_WARP_PROJECT = (false || ... || detail::has_warp_project_of<Cs>::value);
+    static constexpr int  COPIES               = (0 + ... + Cs::COPIES);
+    static constexpr int  PAIRS                = (0 + ... + Cs::PAIRS);
+    static constexpr int  DATA_SIZE            = (0 + ... + Cs::DATA_SIZE);
+    static constexpr bool MASKED               = (false || ... || Cs::MASKED);
+    static constexpr bool TRAJ_DEPENDENT       = (false || ... || detail::traj_dependent_of<Cs>::value);
+    static constexpr bool HAS_STATIC_DATA      = (false || ... || (Cs::DATA_SIZE > 0 && !detail::traj_dependent_of<Cs>::value));
+    static constexpr bool HAS_WARP_PROJECT     = (false || ... || detail::has_warp_project_of<Cs>::value);
+    static constexpr int  STAGE_COPY_START     = detail::leading_noop_copies<Cs...>::value;
+    static constexpr bool NEEDS_PREV_TRAJ      = (false || ... || detail::needs_prev_traj_of<Cs>::value);
+    static constexpr bool HAS_WARP_LINEARIZE   = (false || ... || detail::has_warp_linearize_of<Cs>::value);
+    static constexpr bool USE_WARP_LINEARIZE   = (false || ... || detail::use_warp_linearize_of<Cs>::value);
+    static constexpr int  WARP_LIN_SMEM_FLOATS = detail::max_warp_lin_smem<Cs...>::value;
     // Number of constraints in the list: bit i of a per-node on/off mask (Solver::set_stage_constraint_mask)
     // switches constraint i, the one returned by Params::get<i>(), on or off at that node
     static constexpr int  NUM_CONSTRAINTS = (int)sizeof...(Cs);
@@ -1164,6 +1238,24 @@ struct CompositeConstraint {
         const Params& p, float* data, unsigned mask
     ) {
         Impl::template linearize_mode<Mode>(k, w, wp, sv, p, data, mask);
+    }
+
+    template <detail::LinearizeMode Mode>
+    __device__ static void linearize_mode_warp(
+        int k, const float* w, const float* wp,
+        const SolverVectors<Traits::NX_BAR, Traits::NU>* sv,
+        const Params& p, float* data, float* scratch, int lane
+    ) {
+        Impl::template linearize_mode_warp<Mode>(k, w, wp, sv, p, data, scratch, lane);
+    }
+
+    template <detail::LinearizeMode Mode>
+    __device__ static void linearize_mode_warp(
+        int k, const float* w, const float* wp,
+        const SolverVectors<Traits::NX_BAR, Traits::NU>* sv,
+        const Params& p, float* data, unsigned mask, float* scratch, int lane
+    ) {
+        Impl::template linearize_mode_warp<Mode>(k, w, wp, sv, p, data, mask, scratch, lane);
     }
 
     __device__ static float project_elem(

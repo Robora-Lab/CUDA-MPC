@@ -107,12 +107,13 @@ __global__ void cons_data_kernel(
 ) {
     if (d_sqp_done && *d_sqp_done) return;
 
-    constexpr int NX_BAR = ModelTraits<Model>::NX_BAR;
+    constexpr int  NX_BAR     = ModelTraits<Model>::NX_BAR;
+    constexpr bool NEEDS_PREV = detail::needs_prev_traj_of<Constraint>::value;
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
     if (k >= N) return;
 
     float xb[NX_BAR];
-    float xp[NX_BAR];
+    float xp[NEEDS_PREV ? NX_BAR : 1];
     const int kl = k + 1;
     const int kp = (kl > 0) ? (kl - 1) : 0;
 
@@ -121,15 +122,15 @@ __global__ void cons_data_kernel(
         for (int i = 0; i < NX_BAR; ++i) {
             if constexpr (PerNode) {
                 xb[i] = clamp_to_bounds(sv, kl, i, traj[kl * NX_BAR + i]);
-                xp[i] = clamp_to_bounds(sv, kp, i, traj[kp * NX_BAR + i]);
+                if constexpr (NEEDS_PREV) xp[i] = clamp_to_bounds(sv, kp, i, traj[kp * NX_BAR + i]);
             } else {
                 xb[i] = fmaxf(sv->XMin[i], fminf(sv->XMax[i], traj[kl * NX_BAR + i]));
-                xp[i] = fmaxf(sv->XMin[i], fminf(sv->XMax[i], traj[kp * NX_BAR + i]));
+                if constexpr (NEEDS_PREV) xp[i] = fmaxf(sv->XMin[i], fminf(sv->XMax[i], traj[kp * NX_BAR + i]));
             }
         }
     }
     const float* xb_ptr = needs_traj ? xb : nullptr;
-    const float* xp_ptr = needs_traj ? xp : nullptr;
+    const float* xp_ptr = (needs_traj && NEEDS_PREV) ? xp : nullptr;
     if constexpr (PerNode) {
         // Stage k constrains node k + 1: its own parameters when per-node parameters are set
         const typename Constraint::Params& pk = stage_cp ? stage_cp[kl] : cp;
@@ -144,6 +145,90 @@ __global__ void cons_data_kernel(
     } else {
         linearize_filtered<Constraint, LinMode>(k, xb_ptr, xp_ptr, sv, cp,
                                                 cons + (size_t)k * Constraint::DATA_SIZE);
+    }
+}
+
+// Per-warp shared-memory sizing for warp-cooperative constraint linearization
+template <typename Model, typename Constraint>
+struct ConsWarpLayout {
+    static constexpr int NX_BAR       = ModelTraits<Model>::NX_BAR;
+    static constexpr int TRAJ_FLOATS  = detail::needs_prev_traj_of<Constraint>::value ? (2 * NX_BAR) : NX_BAR;
+    static constexpr int SCR_FLOATS   = detail::warp_lin_smem_floats_of<Constraint>::value;
+    static constexpr int align16(int b) { return (b + 15) & ~15; }
+    static constexpr int BYTES        = align16((TRAJ_FLOATS + SCR_FLOATS) * (int)sizeof(float));
+    static constexpr int WPB_MAX      = 4;
+    static constexpr int DEFAULT_SMEM = 48 * 1024;
+    static constexpr int WPB          = (BYTES <= 0) ? 1 :
+                                        ((DEFAULT_SMEM / BYTES) < 1 ? 1 :
+                                        ((DEFAULT_SMEM / BYTES) > WPB_MAX ? WPB_MAX : (DEFAULT_SMEM / BYTES)));
+};
+
+// Warp-per-stage constraint linearization kernel: keeps J/Gm/L/Li in shared memory (zero stack spill)
+// and runs Gram assembly + Cholesky inverse (NonlinearEqualitySet) and row packing (NonlinearInequalitySet)
+// in 32-lane parallel across each warp.
+template <typename Model, typename Constraint, bool PerNode = false, bool UseMask = false,
+          detail::LinearizeMode LinMode = detail::LinearizeMode::All>
+__global__ void __launch_bounds__(32 * ConsWarpLayout<Model, Constraint>::WPB_MAX) cons_data_kernel_warp(
+    int N,
+    const float* __restrict__ traj,
+    const SolverVectors<ModelTraits<Model>::NX_BAR, ModelTraits<Model>::NU>* __restrict__ sv,
+    typename Constraint::Params cp,
+    float* __restrict__ cons,
+    const typename Constraint::Params* __restrict__ stage_cp = nullptr,
+    const unsigned* __restrict__ stage_mask = nullptr,
+    const int* __restrict__ d_sqp_done = nullptr
+) {
+    if (d_sqp_done && *d_sqp_done) return;
+
+    using Layout = ConsWarpLayout<Model, Constraint>;
+    constexpr int  NX_BAR     = ModelTraits<Model>::NX_BAR;
+    constexpr bool NEEDS_PREV = detail::needs_prev_traj_of<Constraint>::value;
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int wpb  = blockDim.x >> 5;
+    const int k    = blockIdx.x * wpb + warp;
+    if (k >= N) return;
+
+    extern __shared__ __align__(16) unsigned char cw_raw[];
+    float* const xb      = (float*)(cw_raw + warp * Layout::BYTES);
+    float* const xp      = NEEDS_PREV ? (xb + NX_BAR) : nullptr;
+    float* const scratch = xb + Layout::TRAJ_FLOATS;
+
+    const int kl = k + 1;
+    const int kp = (kl > 0) ? (kl - 1) : 0;
+
+    constexpr bool needs_traj = (LinMode != detail::LinearizeMode::StaticOnly);
+    if constexpr (needs_traj) {
+        for (int i = lane; i < NX_BAR; i += 32) {
+            if constexpr (PerNode) {
+                xb[i] = clamp_to_bounds(sv, kl, i, traj[kl * NX_BAR + i]);
+                if constexpr (NEEDS_PREV) xp[i] = clamp_to_bounds(sv, kp, i, traj[kp * NX_BAR + i]);
+            } else {
+                xb[i] = fmaxf(sv->XMin[i], fminf(sv->XMax[i], traj[kl * NX_BAR + i]));
+                if constexpr (NEEDS_PREV) xp[i] = fmaxf(sv->XMin[i], fminf(sv->XMax[i], traj[kp * NX_BAR + i]));
+            }
+        }
+        __syncwarp();
+    }
+    const float* xb_ptr = needs_traj ? xb : nullptr;
+    const float* xp_ptr = (needs_traj && NEEDS_PREV) ? xp : nullptr;
+
+    if constexpr (PerNode) {
+        const typename Constraint::Params& pk = stage_cp ? stage_cp[kl] : cp;
+        if constexpr (UseMask) {
+            linearize_filtered_masked_warp<Constraint, LinMode>(k, xb_ptr, xp_ptr, sv, pk,
+                                                                cons + (size_t)k * Constraint::DATA_SIZE,
+                                                                stage_mask ? stage_mask[kl] : ~0u,
+                                                                scratch, lane);
+        } else {
+            linearize_filtered_warp<Constraint, LinMode>(k, xb_ptr, xp_ptr, sv, pk,
+                                                         cons + (size_t)k * Constraint::DATA_SIZE,
+                                                         scratch, lane);
+        }
+    } else {
+        linearize_filtered_warp<Constraint, LinMode>(k, xb_ptr, xp_ptr, sv, cp,
+                                                     cons + (size_t)k * Constraint::DATA_SIZE,
+                                                     scratch, lane);
     }
 }
 

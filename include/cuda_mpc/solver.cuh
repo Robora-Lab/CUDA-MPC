@@ -123,14 +123,10 @@ private:
         CUDA_MPC_CHECK(cudaMalloc(&d_Hi_,  hi_stages  * Traits::SZ_HI  * sizeof(float)));
         CUDA_MPC_CHECK(cudaMalloc(&d_JB_,  mat_stages * Traits::SZ_JB  * sizeof(float)));
 
-        CUDA_MPC_CHECK(cudaMalloc(&d_exch_X_,      exch_sz_));
-        CUDA_MPC_CHECK(cudaMalloc(&d_exch_Z_,      exch_sz_));
-        CUDA_MPC_CHECK(cudaMalloc(&d_exch_V_,      exch_sz_));
-        CUDA_MPC_CHECK(cudaMalloc(&d_exch_Lambda_, exch_sz_));
-        CUDA_MPC_CHECK(cudaMemset(d_exch_X_,       0xFF, exch_sz_));
-        CUDA_MPC_CHECK(cudaMemset(d_exch_Z_,       0xFF, exch_sz_));
-        CUDA_MPC_CHECK(cudaMemset(d_exch_V_,       0xFF, exch_sz_));
-        CUDA_MPC_CHECK(cudaMemset(d_exch_Lambda_,  0xFF, exch_sz_));
+        CUDA_MPC_CHECK(cudaMalloc(&d_exch_X_,   exch_sz_));
+        CUDA_MPC_CHECK(cudaMalloc(&d_exch_ZVL_, 3 * exch_sz_));
+        CUDA_MPC_CHECK(cudaMemset(d_exch_X_,    0xFF, exch_sz_));
+        CUDA_MPC_CHECK(cudaMemset(d_exch_ZVL_,  0xFF, 3 * exch_sz_));
 
         CUDA_MPC_CHECK(cudaMalloc(&d_block_residuals_, res_bytes_));
         CUDA_MPC_CHECK(cudaMemset(d_block_residuals_, 0xFF, res_bytes_));
@@ -158,21 +154,12 @@ private:
         E_vec_.assign(NX_BAR, 1.0f);
         E_inv_vec_.assign(NX_BAR, 1.0f);
 
-        // Opt-in to maximum dynamic shared memory per block for ADMM kernels
-        int max_shared_mem = 0;
-        CUDA_MPC_CHECK(cudaDeviceGetAttribute(&max_shared_mem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device_));
-        configure_kernel_smem((void*)fused_admm_kernel<false, Model, Constraint, false>, max_shared_mem);
-        configure_kernel_smem((void*)fused_admm_kernel<false, Model, Constraint, true>,  max_shared_mem);
-        configure_kernel_smem((void*)fused_admm_kernel<false, Model, Constraint, true, true>, max_shared_mem);
-        if constexpr (Traits::USE_SMEM_CACHE) {
-            configure_kernel_smem((void*)fused_admm_kernel<true, Model, Constraint, false>, max_shared_mem);
-            configure_kernel_smem((void*)fused_admm_kernel<true, Model, Constraint, true>,  max_shared_mem);
-            configure_kernel_smem((void*)fused_admm_kernel<true, Model, Constraint, true, true>, max_shared_mem);
-        }
-        // The warp linearization kernel is sized for the default limit; one warp of a large model
-        // (roughly NX >= 50) needs more and opts in like the ADMM kernels
+        // Configure warp linearization shared memory: opt in when SMEM > 48 KB, and request
+        // max shared-memory carveout when SMEM > 16 KB so multiple blocks co-reside per SM.
         if constexpr (Traits::USE_WARP_LIN) {
             using Layout = WarpLinLayout<Model>;
+            int max_shared_mem = 0;
+            CUDA_MPC_CHECK(cudaDeviceGetAttribute(&max_shared_mem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device_));
             if constexpr (Layout::SMEM > Layout::DEFAULT_SMEM) {
                 if (Layout::SMEM > max_shared_mem) {
                     throw std::runtime_error("[cuda_mpc] the linearization of this model needs " + std::to_string(Layout::SMEM) +
@@ -181,6 +168,14 @@ private:
                 }
                 configure_kernel_smem((void*)linearization_kernel_warp<Model, false>, max_shared_mem);
                 configure_kernel_smem((void*)linearization_kernel_warp<Model, true>,  max_shared_mem);
+            } else if constexpr (Layout::SMEM > 16 * 1024) {
+                if (max_shared_mem > Layout::DEFAULT_SMEM) {
+                    cudaFuncSetAttribute((void*)linearization_kernel_warp<Model, false>,
+                                         cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                    cudaFuncSetAttribute((void*)linearization_kernel_warp<Model, true>,
+                                         cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
+                    cudaGetLastError();
+                }
             }
         }
 
@@ -196,7 +191,6 @@ private:
             &d_admm_bank_[0], &d_admm_bank_[1],
             &d_Ref_, &d_Output_, &d_x0u0_,
             &d_A_, &d_B_, &d_Et_, &d_Hi_, &d_ATr_, &d_JB_,
-            &d_exch_X_, &d_exch_Z_, &d_exch_V_, &d_exch_Lambda_,
             &d_block_residuals_,
             &d_W_[0], &d_W_[1], &d_S_[0], &d_S_[1], &d_cons_,
             &d_stage_xmin_, &d_stage_xmax_, &d_stage_q_
@@ -205,6 +199,8 @@ private:
             if (*p) cudaFree(*p);
             *p = nullptr;
         }
+        if (d_exch_X_)    { cudaFree(d_exch_X_);    d_exch_X_    = nullptr; }
+        if (d_exch_ZVL_)  { cudaFree(d_exch_ZVL_);  d_exch_ZVL_  = nullptr; }
         if (d_sv_)        { cudaFree(d_sv_);        d_sv_ = nullptr; }
         if (d_stage_cp_)  { cudaFree(d_stage_cp_);  d_stage_cp_ = nullptr; }
         if (d_stage_mask_) { cudaFree(d_stage_mask_); d_stage_mask_ = nullptr; }
@@ -612,11 +608,9 @@ public:
 
     void reset() {
         cold_state();
-        CUDA_MPC_CHECK(cudaMemsetAsync(d_exch_X_,          0xFF, exch_sz_,   stream_));
-        CUDA_MPC_CHECK(cudaMemsetAsync(d_exch_Z_,          0xFF, exch_sz_,   stream_));
-        CUDA_MPC_CHECK(cudaMemsetAsync(d_exch_V_,          0xFF, exch_sz_,   stream_));
-        CUDA_MPC_CHECK(cudaMemsetAsync(d_exch_Lambda_,     0xFF, exch_sz_,   stream_));
-        CUDA_MPC_CHECK(cudaMemsetAsync(d_block_residuals_, 0xFF, res_bytes_, stream_));
+        CUDA_MPC_CHECK(cudaMemsetAsync(d_exch_X_,          0xFF, exch_sz_,     stream_));
+        CUDA_MPC_CHECK(cudaMemsetAsync(d_exch_ZVL_,        0xFF, 3 * exch_sz_, stream_));
+        CUDA_MPC_CHECK(cudaMemsetAsync(d_block_residuals_, 0xFF, res_bytes_,   stream_));
         CUDA_MPC_CHECK(cudaMemsetAsync(d_converged_,       0,    sizeof(int), stream_));
         CUDA_MPC_CHECK(cudaMemsetAsync(d_sqp_done_,        0,    sizeof(int), stream_));
         CUDA_MPC_CHECK(cudaStreamSynchronize(stream_));
@@ -924,20 +918,21 @@ private:
         const bool per_node = per_node_active();
         const bool masked   = stage_mask_set_; // implies per_node
 
-        auto try_kernel = [&](void* kfn, bool cache, int& best_nl) -> bool {
+        auto try_kernel = [&](void* kfn, int max_tpb, bool cache, int& best_nl, int& best_sps, int& best_blks) -> bool {
+            configure_kernel_smem(kfn, max_shared_mem);
             cudaFuncAttributes attr;
             CUDA_MPC_CHECK(cudaFuncGetAttributes(&attr, kfn));
             const int max_dyn_smem = max_shared_mem - (int)attr.sharedSizeBytes;
-            const int max_allowed  = 1024 / NX_BAR;
+            const int max_allowed  = max_tpb / NX_BAR;
 
             bool fits = false;
-            int best_stages_per_sm = N_ + 1;
-            int best_blocks        = N_ + 1;
-            best_nl = 1;
+            best_sps  = N_ + 1;
+            best_blks = N_ + 1;
+            best_nl   = 1;
 
             for (int cand = std::min(N_, max_allowed); cand >= 1; --cand) {
                 const int block_threads = cand * NX_BAR;
-                if (block_threads > 1024 || block_threads <= 0) continue;
+                if (block_threads > max_tpb || block_threads <= 0) continue;
 
                 const size_t smem = admm_shared_mem_bytes<Model, Constraint>(cand, cache, per_node);
                 if (smem > (size_t)max_dyn_smem) continue;
@@ -954,40 +949,77 @@ private:
                     const int bal_nl = (N_ + required_blocks - 1) / required_blocks;
                     const int bps    = (required_blocks + num_sms - 1) / num_sms;
                     const int sps    = bal_nl * bps;
-                    if (!fits || sps < best_stages_per_sm ||
-                        (sps == best_stages_per_sm && required_blocks < best_blocks)) {
+                    if (!fits || sps < best_sps ||
+                        (sps == best_sps && required_blocks < best_blks)) {
                         fits = true;
-                        best_nl = cand;
-                        best_stages_per_sm = sps;
-                        best_blocks = required_blocks;
+                        best_nl   = cand;
+                        best_sps  = sps;
+                        best_blks = required_blocks;
                     }
                 }
             }
             return fits;
         };
 
+        // Pick between MaxTpb=512 (up to 128 regs/thread, eliminating register spills) and
+        // MaxTpb=1024 (64 regs/thread, required for blocks of 513..1024 threads). Prefer 512
+        // whenever it achieves the same or fewer stages per SM (and no more blocks).
+        auto pick_tier = [&](void* kfn_1024, void* kfn_512, bool cache, void*& chosen_kfn, int& chosen_nl) -> bool {
+            int nl_1024 = 1, sps_1024 = N_ + 1, blks_1024 = N_ + 1;
+            const bool fit_1024 = try_kernel(kfn_1024, 1024, cache, nl_1024, sps_1024, blks_1024);
+
+            int nl_512 = 1, sps_512 = N_ + 1, blks_512 = N_ + 1;
+            const bool fit_512 = (kfn_512 != nullptr) &&
+                                 try_kernel(kfn_512, 512, cache, nl_512, sps_512, blks_512);
+
+            if (fit_512 && (!fit_1024 || sps_512 < sps_1024 ||
+                            (sps_512 == sps_1024 && blks_512 <= blks_1024))) {
+                chosen_kfn = kfn_512;
+                chosen_nl  = nl_512;
+                return true;
+            }
+            if (fit_1024) {
+                chosen_kfn = kfn_1024;
+                chosen_nl  = nl_1024;
+                return true;
+            }
+            return false;
+        };
+
         // Per-node bounds / cost weights select the PerNode kernel; otherwise the uniform default
-        void* const kfn_plain = masked   ? (void*)fused_admm_kernel<false, Model, Constraint, true, true>
-                              : per_node ? (void*)fused_admm_kernel<false, Model, Constraint, true>
-                                         : (void*)fused_admm_kernel<false, Model, Constraint, false>;
+        void* const kfn_plain_1024 = masked   ? (void*)fused_admm_kernel<false, Model, Constraint, true, true, 1024>
+                                   : per_node ? (void*)fused_admm_kernel<false, Model, Constraint, true, false, 1024>
+                                              : (void*)fused_admm_kernel<false, Model, Constraint, false, false, 1024>;
+        // With USE_SMEM_CACHE the plain kernel is only the fallback, so its 512 tier is not compiled
+        void* kfn_plain_512 = nullptr;
+        if constexpr (NX_BAR <= 512 && !Traits::USE_SMEM_CACHE) {
+            kfn_plain_512 = masked   ? (void*)fused_admm_kernel<false, Model, Constraint, true, true, 512>
+                          : per_node ? (void*)fused_admm_kernel<false, Model, Constraint, true, false, 512>
+                                     : (void*)fused_admm_kernel<false, Model, Constraint, false, false, 512>;
+        }
 
         int nl = 1;
-        out_kfn   = kfn_plain;
+        out_kfn   = kfn_plain_1024;
         out_cache = false;
 
         bool ok = false;
         if constexpr (Traits::USE_SMEM_CACHE) {
-            void* const kfn_cache = masked   ? (void*)fused_admm_kernel<true, Model, Constraint, true, true>
-                                  : per_node ? (void*)fused_admm_kernel<true, Model, Constraint, true>
-                                             : (void*)fused_admm_kernel<true, Model, Constraint, false>;
-            if (try_kernel(kfn_cache, true, nl)) {
-                out_kfn   = kfn_cache;
+            void* const kfn_cache_1024 = masked   ? (void*)fused_admm_kernel<true, Model, Constraint, true, true, 1024>
+                                       : per_node ? (void*)fused_admm_kernel<true, Model, Constraint, true, false, 1024>
+                                                  : (void*)fused_admm_kernel<true, Model, Constraint, false, false, 1024>;
+            void* kfn_cache_512 = nullptr;
+            if constexpr (NX_BAR <= 512) {
+                kfn_cache_512 = masked   ? (void*)fused_admm_kernel<true, Model, Constraint, true, true, 512>
+                              : per_node ? (void*)fused_admm_kernel<true, Model, Constraint, true, false, 512>
+                                         : (void*)fused_admm_kernel<true, Model, Constraint, false, false, 512>;
+            }
+            if (pick_tier(kfn_cache_1024, kfn_cache_512, true, out_kfn, nl)) {
                 out_cache = true;
                 ok = true;
             }
         }
         if (!ok) {
-            if (!try_kernel(kfn_plain, false, nl)) {
+            if (!pick_tier(kfn_plain_1024, kfn_plain_512, false, out_kfn, nl)) {
                 throw std::runtime_error("[cuda_mpc] horizon N = " + std::to_string(N_) + " with NX_BAR = " +
                                          std::to_string(NX_BAR) + " does not fit in one cooperative launch on this GPU "
                                          "(not enough co-resident blocks / shared memory); reduce N or NX_BAR");
@@ -1162,15 +1194,34 @@ private:
             }
 
             if constexpr (Constraint::COPIES > 0 && Constraint::DATA_SIZE > 0 && detail::traj_dependent_of<Constraint>::value) {
-                int c_blocks = 1, c_tpb = 32;
-                cons_launch_dims(c_blocks, c_tpb);
-                cons_data_kernel<Model, Constraint, PerNode, UseMask, detail::LinearizeMode::DynamicOnly><<<c_blocks, c_tpb, 0, stream_>>>(
-                    N_, x_traj, d_sv_, constraint_params_, d_cons_, stage_cp_active() ? d_stage_cp_ : nullptr,
-                    UseMask ? d_stage_mask_ : nullptr, sqp_done_ro
-                );
-                CUDA_MPC_CHECK(cudaGetLastError());
-                constexpr auto cdk = &cons_data_kernel<Model, Constraint, PerNode, UseMask, detail::LinearizeMode::DynamicOnly>;
-                note_param_node(cdk, ParamKind::ConstraintParams, arg_of<ConstraintParams>(cdk));
+                using ConsLayout = ConsWarpLayout<Model, Constraint>;
+                constexpr bool USE_WARP_CONS =
+                    detail::use_warp_linearize_of<Constraint>::value &&
+                    (ConsLayout::BYTES <= ConsLayout::DEFAULT_SMEM);
+                if constexpr (USE_WARP_CONS) {
+                    const int wpb      = std::min(ConsLayout::WPB, std::max(1, (N_ + num_sms_ - 1) / num_sms_));
+                    const int c_blocks = (N_ + wpb - 1) / wpb;
+                    const size_t c_smem = (size_t)wpb * ConsLayout::BYTES;
+                    cons_data_kernel_warp<Model, Constraint, PerNode, UseMask, detail::LinearizeMode::DynamicOnly>
+                        <<<c_blocks, 32 * wpb, c_smem, stream_>>>(
+                            N_, x_traj, d_sv_, constraint_params_, d_cons_,
+                            stage_cp_active() ? d_stage_cp_ : nullptr,
+                            UseMask ? d_stage_mask_ : nullptr, sqp_done_ro
+                        );
+                    CUDA_MPC_CHECK(cudaGetLastError());
+                    constexpr auto cdk = &cons_data_kernel_warp<Model, Constraint, PerNode, UseMask, detail::LinearizeMode::DynamicOnly>;
+                    note_param_node(cdk, ParamKind::ConstraintParams, arg_of<ConstraintParams>(cdk));
+                } else {
+                    int c_blocks = 1, c_tpb = 32;
+                    cons_launch_dims(c_blocks, c_tpb);
+                    cons_data_kernel<Model, Constraint, PerNode, UseMask, detail::LinearizeMode::DynamicOnly><<<c_blocks, c_tpb, 0, stream_>>>(
+                        N_, x_traj, d_sv_, constraint_params_, d_cons_, stage_cp_active() ? d_stage_cp_ : nullptr,
+                        UseMask ? d_stage_mask_ : nullptr, sqp_done_ro
+                    );
+                    CUDA_MPC_CHECK(cudaGetLastError());
+                    constexpr auto cdk = &cons_data_kernel<Model, Constraint, PerNode, UseMask, detail::LinearizeMode::DynamicOnly>;
+                    note_param_node(cdk, ParamKind::ConstraintParams, arg_of<ConstraintParams>(cdk));
+                }
             }
 
             int sqp_idx   = std::min(sq, MAX_SQP_STATS - 1);
@@ -1190,7 +1241,7 @@ private:
                 (void*)&d_V, (void*)&d_Z, (void*)&d_Theta, (void*)&d_Beta, (void*)&d_Lam,
                 (void*)&d_Output_,
                 (void*)&d_A_, (void*)&d_B_, (void*)&d_Et_, (void*)&d_Hi_, (void*)&d_ATr_, (void*)&d_JB_,
-                (void*)&d_exch_X_, (void*)&d_exch_Z_, (void*)&d_exch_V_, (void*)&d_exch_Lambda_,
+                (void*)&d_exch_X_, (void*)&d_exch_ZVL_,
                 (void*)&exit_t, (void*)&rel_t, (void*)&d_converged_, (void*)&d_block_residuals_,
                 (void*)&sqp_idx,
                 (void*)&d_W, (void*)&d_S, (void*)&d_cons_,
@@ -1357,7 +1408,7 @@ private:
     float *d_Output_       = nullptr, *d_x0u0_ = nullptr;
     float *d_A_ = nullptr, *d_B_ = nullptr, *d_Et_ = nullptr;
     float *d_Hi_ = nullptr, *d_ATr_ = nullptr, *d_JB_ = nullptr;
-    float *d_exch_X_ = nullptr, *d_exch_Z_ = nullptr, *d_exch_V_ = nullptr, *d_exch_Lambda_ = nullptr;
+    unsigned *d_exch_X_ = nullptr, *d_exch_ZVL_ = nullptr;
     float *d_block_residuals_ = nullptr;
     int   *d_converged_ = nullptr;
     int   *d_sqp_done_  = nullptr;

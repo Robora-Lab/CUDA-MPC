@@ -311,6 +311,11 @@ __global__ void __launch_bounds__(128) linearization_kernel_thread(
 // ============================================
 //      WARP-PER-STAGE LINEARIZATION WORKSPACE SIZING (NX_BAR > 8)
 // ============================================
+// Layout per warp:
+//   [persistent: Ab(NBB), Bb(NBU), Eb(NB_EFF)]
+//   [overlay:    max(discretization scratch, Cholesky H/L/Li/piv)]
+// Discretization buffers are dead once Ab/Bb/Eb are formed in Step 3, so Step 4/5's
+// Cholesky workspace reuses the same shared-memory region (nearly halving SMEM per warp).
 template <typename Model>
 struct WarpLinLayout {
     using Traits = ModelTraits<Model>;
@@ -323,15 +328,19 @@ struct WarpLinLayout {
     static constexpr int NBB = NB_EFF * NB_EFF;
     static constexpr int NBU = NB_EFF * NU_EFF;
 
-    // Includes extra scratch P/P0/S/Su/B1 when EXACT_RK4_JACOBIAN or HAS_STATE_PROJECTION is enabled
-    static constexpr int N_MAT_XX = (Traits::EXACT_RK4_JACOBIAN || Traits::HAS_STATE_PROJECTION) ? 8 : 5;
-    static constexpr int N_MAT_XU = Traits::EXACT_RK4_JACOBIAN ? 6 : 4;
-
-    static constexpr int FLOATS = N_MAT_XX * NXX + N_MAT_XU * NXU + 8 * NX + NU_EFF + NBB + NBU + NB_EFF;
-    static constexpr int HACC   = 3 * NBB + 2;
+    static constexpr int PERSIST_FLOATS = NBB + NBU + NB_EFF;
+    // Exact RK4 uses J, Ad, T2, Sx (4*NXX; P aliases J after RK4), Ju, Bd, B2, Su (4*NXU), xk/uk/xs/xn/kst (4*NX + NU_EFF).
+    // RK2+Taylor uses Ad, T1, T2, Ac (4*NXX; J aliases Ac, P aliases T1), Bd, B2, Bc (3*NXU; Ju aliases Bc),
+    // xk/uk/xs/xn/raw/kst[4] (8*NX + NU_EFF).
+    static constexpr int DISC_FLOATS = Traits::EXACT_RK4_JACOBIAN
+        ? (4 * NXX + 4 * NXU + 4 * NX + NU_EFF)
+        : (4 * NXX + 3 * NXU + 8 * NX + NU_EFF);
+    static constexpr int CHOL_FLOATS = 3 * NBB + 2;
+    static constexpr int OVERLAY_FLOATS = (DISC_FLOATS > CHOL_FLOATS) ? DISC_FLOATS : CHOL_FLOATS;
 
     static constexpr int align16(int b) { return (b + 15) & ~15; }
-    static constexpr int BYTES  = align16(FLOATS * (int)sizeof(float)) + align16(HACC * (int)sizeof(float));
+    static constexpr int OVERLAY_OFF = align16(PERSIST_FLOATS * (int)sizeof(float));
+    static constexpr int BYTES       = OVERLAY_OFF + align16(OVERLAY_FLOATS * (int)sizeof(float));
     static constexpr int WPB_MAX = 4;
     static constexpr int DEFAULT_SMEM = 48 * 1024; // per-block dynamic shared memory without opt-in
     static constexpr int MAX_OPTIN_SMEM = 227 * 1024; // largest per-block opt-in of any GPU; the solver checks the device's own
@@ -376,36 +385,42 @@ __global__ void __launch_bounds__(32 * WarpLinLayout<Model>::WPB_MAX) linearizat
     const int k = blockIdx.x * Layout::WPB + warp;
     if (k >= N) return;
 
-    // Per-warp shared memory workspace
-    float* f   = (float*)(lw_raw + warp * Layout::BYTES);
-    float* J   = f;
-    float* Ad  = J   + Layout::NXX;
-    float* T1  = Ad  + Layout::NXX;
-    float* T2  = T1  + Layout::NXX;
-    float* Ac  = T2  + Layout::NXX;
-    float* P   = Ac  + Layout::NXX;
-    float* P0  = P   + ((Layout::N_MAT_XX > 5) ? Layout::NXX : 0);
-    float* Sx  = P0  + ((Layout::N_MAT_XX > 5) ? Layout::NXX : 0);
-    float* Ju  = (Layout::N_MAT_XX > 5) ? (Sx + Layout::NXX) : (Ac + Layout::NXX);
-    float* Bd  = Ju  + Layout::NXU;
-    float* B2  = Bd  + Layout::NXU;
-    float* Bc  = B2  + Layout::NXU;
-    float* B1  = Bc  + Layout::NXU;
-    float* Su  = (Layout::N_MAT_XU > 4) ? (B1 + Layout::NXU) : B1;
-    float* xk  = (Layout::N_MAT_XU > 4) ? (Su + Layout::NXU) : (Bc + Layout::NXU);
-    float* uk  = xk  + NX;
-    float* xs  = uk  + NU_EFF;
-    float* xn  = xs  + NX;
-    float* raw = xn  + NX;
-    float* kst = raw + NX;
-    float* Ab  = kst + 4 * NX;      // NB_EFF x NB_EFF
-    float* Bb  = Ab  + Layout::NBB; // NB_EFF x NU_EFF
-    float* Eb  = Bb  + Layout::NBU; // NB_EFF
+    // Per-warp shared memory workspace: persistent (Ab, Bb, Eb) followed by overlaid
+    // Phase-A discretization scratch and Phase-C Cholesky scratch (H, L, Li, piv).
+    unsigned char* const w_base = lw_raw + warp * Layout::BYTES;
+    float* const Ab = (float*)w_base;          // NB_EFF x NB_EFF
+    float* const Bb = Ab + Layout::NBB;        // NB_EFF x NU_EFF
+    float* const Eb = Bb + Layout::NBU;        // NB_EFF
 
-    float* H   = (float*)(lw_raw + warp * Layout::BYTES + Layout::align16(Layout::FLOATS * (int)sizeof(float)));
-    float* L   = H   + Layout::NBB;
-    float* Li  = L   + Layout::NBB;
-    float* piv = Li  + Layout::NBB;
+    float* const ov = (float*)(w_base + Layout::OVERLAY_OFF);
+
+    // Phase-A pointers (discretization, live through Step 3)
+    float* const Ad  = ov;
+    float* const T2  = Ad + Layout::NXX;
+    float* const J   = T2 + Layout::NXX;       // EXACT_RK4: J (P aliases J after RK4); RK2: aliases Ac
+    float* const Ac  = J;
+    float* const Sx  = J  + Layout::NXX;       // EXACT_RK4: Sx; RK2: aliases T1 (P aliases T1 after Taylor)
+    float* const T1  = Sx;
+    float* const P   = Traits::EXACT_RK4_JACOBIAN ? J : T1;
+
+    float* const Bd  = Sx + Layout::NXX;
+    float* const B2  = Bd + Layout::NXU;
+    float* const Ju  = B2 + Layout::NXU;       // RK2: aliases Bc
+    float* const Bc  = Ju;
+    float* const Su  = Traits::EXACT_RK4_JACOBIAN ? (Ju + Layout::NXU) : Ju;
+
+    float* const xk  = Traits::EXACT_RK4_JACOBIAN ? (Su + Layout::NXU) : (Bc + Layout::NXU);
+    float* const uk  = xk + NX;
+    float* const xs  = uk + NU_EFF;
+    float* const xn  = xs + NX;
+    float* const raw = Traits::EXACT_RK4_JACOBIAN ? xn : (xn + NX);
+    float* const kst = Traits::EXACT_RK4_JACOBIAN ? (xn + NX) : (raw + NX);
+
+    // Phase-C pointers (Cholesky H^-1 & S^-1, live in Steps 4-5 after Phase-A is dead)
+    float* const H   = ov;
+    float* const L   = H  + Layout::NBB;
+    float* const Li  = L  + Layout::NBB;
+    float* const piv = Li + Layout::NBB;
 
     // 1. Load clamped and unscaled operating point
     for (int i = lane; i < NX; i += 32) {
@@ -444,9 +459,17 @@ __global__ void __launch_bounds__(32 * WarpLinLayout<Model>::WPB_MAX) linearizat
             for (int i = lane; i < Layout::NXU; i += 32) Su[i] = (st == 0) ? 0.0f : (a_dt * B2[i]);
             __syncwarp();
 
-            if (lane == 0) {
-                Model::dynamics(xs, uk, kst, mp);
-                Model::jacobian(xs, uk, J, Ju, mp);
+            if constexpr (Traits::FINITE_DIFF_JACOBIAN) {
+                if (lane == 0) Model::dynamics(xs, uk, kst, mp);
+                finite_diff_jacobian_warp<Model>(xs, uk, J, Ju, mp, lane);
+            } else if constexpr (Traits::HAS_WARP_JACOBIAN) {
+                if (lane == 0) Model::dynamics(xs, uk, kst, mp);
+                Model::jacobian_warp(xs, uk, J, Ju, mp, lane);
+            } else {
+                if (lane == 0) {
+                    Model::dynamics(xs, uk, kst, mp);
+                    Model::jacobian(xs, uk, J, Ju, mp);
+                }
             }
             __syncwarp();
 
@@ -476,9 +499,18 @@ __global__ void __launch_bounds__(32 * WarpLinLayout<Model>::WPB_MAX) linearizat
             Model::dynamics(xk, uk, kst, mp);
             for (int i = 0; i < NX; ++i) xs[i] = xk[i] + 0.5f * dt * kst[i];
             if constexpr (Traits::HAS_STATE_PROJECTION) Model::project_state(xs, mp);
-            Model::jacobian(xs, uk, J, Ju, mp);
+            if constexpr (!Traits::FINITE_DIFF_JACOBIAN && !Traits::HAS_WARP_JACOBIAN) {
+                Model::jacobian(xs, uk, J, Ju, mp);
+            }
         }
         __syncwarp();
+        if constexpr (Traits::FINITE_DIFF_JACOBIAN) {
+            finite_diff_jacobian_warp<Model>(xs, uk, J, Ju, mp, lane);
+            __syncwarp();
+        } else if constexpr (Traits::HAS_WARP_JACOBIAN) {
+            Model::jacobian_warp(xs, uk, J, Ju, mp, lane);
+            __syncwarp();
+        }
 
         for (int i = lane; i < Layout::NXX; i += 32) {
             Ac[i] = J[i] * dt;
@@ -511,11 +543,10 @@ __global__ void __launch_bounds__(32 * WarpLinLayout<Model>::WPB_MAX) linearizat
         }
 
         if (lane == 0) {
-            float* k1 = kst;
+            float* k1 = kst; // already holds Model::dynamics(xk, uk, kst, mp) from midpoint step
             float* k2 = kst + NX;
             float* k3 = kst + 2 * NX;
             float* k4 = kst + 3 * NX;
-            Model::dynamics(xk, uk, k1, mp);
             for (int i = 0; i < NX; ++i) xs[i] = xk[i] + 0.5f * dt * k1[i];
             if constexpr (Traits::HAS_STATE_PROJECTION) Model::project_state(xs, mp);
             Model::dynamics(xs, uk, k2, mp);

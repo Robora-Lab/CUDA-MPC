@@ -146,6 +146,41 @@ static float maxdiff(const std::vector<float>& a, const std::vector<float>& b) {
     return d;
 }
 
+// Custom constraint whose data is the step from the previous node: it must get wp without declaring anything
+struct StepConstraint {
+    using Traits = cuda_mpc::ModelTraits<SmallDual<false>>;
+    using Params = cuda_mpc::EmptyParams;
+    static constexpr int DATA_SIZE = 1;
+    __device__ static void linearize(int, const float* w, const float* wp,
+                                     const cuda_mpc::SolverVectors<Traits::NX_BAR, Traits::NU>*, const Params&, float* data) {
+        data[0] = w[0] - wp[0];
+    }
+};
+
+// Largest error of the steps computed by the thread and the warp constraint kernels
+static float prev_node_error() {
+    using Model = SmallDual<false>;
+    using Traits = StepConstraint::Traits;
+    constexpr int N = 4, NXB = Traits::NX_BAR;
+    cuda_mpc::SolverVectors<NXB, Traits::NU>* sv;
+    float *traj, *cons;
+    CUDA_MPC_CHECK(cudaMallocManaged(&sv, sizeof(*sv)));
+    CUDA_MPC_CHECK(cudaMallocManaged(&traj, (N + 1) * NXB * sizeof(float)));
+    CUDA_MPC_CHECK(cudaMallocManaged(&cons, 2 * N * sizeof(float)));
+    for (int i = 0; i < NXB; ++i) { sv->XMin[i] = -100.0f; sv->XMax[i] = 100.0f; }
+    for (int i = 0; i < (N + 1) * NXB; ++i) traj[i] = 0.0f;
+    for (int k = 0; k <= N; ++k) traj[k * NXB] = (float)(k * k);
+    cuda_mpc::cons_data_kernel<Model, StepConstraint><<<1, 32>>>(N, traj, sv, {}, cons);
+    cuda_mpc::cons_data_kernel_warp<Model, StepConstraint><<<N, 32, cuda_mpc::ConsWarpLayout<Model, StepConstraint>::BYTES>>>(
+        N, traj, sv, {}, cons + N);
+    CUDA_MPC_CHECK(cudaGetLastError());
+    CUDA_MPC_CHECK(cudaDeviceSynchronize());
+    float err = 0.0f;
+    for (int k = 0; k < 2 * N; ++k) err = fmaxf(err, fabsf(cons[k] - (float)(2 * (k % N) + 1)));
+    cudaFree(sv); cudaFree(traj); cudaFree(cons);
+    return err;
+}
+
 int main() {
     auto ref  = run<Chain<false, false>>(12, 8, 4);
     auto big  = run<Chain<true,  false>>(12, 8, 4);
@@ -176,7 +211,10 @@ int main() {
     auto pb = run_small<Precond>(3, 2, 1, true,  0.0f);
     printf("precond ref-after u = %.5f | ref-before u = %.5f  diff=%.3e\n", pa[0], pb[0], fabsf(pa[0] - pb[0]));
 
-    const bool ok = fabsf(lan[0] - lfd[0]) < 1e-2f && fabsf(dnl[0] - dlt[0]) < 1e-2f && fabsf(pa[0] - pb[0]) < 1e-5f &&
+    const float prev_err = prev_node_error();
+    printf("custom constraint, previous node  err=%.3e\n", prev_err);
+
+    const bool ok = prev_err < 1e-6f && fabsf(lan[0] - lfd[0]) < 1e-2f && fabsf(dnl[0] - dlt[0]) < 1e-2f && fabsf(pa[0] - pb[0]) < 1e-5f &&
                     maxdiff(ref, big) < 1e-3f && maxdiff(ref, lti) < 1e-3f && maxdiff(ref, ltib) < 1e-3f &&
                     maxdiff(ref, bigc) < 1e-3f && maxdiff(ref, ltibc) < 1e-3f &&
                     maxdiff(full, bd) < 1e-3f && std::isfinite(bd[0]) && std::isfinite(big[0]);

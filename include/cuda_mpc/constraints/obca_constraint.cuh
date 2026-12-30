@@ -605,6 +605,7 @@ struct OBCA3DConstraint {
     static constexpr int  COPIES       = 1 + N_OBS;
     static constexpr int  PAIRS        = 0;
     static constexpr bool MASKED       = true;
+    static constexpr bool NEEDS_PREV_TRAJ  = false;
     static constexpr bool HAS_WARP_PROJECT = true;
     static constexpr bool BUILT_IN_BOX = true; // copy 0 projects onto the box bounds (a listed box merges into it)
 

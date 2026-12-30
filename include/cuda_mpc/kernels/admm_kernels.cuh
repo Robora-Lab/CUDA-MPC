@@ -180,8 +180,8 @@ __device__ __forceinline__ bool copy_used(int j, int i, unsigned mk, const float
     return copy_on<C, UseMask>(j, mk) && (!MASKED || in_copy_at<C>(j, i, data));
 }
 
-template <bool CacheMats, typename Model, typename Constraint, bool PerNode = false, bool UseMask = false>
-__global__ void __launch_bounds__(1024, 1) fused_admm_kernel(
+template <bool CacheMats, typename Model, typename Constraint, bool PerNode = false, bool UseMask = false, int MaxTpb = 1024>
+__global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
     int N,
     int iterations,
     const SolverVectors<ModelTraits<Model>::NX_BAR, ModelTraits<Model>::NU>* __restrict__ sv,
@@ -200,10 +200,8 @@ __global__ void __launch_bounds__(1024, 1) fused_admm_kernel(
     const float* __restrict__ global_Hi,
     const float* __restrict__ global_ATr,
     const float* __restrict__ global_JB,
-    float* exch_X,
-    float* exch_Z,
-    float* exch_V,
-    float* exch_Lambda,
+    unsigned* exch_X,
+    unsigned* exch_ZVL,
     float exit_tol,
     float rel_tol,
     int* __restrict__ d_converged,
@@ -447,12 +445,11 @@ __global__ void __launch_bounds__(1024, 1) fused_admm_kernel(
             }
         }
 
-        // Double-buffered block-indexed mailboxes: bank 0/1 of size gridDim.x * NX_BAR
+        // Double-buffered block-indexed mailboxes: GPU-scope relaxed PTX (LDG/STG.E.STRONG.GPU,
+        // coherent L2 bypass without L1 flush or system-scope PCIe traffic).
         const int buf_stride = (iter & 1) * gridDim.x * NX_BAR;
-        volatile float* e_X = exch_X + buf_stride;
-        volatile float* e_Z = exch_Z + buf_stride;
-        volatile float* e_V = exch_V + buf_stride;
-        volatile float* e_L = exch_Lambda + buf_stride;
+        unsigned* const e_X   = exch_X   + buf_stride;
+        unsigned* const e_ZVL = exch_ZVL + 3 * buf_stride;
 
         // 2. Control increment update du = JB * (v - beta)
         float du_own[REDUNDANT_DU ? NU : 1];
@@ -579,34 +576,38 @@ __global__ void __launch_bounds__(1024, 1) fused_admm_kernel(
         float p_th = 0.0f, p_be = 0.0f, p_la = 0.0f, p_phi = 0.0f;
 
         if constexpr (COPIES > 0) {
-            // Warp-per-copy projection: assign each copy c_idx to a warp. When a constraint supports
+            // Warp-per-copy projection: assign each copy c_idx (starting past leading no-op
+            // elementwise copies such as BoxSet) to a warp. When a constraint supports
             // warp-cooperative projection and N_L < w_lanes, split each warp into G-lane sub-warps per stage.
-            constexpr bool WARP_PROJ = detail::has_warp_project_of<Constraint>::value;
-            const int wid       = tid >> 5;
-            const int lane      = tid & 31;
-            const int num_warps = (blockDim.x + 31) >> 5;
-            const int w_lanes   = min(32, (int)blockDim.x - (wid << 5));
-            const detail::SubwarpGroup sw = WARP_PROJ
-                ? detail::SubwarpGroup::make(w_lanes, N_L, lane)
-                : detail::SubwarpGroup{1, w_lanes, lane, 0, 0u};
-            if (!WARP_PROJ || sw.group < sw.num_groups) {
-                for (int c_idx = wid; c_idx < COPIES; c_idx += num_warps) {
-                    for (int kl = sw.group; kl < N_L; kl += sw.num_groups) {
-                        const int kg = block_idx * N_L + kl;
-                        if (kg >= N) continue;
-                        if constexpr (UseMask) {
-                            const unsigned mk_kl = stage_mask ? stage_mask[kg + 1] : ~0u;
-                            if (!copy_on<Constraint, UseMask>(c_idx, mk_kl)) continue;
-                        }
-                        float* const w_kl = s_W + c_idx * CW + kl * NX_BAR;
-                        const float* cptr_kl = CACHE_CONS
-                            ? ((CONS_UNIFORM && !PerNode) ? s_Cons : (s_Cons + (size_t)kl * Constraint::DATA_SIZE))
-                            : ((CONS_UNIFORM && !PerNode) ? global_cons : (global_cons + (size_t)kg * Constraint::DATA_SIZE));
-                        const typename Constraint::Params& cpk_kl = (PerNode && stage_cp) ? stage_cp[kg + 1] : cp;
-                        if constexpr (WARP_PROJ) {
-                            Constraint::project_stage_warp(c_idx, w_kl, cptr_kl, sv, cpk_kl, sw.sub_lane, sw.G, sw.mask);
-                        } else {
-                            Constraint::project_stage(c_idx, w_kl, cptr_kl, sv, cpk_kl);
+            constexpr int  STAGE_COPY_START = detail::stage_copy_start_of<Constraint>::value;
+            constexpr bool WARP_PROJ        = detail::has_warp_project_of<Constraint>::value;
+            if constexpr (STAGE_COPY_START < COPIES) {
+                const int wid       = tid >> 5;
+                const int lane      = tid & 31;
+                const int num_warps = (blockDim.x + 31) >> 5;
+                const int w_lanes   = min(32, (int)blockDim.x - (wid << 5));
+                const detail::SubwarpGroup sw = WARP_PROJ
+                    ? detail::SubwarpGroup::make(w_lanes, N_L, lane)
+                    : detail::SubwarpGroup{1, w_lanes, lane, 0, 0u};
+                if (!WARP_PROJ || sw.group < sw.num_groups) {
+                    for (int c_idx = STAGE_COPY_START + wid; c_idx < COPIES; c_idx += num_warps) {
+                        for (int kl = sw.group; kl < N_L; kl += sw.num_groups) {
+                            const int kg = block_idx * N_L + kl;
+                            if (kg >= N) continue;
+                            if constexpr (UseMask) {
+                                const unsigned mk_kl = stage_mask ? stage_mask[kg + 1] : ~0u;
+                                if (!copy_on<Constraint, UseMask>(c_idx, mk_kl)) continue;
+                            }
+                            float* const w_kl = s_W + c_idx * CW + kl * NX_BAR;
+                            const float* cptr_kl = CACHE_CONS
+                                ? ((CONS_UNIFORM && !PerNode) ? s_Cons : (s_Cons + (size_t)kl * Constraint::DATA_SIZE))
+                                : ((CONS_UNIFORM && !PerNode) ? global_cons : (global_cons + (size_t)kg * Constraint::DATA_SIZE));
+                            const typename Constraint::Params& cpk_kl = (PerNode && stage_cp) ? stage_cp[kg + 1] : cp;
+                            if constexpr (WARP_PROJ) {
+                                Constraint::project_stage_warp(c_idx, w_kl, cptr_kl, sv, cpk_kl, sw.sub_lane, sw.G, sw.mask);
+                            } else {
+                                Constraint::project_stage(c_idx, w_kl, cptr_kl, sv, cpk_kl);
+                            }
                         }
                     }
                 }
@@ -681,16 +682,16 @@ __global__ void __launch_bounds__(1024, 1) fused_admm_kernel(
 
         // Forward halo exchange: push X right, poll X from left
         if (active && is_right_boundary && k_global < N - 1) {
-            e_X[(block_idx + 1) * NX_BAR + i] = s_X[next_local_idx];
+            detail::st_relaxed_u32(e_X + (block_idx + 1) * NX_BAR + i, __float_as_uint(s_X[next_local_idx]));
         }
         if (active && is_left_boundary && k_global > 0) {
             const int ex_l = block_idx * NX_BAR + i;
-            float poll_val;
+            unsigned poll_bits;
             do {
-                poll_val = e_X[ex_l];
-            } while (__float_as_int(poll_val) == 0xFFFFFFFF);
-            s_X[curr_local_idx] = poll_val;
-            e_X[ex_l]           = __int_as_float(0xFFFFFFFF);
+                poll_bits = detail::ld_relaxed_u32(e_X + ex_l);
+            } while (poll_bits == 0xFFFFFFFFu);
+            s_X[curr_local_idx] = __uint_as_float(poll_bits);
+            detail::st_relaxed_u32(e_X + ex_l, 0xFFFFFFFFu);
         }
         __syncthreads();
 
@@ -794,12 +795,12 @@ __global__ void __launch_bounds__(1024, 1) fused_admm_kernel(
             la_new   = la + d_lambda;
         }
 
-        // Backward halo exchange: push Z, V, Lambda left
+        // Backward halo exchange: push Z, V, Lambda left (block-contiguous coalesced planes)
         if (active && is_left_boundary && k_global > 0) {
-            const int ex_l = block_idx * NX_BAR + i;
-            e_Z[ex_l] = z_val;
-            e_V[ex_l] = v_val;
-            e_L[ex_l] = la_new;
+            unsigned* const dst = e_ZVL + block_idx * 3 * NX_BAR + i;
+            detail::st_relaxed_u32(dst,              __float_as_uint(z_val));
+            detail::st_relaxed_u32(dst + NX_BAR,     __float_as_uint(v_val));
+            detail::st_relaxed_u32(dst + 2 * NX_BAR, __float_as_uint(la_new));
         }
 
         // 7. Dual updates and primal/dual residual accumulation
@@ -839,19 +840,19 @@ __global__ void __launch_bounds__(1024, 1) fused_admm_kernel(
 
         // Backward halo exchange: poll Z, V, Lambda from right
         if (active && is_right_boundary && k_global < N - 1) {
-            const int ex_r = (block_idx + 1) * NX_BAR + i;
-            float z_n, v_n, l_n;
-            do { z_n = e_Z[ex_r]; } while (__float_as_int(z_n) == 0xFFFFFFFF);
-            do { v_n = e_V[ex_r]; } while (__float_as_int(v_n) == 0xFFFFFFFF);
-            do { l_n = e_L[ex_r]; } while (__float_as_int(l_n) == 0xFFFFFFFF);
+            unsigned* const src = e_ZVL + (block_idx + 1) * 3 * NX_BAR + i;
+            unsigned z_b, v_b, l_b;
+            do { z_b = detail::ld_relaxed_u32(src);              } while (z_b == 0xFFFFFFFFu);
+            do { v_b = detail::ld_relaxed_u32(src + NX_BAR);     } while (v_b == 0xFFFFFFFFu);
+            do { l_b = detail::ld_relaxed_u32(src + 2 * NX_BAR); } while (l_b == 0xFFFFFFFFu);
 
-            s_Z[next_local_idx]      = z_n;
-            s_V[next_local_idx]      = v_n;
-            s_Lambda[next_local_idx] = l_n;
+            s_Z[next_local_idx]      = __uint_as_float(z_b);
+            s_V[next_local_idx]      = __uint_as_float(v_b);
+            s_Lambda[next_local_idx] = __uint_as_float(l_b);
 
-            e_Z[ex_r] = __int_as_float(0xFFFFFFFF);
-            e_V[ex_r] = __int_as_float(0xFFFFFFFF);
-            e_L[ex_r] = __int_as_float(0xFFFFFFFF);
+            detail::st_relaxed_u32(src,              0xFFFFFFFFu);
+            detail::st_relaxed_u32(src + NX_BAR,     0xFFFFFFFFu);
+            detail::st_relaxed_u32(src + 2 * NX_BAR, 0xFFFFFFFFu);
         }
         // 8. Periodic convergence check (iter == 0 and every 5 iterations) via barrier-free
         //    double-buffered sentinels. When do_check || is_last, block_reduce_sum's

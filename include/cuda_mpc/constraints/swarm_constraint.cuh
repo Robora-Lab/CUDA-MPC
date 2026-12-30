@@ -71,6 +71,7 @@ struct MultiAgentCollisionConstraint {
     static constexpr int  CD_UNIFORM = 5 * N_PAIRS;      // 1 if the Euclidean projections are exact (uniform metric)
     static constexpr int  DATA_SIZE  = CD_UNIFORM + 1;   // per pair c: [lx, ly, dpx, dpy, rhs], then the flag
     static constexpr bool MASKED    = true;
+    static constexpr bool NEEDS_PREV_TRAJ = false;
 
     struct Params {
         float radius       = 0.35f;

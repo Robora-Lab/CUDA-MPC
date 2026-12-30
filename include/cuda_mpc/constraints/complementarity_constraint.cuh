@@ -95,41 +95,42 @@ __device__ __forceinline__ void project_ball_weighted_local(
     if constexpr (DIM == 1) {
         u_out[0] = (u0[0] >= 0.0f) ? R : -R;
         return;
-    }
-    if (isotropic) {
-        const float sc = R / sqrtf(norm2);
+    } else {
+        if (isotropic) {
+            const float sc = R / sqrtf(norm2);
+            #pragma unroll
+            for (int k = 0; k < DIM; ++k) u_out[k] = u0[k] * sc;
+            return;
+        }
+        // Exact weighted KKT root-find: u_k(lam) = wt_k * u0_k / (wt_k + lam), sum u_k^2 = R^2
+        // Start at lower bound lam0 = wt_min * (||u0|| / R - 1) <= lam* so convex decreasing f converges monotonically.
+        float wt_min = wt[0];
         #pragma unroll
-        for (int k = 0; k < DIM; ++k) u_out[k] = u0[k] * sc;
-        return;
-    }
-    // Exact weighted KKT root-find: u_k(lam) = wt_k * u0_k / (wt_k + lam), sum u_k^2 = R^2
-    // Start at lower bound lam0 = wt_min * (||u0|| / R - 1) <= lam* so convex decreasing f converges monotonically.
-    float wt_min = wt[0];
-    #pragma unroll
-    for (int k = 1; k < DIM; ++k) wt_min = fminf(wt_min, wt[k]);
-    float lam = fmaxf(0.0f, wt_min * (sqrtf(norm2) / R - 1.0f));
-    for (int it = 0; it < 24; ++it) {
-        float f = -r2, df = 0.0f;
+        for (int k = 1; k < DIM; ++k) wt_min = fminf(wt_min, wt[k]);
+        float lam = fmaxf(0.0f, wt_min * (sqrtf(norm2) / R - 1.0f));
+        for (int it = 0; it < 24; ++it) {
+            float f = -r2, df = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < DIM; ++k) {
+                const float den = wt[k] + lam;
+                const float uk  = (wt[k] * u0[k]) / den;
+                f  += uk * uk;
+                df -= 2.0f * (uk * uk) / den;
+            }
+            if (fabsf(f) < 1e-7f * r2 || df >= -1e-24f) break;
+            lam = fmaxf(0.0f, lam - f / df);
+        }
+        float fin2 = 0.0f;
         #pragma unroll
         for (int k = 0; k < DIM; ++k) {
-            const float den = wt[k] + lam;
-            const float uk  = (wt[k] * u0[k]) / den;
-            f  += uk * uk;
-            df -= 2.0f * (uk * uk) / den;
+            u_out[k] = (wt[k] * u0[k]) / (wt[k] + lam);
+            fin2 += u_out[k] * u_out[k];
         }
-        if (fabsf(f) < 1e-7f * r2 || df >= -1e-24f) break;
-        lam = fmaxf(0.0f, lam - f / df);
-    }
-    float fin2 = 0.0f;
-    #pragma unroll
-    for (int k = 0; k < DIM; ++k) {
-        u_out[k] = (wt[k] * u0[k]) / (wt[k] + lam);
-        fin2 += u_out[k] * u_out[k];
-    }
-    if (fin2 > r2) {
-        const float sc = R / sqrtf(fin2);
-        #pragma unroll
-        for (int k = 0; k < DIM; ++k) u_out[k] *= sc;
+        if (fin2 > r2) {
+            const float sc = R / sqrtf(fin2);
+            #pragma unroll
+            for (int k = 0; k < DIM; ++k) u_out[k] *= sc;
+        }
     }
 }
 
@@ -147,7 +148,9 @@ __device__ __forceinline__ void project_soc_weighted_local(
     #pragma unroll
     for (int k = 0; k < DIM; ++k) {
         r0_sq += x0[k] * x0[k];
-        if (fabsf(wt_x[k] - wt0) > 1e-4f * fmaxf(wt0, wt_x[k])) isotropic = false; // relative: weights rho*E^2 can be << 1
+        if constexpr (DIM >= 2) {
+            if (fabsf(wt_x[k] - wt0) > 1e-4f * fmaxf(wt0, wt_x[k])) isotropic = false; // relative: weights rho*E^2 can be << 1
+        }
     }
     const float r0 = sqrtf(r0_sq);
 
@@ -159,7 +162,7 @@ __device__ __forceinline__ void project_soc_weighted_local(
         return;
     }
 
-    if (isotropic) {
+    if (DIM == 1 || isotropic) {
         const float alpha_z = sqrtf(wt_t);
         const float alpha_x = sqrtf(wt0);
         const float r = r0 * alpha_x;
@@ -180,28 +183,30 @@ __device__ __forceinline__ void project_soc_weighted_local(
         return;
     }
 
-    // Polar cone check: s * ||W_x x0||_2 + wt_t * t0 <= 0
-    float wx_sq = 0.0f;
-    #pragma unroll
-    for (int k = 0; k < DIM; ++k) wx_sq += (wt_x[k] * x0[k]) * (wt_x[k] * x0[k]);
-    if (s_phys * sqrtf(wx_sq) + wt_t * t0 <= 0.0f) {
-        t_out = 0.0f;
+    if constexpr (DIM >= 2) {
+        // Polar cone check: s * ||W_x x0||_2 + wt_t * t0 <= 0
+        float wx_sq = 0.0f;
         #pragma unroll
-        for (int k = 0; k < DIM; ++k) x_out[k] = 0.0f;
-        return;
-    }
+        for (int k = 0; k < DIM; ++k) wx_sq += (wt_x[k] * x0[k]) * (wt_x[k] * x0[k]);
+        if (s_phys * sqrtf(wx_sq) + wt_t * t0 <= 0.0f) {
+            t_out = 0.0f;
+            #pragma unroll
+            for (int k = 0; k < DIM; ++k) x_out[k] = 0.0f;
+            return;
+        }
 
-    // Unique root gamma > 0 of g(gamma) = (1 - c*gamma)*r(gamma) - s*t0 = 0
-    const float c = (s_phys * s_phys) / wt_t;
-    const float gam = soc_weighted_gamma<DIM>(x0, wt_x, c, s_phys, t0, r0);
-    float r2_fin = 0.0f;
-    #pragma unroll
-    for (int k = 0; k < DIM; ++k) {
-        const float xk = (wt_x[k] * x0[k]) / (wt_x[k] + gam);
-        x_out[k] = xk;
-        r2_fin += xk * xk;
+        // Unique root gamma > 0 of g(gamma) = (1 - c*gamma)*r(gamma) - s*t0 = 0
+        const float c = (s_phys * s_phys) / wt_t;
+        const float gam = soc_weighted_gamma<DIM>(x0, wt_x, c, s_phys, t0, r0);
+        float r2_fin = 0.0f;
+        #pragma unroll
+        for (int k = 0; k < DIM; ++k) {
+            const float xk = (wt_x[k] * x0[k]) / (wt_x[k] + gam);
+            x_out[k] = xk;
+            r2_fin += xk * xk;
+        }
+        t_out = sqrtf(r2_fin) / s_phys;
     }
-    t_out = sqrtf(r2_fin) / s_phys;
 }
 
 // Metric-weighted projection onto the (nonconvex) soft vanishing quadratic set
@@ -760,7 +765,10 @@ struct VanishingImpl {
         const Params& p
     ) {
         constexpr int idxs[DIM] = {IDX...};
-        const float s0   = w[IS] * sv->EInvVec[IS];
+        const float s0 = w[IS] * sv->EInvVec[IS];
+        if constexpr (!SOFT) {
+            if (fmaxf(0.0f, s0) == 0.0f) { w[IS] = 0.0f; return; }
+        }
         const float wt_s = fmaxf(sv->RhoVec[IS], 1e-12f) * sv->EVec[IS] * sv->EVec[IS];
 
         float u0[DIM], wt_u[DIM];
@@ -776,7 +784,8 @@ struct VanishingImpl {
 
         if constexpr (!SOFT) {
             // (s = 0, z free) U (s >= 0, z in the ball / slab): keep s if moving z into the set is cheaper
-            const float s_pos = fmaxf(0.0f, s0);
+            // s0 > 0 is guaranteed here (s_pos == 0 returned early above).
+            const float s_pos = s0;
             if (rank1) {
                 float d0 = 0.0f, inv_d = 0.0f;
                 #pragma unroll
@@ -785,7 +794,7 @@ struct VanishingImpl {
                     inv_d += (p.dir[k] * p.dir[k]) / wt_u[k];
                 }
                 const float excess = fmaxf(0.0f, fabsf(d0) - p.radius);
-                if (s_pos == 0.0f || excess == 0.0f) { w[IS] = s_pos * sv->EVec[IS]; return; }
+                if (excess == 0.0f) { w[IS] = s_pos * sv->EVec[IS]; return; }
                 if ((excess * excess) / inv_d <= wt_s * s_pos * s_pos) {
                     const float lam = (((d0 >= 0.0f) ? p.radius : -p.radius) - d0) / inv_d;
                     w[IS] = s_pos * sv->EVec[IS];
@@ -801,12 +810,10 @@ struct VanishingImpl {
                 float j_on = 0.0f;
                 #pragma unroll
                 for (int k = 0; k < DIM; ++k) j_on += wt_u[k] * (u_b[k] - u0[k]) * (u_b[k] - u0[k]);
-                if (s_pos == 0.0f || j_on <= wt_s * s_pos * s_pos) {
+                if (j_on <= wt_s * s_pos * s_pos) {
                     w[IS] = s_pos * sv->EVec[IS];
-                    if (s_pos > 0.0f) {
-                        #pragma unroll
-                        for (int k = 0; k < DIM; ++k) w[idxs[k]] = (p.center[k] + u_b[k]) * sv->EVec[idxs[k]];
-                    }
+                    #pragma unroll
+                    for (int k = 0; k < DIM; ++k) w[idxs[k]] = (p.center[k] + u_b[k]) * sv->EVec[idxs[k]];
                 } else {
                     w[IS] = 0.0f;
                 }
