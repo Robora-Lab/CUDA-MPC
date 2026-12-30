@@ -13,6 +13,7 @@
 ![Header-Only](https://img.shields.io/badge/Library-Header--Only-blue)
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-brightgreen)
 [![PyPI](https://img.shields.io/pypi/v/cuda-mpc?logo=pypi&logoColor=white)](https://pypi.org/project/cuda-mpc/)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Robora-Lab/CUDA-MPC/blob/main/notebooks/cuda_mpc_colab.ipynb)
 [![arXiv](https://img.shields.io/badge/arXiv-2608.03051-b31b1b?logo=arxiv&logoColor=white)](https://arxiv.org/abs/2608.03051)
 [![License](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
 
@@ -151,6 +152,8 @@ cmake -S . -B build -DCMAKE_CUDA_ARCHITECTURES=native && cmake --build build -j 
 pip install -e .                                                                   # Python package
 ```
 
+Check your setup with `python -m cuda_mpc`: it tests the GPU, driver and compilers, and solves a small example.
+
 ### Python
 
 A rocket landing on a pad: write the dynamics as a few lines of CUDA, list the constraints (a glideslope, a thrust-tilt cone, maximum thrust and speed), and solve. The solver is compiled on first use and cached in `~/.cache/cuda_mpc_py`.
@@ -186,18 +189,14 @@ u, stats = solver.solve(x_curr=[35, -25, 60, -4, 3, -8], u_prev=[0, 0, 9.81])
 plan = solver.predicted_trajectory()                                              # (N + 1) x (NX + NU)
 ```
 
-`python -m cuda_mpc` checks your GPU, driver and compilers and solves a small example. `help(cuda_mpc)` is a one-page guide, and every function and constraint has its own `help(...)`.
-
-The Python examples come with the package. Their animations need `matplotlib`:
+The Python examples come with the package (animations need `matplotlib`):
 
 ```python
 from cuda_mpc import examples
-
-examples.run("rocket_landing")   # solve it and save the animation; a notebook also shows it
-examples.copy()                  # copy the scripts to a folder, to read and change them
+examples.run("rocket_landing")   # solve it and save the animation
 ```
 
-`help(examples)` or `python -m cuda_mpc examples` lists them.
+`help(examples)` lists them all, and `help(cuda_mpc)` is a one-page guide to the library. To try it without installing anything, open the [Colab notebook](https://colab.research.google.com/github/Robora-Lab/CUDA-MPC/blob/main/notebooks/cuda_mpc_colab.ipynb).
 
 ### C++
 
