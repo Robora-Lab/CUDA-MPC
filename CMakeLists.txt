@@ -118,6 +118,8 @@ if(CUDA_MPC_BUILD_TESTS)
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_python_examples.py)
         add_test(NAME python_multi_branch
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_multi_branch_python.py)
+        add_test(NAME python_max_horizon
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_max_horizon.py)
         foreach(PYEX rocket_landing_py orbital_docking_py parallel_parking_py reverse_parking_rotated_py u_parking_homotopy_py racing_overtake_homotopy_py racing_overtake_curved_homotopy_py drift_parking_py
                 quad_flip_circle_py unitree_g1_walk_py
                 unitree_g1_box_push_py franka_peg_in_hole_py franka_pick_and_insert_py)
