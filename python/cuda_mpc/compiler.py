@@ -86,6 +86,74 @@ class SolverOptions:
 _WARM_START = {"full": 0, "plan": 1, "off": 2}
 _INITIAL_GUESS = {"zero": 0, "hold_state": 1}
 _PRECONDITIONING = {"auto": 0, "dynamics": 1, "off": 2}
+_BRANCH_SEED = {
+    "shift_best": 0,
+    "shift_own": 1,
+    "hold_state": 2,
+    "zero": 3,
+    "seed_trajectory": 4,
+}
+
+
+@dataclass
+class BranchConfig:
+    """One branch of a multi-branch solver (num_branches > 1).
+
+    Args:
+        seed: where the branch starts each solve from:
+            "shift_best": the previous winner's plan, shifted by one step;
+            "shift_own": its own previous plan, shifted by one step;
+            "seed_trajectory": the trajectory given by set_branch_seed_trajectory;
+            "hold_state": the current state and input, held over the horizon;
+            "zero": zeros.
+        rho_scale: multiplies the ADMM penalty (SolverOptions.rho) of this branch.
+    """
+    seed: str = "shift_own"
+    rho_scale: float = 1.0
+
+
+@dataclass
+class BranchSelectorOptions:
+    """How the winning branch is picked (num_branches > 1): the lowest cost among the feasible branches.
+    A branch is feasible if its plan keeps the four max_... bounds, in physical units.
+
+    Args:
+        switch_margin: a feasible previous winner is replaced only by a cost lower by this fraction.
+        max_prim_rms: RMS ADMM primal residual.
+        max_dyn_defect: error of the dynamics over one step.
+        max_box_viol: violation of the box bounds.
+        max_cons_viol: violation of the nonlinear constraints (obstacles, NonlinearInequality, ...).
+        infeasibility_weight: with no feasible branch, the lowest cost + this weight * (sum of the four) wins.
+        sqp_grace: stop all branches this many SQP iterations after the previous winner's branch has
+            converged (needs sqp_tol > 0), so that a solve takes about as long as with one branch. The others
+            go on from there in the next solve. -1: wait for every branch.
+    """
+    switch_margin: float = 0.02
+    max_prim_rms: float = 5e-2
+    max_dyn_defect: float = 1e-1
+    max_box_viol: float = 1e-2
+    max_cons_viol: float = 5e-2
+    infeasibility_weight: float = 1e5
+    sqp_grace: int = 0
+
+
+def _stats_dict(st: "_CSolveStats", cpu_ms: float) -> Dict[str, float]:
+    return {
+        "solve_ms": cpu_ms,
+        "solver_ms": float(st.solve_ms),
+        "freq_hz": 1000.0 / max(cpu_ms, 1e-6),
+        "iters_total": int(st.iters_total),
+        "residual": float(st.residual),
+        "admm_blocks": int(st.admm_blocks),
+        "stages_per_block": int(st.stages_per_block),
+        "used_smem_cache": bool(st.used_smem_cache),
+        "status": _STATUS[st.status],
+        "primal_residual": float(st.primal_residual),
+        "dual_residual": float(st.dual_residual),
+        "sqp_iters_used": int(st.sqp_iters_used),
+        "sqp_step": float(st.sqp_step),
+        "best_branch": int(st.best_branch),
+    }
 
 
 def _choice(table, v, what):
@@ -123,6 +191,20 @@ class _CSolveStats(ctypes.Structure):
         ("dual_residual", ctypes.c_float),
         ("sqp_iters_used", ctypes.c_int),
         ("sqp_step", ctypes.c_float),
+        ("best_branch", ctypes.c_int),
+    ]
+
+
+class _CBranchMetrics(ctypes.Structure):
+    _fields_ = [
+        ("cost", ctypes.c_float),
+        ("primal_residual", ctypes.c_float),
+        ("prim_rms", ctypes.c_float),
+        ("dyn_defect", ctypes.c_float),
+        ("box_viol", ctypes.c_float),
+        ("cons_viol", ctypes.c_float),
+        ("feasible", ctypes.c_int),
+        ("iters", ctypes.c_int),
     ]
 
 
@@ -146,9 +228,11 @@ class MPCSolver:
         N: int,
         model: ModelSpec,
         constraints: List[ConstraintSpec],
+        num_branches: int = 1,
     ):
         self._lib = lib
         self.N = int(N)
+        self.num_branches = int(num_branches)
         self.model = model
         self.nx = model.nx
         self.nu = model.nu
@@ -163,7 +247,7 @@ class MPCSolver:
         self._lib.cmpc_last_error.restype = ctypes.c_char_p
         self._lib.cmpc_num_params.argtypes = []
         self._lib.cmpc_num_params.restype = ctypes.c_int
-        self._lib.cmpc_create.argtypes = [ctypes.c_int]
+        self._lib.cmpc_create.argtypes = [ctypes.c_int, ctypes.c_int]
         self._lib.cmpc_create.restype = vp
         self._lib.cmpc_destroy.argtypes = [vp]
         self._lib.cmpc_destroy.restype = None
@@ -230,7 +314,39 @@ class MPCSolver:
         self._lib.cmpc_predicted_traj.argtypes = [vp, f32p]
         self._lib.cmpc_predicted_traj.restype = ctypes.c_int
 
+        self._lib.cmpc_set_branch_config.argtypes = [vp, ctypes.c_int, ctypes.c_int, ctypes.c_float]
+        self._lib.cmpc_set_branch_config.restype = ctypes.c_int
+
+        self._lib.cmpc_set_branch_selector.argtypes = [
+            vp, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_int,
+        ]
+        self._lib.cmpc_set_branch_selector.restype = ctypes.c_int
+
+        self._lib.cmpc_set_branch_seed_traj.argtypes = [vp, ctypes.c_int, f32p]
+        self._lib.cmpc_set_branch_seed_traj.restype = ctypes.c_int
+
+        self._lib.cmpc_set_branch_ref_traj.argtypes = [vp, ctypes.c_int, f32p]
+        self._lib.cmpc_set_branch_ref_traj.restype = ctypes.c_int
+
+        self._lib.cmpc_clear_branch_refs.argtypes = [vp]
+        self._lib.cmpc_clear_branch_refs.restype = ctypes.c_int
+
+        self._lib.cmpc_branch_traj.argtypes = [vp, ctypes.c_int, f32p]
+        self._lib.cmpc_branch_traj.restype = ctypes.c_int
+
+        self._lib.cmpc_all_branch_trajs.argtypes = [vp, f32p]
+        self._lib.cmpc_all_branch_trajs.restype = ctypes.c_int
+
+        self._lib.cmpc_branch_metrics.argtypes = [vp, ctypes.POINTER(_CBranchMetrics), ctypes.c_int]
+        self._lib.cmpc_branch_metrics.restype = ctypes.c_int
+
+        self._lib.cmpc_solve_batch.argtypes = [
+            vp, f32p, f32p, ctypes.c_int, f32p, ctypes.POINTER(_CSolveStats),
+        ]
+        self._lib.cmpc_solve_batch.restype = ctypes.c_int
+
         self._opts = SolverOptions()
+        self._branch_sel = BranchSelectorOptions()
         self._front_R = None  # set_cost's R, tiled by set_stage_cost(Q) without R
         self._slack_rho = None
         self._last_stats: Dict[str, float] = {}
@@ -238,7 +354,7 @@ class MPCSolver:
         self._n_params = int(self._lib.cmpc_num_params())
         self._compiled_types = [c.cpp_type(self.model.name, self.nx_bar) for c in self._constraints]
         self._masked = False  # a per-node on/off mask is in effect
-        self._handle = self._lib.cmpc_create(self.N)
+        self._handle = self._lib.cmpc_create(self.N, self.num_branches)
         if not self._handle:
             raise RuntimeError(f"Failed to create CUDA MPCSolver instance: {self._last_error()}")
 
@@ -645,23 +761,159 @@ class MPCSolver:
             ctypes.byref(st),
         ))
         cpu_ms = (time.perf_counter() - t0) * 1000.0
-        stats = {
-            "solve_ms": cpu_ms,
-            "solver_ms": float(st.solve_ms),
-            "freq_hz": 1000.0 / max(cpu_ms, 1e-6),
-            "iters_total": int(st.iters_total),
-            "residual": float(st.residual),
-            "admm_blocks": int(st.admm_blocks),
-            "stages_per_block": int(st.stages_per_block),
-            "used_smem_cache": bool(st.used_smem_cache),
-            "status": _STATUS[st.status],
-            "primal_residual": float(st.primal_residual),
-            "dual_residual": float(st.dual_residual),
-            "sqp_iters_used": int(st.sqp_iters_used),
-            "sqp_step": float(st.sqp_step),
-        }
-        self._last_stats = stats
+        self._last_stats = stats = _stats_dict(st, cpu_ms)
         return u_out, stats
+
+    def set_branch_config(
+        self,
+        branch: int,
+        config: Optional[BranchConfig] = None,
+        *,
+        seed: Optional[str] = None,
+        rho_scale: Optional[float] = None,
+    ):
+        """Set where a branch starts from and its penalty: a BranchConfig, or its fields as keywords."""
+        cfg = config if config is not None else BranchConfig()
+        if seed is not None:
+            cfg = replace(cfg, seed=seed)
+        if rho_scale is not None:
+            cfg = replace(cfg, rho_scale=float(rho_scale))
+        if cfg.seed not in _BRANCH_SEED:
+            raise ValueError(f"BranchConfig.seed: expected one of {', '.join(map(repr, _BRANCH_SEED))}, got {cfg.seed!r}")
+        self._check(self._lib.cmpc_set_branch_config(
+            self._handle, int(branch), _BRANCH_SEED[cfg.seed], ctypes.c_float(float(cfg.rho_scale))
+        ))
+
+    def set_branch_configs(self, configs: Sequence[BranchConfig]):
+        """Set the BranchConfig of every branch. Default: "shift_best" for branch 0, "shift_own" for the others."""
+        if len(configs) != self.num_branches:
+            raise ValueError(f"set_branch_configs: expected {self.num_branches} configs, got {len(configs)}")
+        for b, cfg in enumerate(configs):
+            self.set_branch_config(b, cfg)
+
+    def set_branch_selector(self, opts: Optional[BranchSelectorOptions] = None, **kwargs):
+        """Set how the winner is picked: BranchSelectorOptions, or its fields as keywords."""
+        cur = opts if opts is not None else self._branch_sel
+        if kwargs:
+            cur = replace(cur, **kwargs)
+        self._branch_sel = cur
+        self._check(self._lib.cmpc_set_branch_selector(
+            self._handle,
+            ctypes.c_float(cur.switch_margin),
+            ctypes.c_float(cur.max_prim_rms),
+            ctypes.c_float(cur.max_dyn_defect),
+            ctypes.c_float(cur.max_box_viol),
+            ctypes.c_float(cur.max_cons_viol),
+            ctypes.c_float(cur.infeasibility_weight),
+            ctypes.c_int(int(cur.sqp_grace)),
+        ))
+
+    def set_branch_seed_trajectory(self, branch: int, x_traj: np.ndarray, u_traj: Optional[np.ndarray] = None):
+        """Give a branch a plan to start from: states (N+1, NX) and inputs (N+1, NU, default 0), or rows of
+        NX + NU. A "seed_trajectory" branch starts every solve from it (call this again to change it); any
+        other branch starts only the next solve from it. It is a guess, not a reference: it adds no cost."""
+        arr = self._stage_rows(x_traj, u_traj, 0.0, "set_branch_seed_trajectory")
+        self._check(self._lib.cmpc_set_branch_seed_traj(
+            self._handle, int(branch), arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        ))
+
+    def set_branch_reference(self, branch: int, x_ref: np.ndarray, u_ref: Optional[np.ndarray] = None):
+        """Give a branch a reference of its own (constant or a trajectory) to lead it another way. The
+        winner is still picked by the cost against the shared reference."""
+        arr_in = np.asarray(x_ref, dtype=np.float32)
+        if arr_in.ndim == 1 and arr_in.size in (self.nx, self.nx_bar):
+            if u_ref is None and arr_in.size == self.nx_bar:
+                row = arr_in
+            else:
+                row = np.concatenate([
+                    _vec(arr_in, self.nx, "set_branch_reference: x_ref", "NX"),
+                    _vec(u_ref, self.nu, "set_branch_reference: u_ref", "NU", 0.0),
+                ])
+            arr = np.ascontiguousarray(np.tile(row, (self.N + 1, 1)), dtype=np.float32)
+        else:
+            arr = self._stage_rows(x_ref, u_ref, 0.0, "set_branch_reference")
+        self._check(self._lib.cmpc_set_branch_ref_traj(
+            self._handle, int(branch), arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        ))
+
+    def clear_branch_references(self):
+        """Put all branches back on the shared reference."""
+        self._check(self._lib.cmpc_clear_branch_refs(self._handle))
+
+    def branch_trajectory(self, branch: int) -> np.ndarray:
+        """Plan of one branch, shape (N + 1, NX + NU)."""
+        out = np.empty((self.N + 1, self.nx_bar), dtype=np.float32)
+        self._check(self._lib.cmpc_branch_traj(
+            self._handle, int(branch), out.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        ))
+        return out
+
+    def all_branch_trajectories(self) -> np.ndarray:
+        """Plans of all K branches, shape (K, N + 1, NX + NU)."""
+        out = np.empty((self.num_branches, self.N + 1, self.nx_bar), dtype=np.float32)
+        self._check(self._lib.cmpc_all_branch_trajs(
+            self._handle, out.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+        ))
+        return out
+
+    def branch_metrics(self) -> List[Dict[str, float]]:
+        """Score of every branch in the last solve(): cost, feasible, the measures BranchSelectorOptions
+        bounds, and ADMM iterations (iters). Empty with num_branches = 1."""
+        if self.num_branches <= 1:
+            return []
+        buf = (_CBranchMetrics * self.num_branches)()
+        self._check(self._lib.cmpc_branch_metrics(self._handle, buf, self.num_branches))
+        return [
+            {
+                "cost": float(buf[b].cost),
+                "primal_residual": float(buf[b].primal_residual),
+                "prim_rms": float(buf[b].prim_rms),
+                "dyn_defect": float(buf[b].dyn_defect),
+                "box_viol": float(buf[b].box_viol),
+                "cons_viol": float(buf[b].cons_viol),
+                "feasible": bool(buf[b].feasible),
+                "iters": int(buf[b].iters),
+            }
+            for b in range(self.num_branches)
+        ]
+
+    def solve_batch(
+        self,
+        x_batch: np.ndarray,
+        u_prev_batch: np.ndarray,
+    ) -> Tuple[np.ndarray, List[Dict[str, float]]]:
+        """Solve K = num_branches independent problems at once: the same model, cost and constraints from K
+        states. No winner is picked, and each branch warm-starts from its own last plan.
+
+        Args:
+            x_batch: current states, shape (K, NX).
+            u_prev_batch: inputs applied last, shape (K, NU) or (K, NU_CTRL).
+
+        Returns:
+            (u_batch, stats): inputs to apply, shape (K, NU_CTRL), and a list of K stats dicts as from solve().
+        """
+        xb = np.ascontiguousarray(np.asarray(x_batch, dtype=np.float32).reshape(self.num_branches, self.nx))
+        ub = np.ascontiguousarray(np.asarray(u_prev_batch, dtype=np.float32))
+        if ub.ndim != 2 or ub.shape[0] != self.num_branches or ub.shape[1] not in (self.nu, self.nu_ctrl):
+            raise ValueError(
+                f"solve_batch: u_prev_batch must have shape ({self.num_branches}, {self.nu}) or "
+                f"({self.num_branches}, {self.nu_ctrl}), got {ub.shape}"
+            )
+        u_out = np.empty((self.num_branches, self.nu_ctrl), dtype=np.float32)
+        st_arr = (_CSolveStats * self.num_branches)()
+        t0 = time.perf_counter()
+        self._check(self._lib.cmpc_solve_batch(
+            self._handle,
+            xb.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            ub.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            int(ub.size),
+            u_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            st_arr,
+        ))
+        cpu_ms = (time.perf_counter() - t0) * 1000.0
+        stats_list = [_stats_dict(st, cpu_ms) for st in st_arr]
+        self._last_stats = stats_list[0]
+        return u_out, stats_list
 
     def predicted_trajectory(self, include_slacks: bool = False) -> np.ndarray:
         """The plan of the last solve, shape (N + 1, NX + NU). Row k is the state at time step k followed
@@ -676,7 +928,8 @@ class MPCSolver:
         return out
 
 
-def _generate_wrapper_cu(model: ModelSpec, constraints: List[ConstraintSpec]) -> str:
+def _generate_wrapper_cu(model: ModelSpec, constraints: List[ConstraintSpec], multi_branch: bool = False) -> str:
+    solver = "MultiBranchMPCSolver" if multi_branch else "MPCSolver"
     nx_bar = model.nx_bar
     n_params = 0  # floats of the packed parameters (MPCSolver.set_constraint_params), checked on every call
     if len(constraints) == 0 or (len(constraints) == 1 and isinstance(constraints[0], Box)):
@@ -717,7 +970,7 @@ def _generate_wrapper_cu(model: ModelSpec, constraints: List[ConstraintSpec]) ->
 
 using PyConstraint = {cons_alias};
 constexpr int CMPC_N_PARAMS = {n_params}; // floats of the packed constraint parameters
-using PySolver     = cuda_mpc::MPCSolver<{model.name}, PyConstraint>;
+using PySolver     = cuda_mpc::{solver}<{model.name}, PyConstraint>;
 
 struct CSolveStats {{
     double solve_ms;
@@ -731,7 +984,34 @@ struct CSolveStats {{
     float  dual_residual;
     int    sqp_iters_used;
     float  sqp_step;
+    int    best_branch;
 }};
+
+struct CBranchMetrics {{
+    float cost;
+    float primal_residual;
+    float prim_rms;
+    float dyn_defect;
+    float box_viol;
+    float cons_viol;
+    int   feasible;
+    int   iters;
+}};
+
+static void cmpc_fill_stats(const cuda_mpc::SolveStats& st, CSolveStats* out) {{
+    out->solve_ms         = st.solve_ms;
+    out->iters_total      = st.iters_total;
+    out->residual         = st.residual;
+    out->admm_blocks      = st.admm_blocks;
+    out->stages_per_block = st.stages_per_block;
+    out->used_smem_cache  = st.used_smem_cache ? 1 : 0;
+    out->status           = (int)st.status;
+    out->primal_residual  = st.primal_residual;
+    out->dual_residual    = st.dual_residual;
+    out->sqp_iters_used   = st.sqp_iters_used;
+    out->sqp_step         = st.sqp_step;
+    out->best_branch      = st.best_branch;
+}}
 
 // C++ exceptions must not cross the C ABI: every entry point catches them, stores the message
 // for cmpc_last_error() and returns a nonzero status (nullptr from cmpc_create)
@@ -766,9 +1046,9 @@ const char* cmpc_last_error() {{
     return g_cmpc_last_error.c_str();
 }}
 
-void* cmpc_create(int N) {{
+void* cmpc_create(int N, int num_branches) {{
     PySolver* s = nullptr;
-    cmpc_guard([&] {{ s = new PySolver(N); }});
+    cmpc_guard([&] {{ s = new PySolver(N, num_branches); }});
     return s;
 }}
 
@@ -912,18 +1192,84 @@ int cmpc_solve(void* h, const float* x_curr, const float* u_prev, int u_len, flo
     std::vector<float> vu(u_prev, u_prev + u_len);
     auto u_opt = s->solve(vx, vu);
     std::memcpy(u_out, u_opt.data(), u_opt.size() * sizeof(float));
-    const auto& st = s->last_stats();
-    st_out->solve_ms         = st.solve_ms;
-    st_out->iters_total      = st.iters_total;
-    st_out->residual         = st.residual;
-    st_out->admm_blocks      = st.admm_blocks;
-    st_out->stages_per_block = st.stages_per_block;
-    st_out->used_smem_cache  = st.used_smem_cache ? 1 : 0;
-    st_out->status           = (int)st.status;
-    st_out->primal_residual  = st.primal_residual;
-    st_out->dual_residual    = st.dual_residual;
-    st_out->sqp_iters_used   = st.sqp_iters_used;
-    st_out->sqp_step         = st.sqp_step;
+    cmpc_fill_stats(s->last_stats(), st_out);
+}}); }}
+
+int cmpc_set_branch_config(void* h, int branch, int seed, float rho_scale) {{ return cmpc_guard([&] {{
+    cuda_mpc::BranchConfig cfg;
+    cfg.seed      = static_cast<cuda_mpc::BranchSeed>(seed);
+    cfg.rho_scale = rho_scale;
+    static_cast<PySolver*>(h)->set_branch_config(branch, cfg);
+}}); }}
+
+int cmpc_set_branch_selector(void* h, float switch_margin, float max_prim_rms,
+                             float max_dyn_defect, float max_box_viol, float max_cons_viol, float infeas_w, int sqp_grace) {{ return cmpc_guard([&] {{
+    cuda_mpc::BranchSelectorOptions sel;
+    sel.switch_margin        = switch_margin;
+    sel.max_prim_rms         = max_prim_rms;
+    sel.max_dyn_defect       = max_dyn_defect;
+    sel.max_box_viol         = max_box_viol;
+    sel.max_cons_viol        = max_cons_viol;
+    sel.infeasibility_weight = infeas_w;
+    sel.sqp_grace            = sqp_grace;
+    static_cast<PySolver*>(h)->set_branch_selector(sel);
+}}); }}
+
+int cmpc_set_branch_seed_traj(void* h, int branch, const float* traj) {{ return cmpc_guard([&] {{
+    auto* s = static_cast<PySolver*>(h);
+    const size_t sz = (size_t)(s->horizon() + 1) * ({model.name}::NX + {model.name}::NU);
+    s->set_branch_seed_trajectory(branch, std::vector<float>(traj, traj + sz));
+}}); }}
+
+int cmpc_set_branch_ref_traj(void* h, int branch, const float* ref_traj) {{ return cmpc_guard([&] {{
+    auto* s = static_cast<PySolver*>(h);
+    const size_t sz = (size_t)(s->horizon() + 1) * ({model.name}::NX + {model.name}::NU);
+    s->set_branch_reference_trajectory(branch, std::vector<float>(ref_traj, ref_traj + sz));
+}}); }}
+
+int cmpc_clear_branch_refs(void* h) {{ return cmpc_guard([&] {{
+    static_cast<PySolver*>(h)->clear_branch_references();
+}}); }}
+
+int cmpc_branch_traj(void* h, int branch, float* out) {{ return cmpc_guard([&] {{
+    auto* s = static_cast<PySolver*>(h);
+    const float* p = s->branch_trajectory(branch);
+    const size_t sz = (size_t)(s->horizon() + 1) * ({model.name}::NX + {model.name}::NU);
+    std::memcpy(out, p, sz * sizeof(float));
+}}); }}
+
+int cmpc_all_branch_trajs(void* h, float* out) {{ return cmpc_guard([&] {{
+    auto* s = static_cast<PySolver*>(h);
+    const float* p = s->all_branch_trajectories();
+    const size_t sz = (size_t)s->num_branches() * (s->horizon() + 1) * ({model.name}::NX + {model.name}::NU);
+    std::memcpy(out, p, sz * sizeof(float));
+}}); }}
+
+int cmpc_branch_metrics(void* h, CBranchMetrics* out, int k) {{ return cmpc_guard([&] {{
+    const auto& ms = static_cast<PySolver*>(h)->branch_metrics();
+    const int n = std::min(k, (int)ms.size());
+    for (int b = 0; b < n; ++b) {{
+        out[b].cost            = ms[b].cost;
+        out[b].primal_residual = ms[b].primal_residual;
+        out[b].prim_rms        = ms[b].prim_rms;
+        out[b].dyn_defect      = ms[b].dyn_defect;
+        out[b].box_viol        = ms[b].box_viol;
+        out[b].cons_viol       = ms[b].cons_viol;
+        out[b].feasible        = ms[b].feasible;
+        out[b].iters           = ms[b].iters;
+    }}
+}}); }}
+
+int cmpc_solve_batch(void* h, const float* x_batch, const float* u_prev_batch, int u_len,
+                     float* u_out, CSolveStats* st_out) {{ return cmpc_guard([&] {{
+    auto* s = static_cast<PySolver*>(h);
+    const int K = s->num_branches();
+    std::vector<float> vx(x_batch, x_batch + (size_t)K * {model.name}::NX);
+    std::vector<float> vu(u_prev_batch, u_prev_batch + u_len);
+    std::vector<cuda_mpc::SolveStats> sts;
+    auto u_all = s->solve_batch(vx, vu, &sts);
+    std::memcpy(u_out, u_all.data(), u_all.size() * sizeof(float));
+    for (int b = 0; b < K; ++b) cmpc_fill_stats(sts[b], st_out + b);
 }}); }}
 
 int cmpc_num_hidden() {{ return PySolver::NUM_HIDDEN; }}
@@ -1018,6 +1364,7 @@ def compile_solver(
     include_dir: Optional[str] = None,
     cache_dir: Optional[str] = None,
     verbose: bool = False,
+    num_branches: int = 1,
 ) -> MPCSolver:
     """Build a solver for a model and its constraints.
 
@@ -1033,11 +1380,15 @@ def compile_solver(
         include_dir: folder of the cuda_mpc C++ headers. Default: the ones of this package.
         cache_dir: folder for compiled solvers. Default: ~/.cache/cuda_mpc_py
         verbose: print the nvcc command when compiling.
+        num_branches: K > 1 solves the problem from K starting plans at once and returns the best result, see
+            help(cuda_mpc.BranchConfig).
 
     Returns:
         MPCSolver. Next: set_options, set_cost, set_reference, then solve. See help(cuda_mpc) for a
         complete example.
     """
+    if num_branches < 1:
+        raise ValueError(f"num_branches must be >= 1, got {num_branches}")
     if constraints is None:
         cons_list: List[ConstraintSpec] = []
     elif isinstance(constraints, ConstraintSpec):
@@ -1056,7 +1407,7 @@ def compile_solver(
     cdir = cache_dir or os.path.join(os.path.expanduser("~"), ".cache", "cuda_mpc_py")
     os.makedirs(cdir, exist_ok=True)
 
-    src = _generate_wrapper_cu(model, cons_list)
+    src = _generate_wrapper_cu(model, cons_list, num_branches > 1)
     # Cached solvers are kept apart by the GPU they were compiled for
     target = _visible_gpu_archs() if arch == "native" else arch
     key = hashlib.sha256((src + f"|{target}|{inc}|{_headers_digest(inc)}").encode("utf-8")).hexdigest()[:16]
@@ -1086,4 +1437,4 @@ def compile_solver(
         os.replace(tmp_so, so_path)
 
     lib = ctypes.CDLL(so_path)
-    return MPCSolver(lib, N, model, cons_list)
+    return MPCSolver(lib, N, model, cons_list, num_branches=num_branches)

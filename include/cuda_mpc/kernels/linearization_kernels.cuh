@@ -20,8 +20,9 @@ namespace cuda_mpc {
 // ============================================
 // Supports both RK2 midpoint + 4-term Taylor discretization and exact RK4 sensitivity
 // propagation via compile-time ModelTraits<Model>::EXACT_RK4_JACOBIAN.
-// PerNode = true honours per-node bounds / cost weights (see fused_admm_kernel); false is the uniform default
-template <typename Model, bool PerNode = false>
+// PerNode = true honours per-node bounds / cost weights (see fused_admm_kernel); false is the uniform default.
+// MultiBranch = true linearizes the plan of branch blockIdx.y.
+template <typename Model, bool PerNode = false, bool MultiBranch = false>
 __global__ void __launch_bounds__(128) linearization_kernel_thread(
     int N, float dt,
     const float* __restrict__ global_x_traj,
@@ -35,7 +36,8 @@ __global__ void __launch_bounds__(128) linearization_kernel_thread(
     float* __restrict__ global_JB,
     const int* __restrict__ d_sqp_done = nullptr
 ) {
-    if (d_sqp_done && *d_sqp_done) return;
+    const int branch = MultiBranch ? (int)blockIdx.y : 0;
+    if (d_sqp_done && d_sqp_done[branch]) return;
 
     using Traits = ModelTraits<Model>;
     constexpr int NX     = Traits::NX;
@@ -50,6 +52,17 @@ __global__ void __launch_bounds__(128) linearization_kernel_thread(
 
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
     if (k >= N) return;
+
+    if constexpr (MultiBranch) {
+        global_x_traj += (size_t)branch * (N + 1) * NX_BAR;
+        sv            += branch;
+        global_A      += (size_t)branch * N * SZ_A;
+        global_B      += (size_t)branch * N * SZ_B;
+        global_Et     += (size_t)branch * N * SZ_E;
+        global_Hi     += (size_t)branch * N * Traits::SZ_HI;
+        global_ATr    += (size_t)branch * N * Traits::SZ_ATR;
+        global_JB     += (size_t)branch * N * SZ_JB;
+    }
 
     // 1. Load clamped and unscaled operating point
     float xk[NX], uk[NU];
@@ -352,7 +365,7 @@ struct WarpLinLayout {
 // ============================================
 //      WARP-PER-STAGE LINEARIZATION KERNEL (MEDIUM/LARGE MODELS: NX_BAR > 8)
 // ============================================
-template <typename Model, bool PerNode = false>
+template <typename Model, bool PerNode = false, bool MultiBranch = false>
 __global__ void __launch_bounds__(32 * WarpLinLayout<Model>::WPB_MAX) linearization_kernel_warp(
     int N, float dt,
     const float* __restrict__ global_x_traj,
@@ -366,7 +379,8 @@ __global__ void __launch_bounds__(32 * WarpLinLayout<Model>::WPB_MAX) linearizat
     float* __restrict__ global_JB,
     const int* __restrict__ d_sqp_done = nullptr
 ) {
-    if (d_sqp_done && *d_sqp_done) return;
+    const int branch = MultiBranch ? (int)blockIdx.y : 0;
+    if (d_sqp_done && d_sqp_done[branch]) return;
 
     using Traits = ModelTraits<Model>;
     using Layout = WarpLinLayout<Model>;
@@ -384,6 +398,17 @@ __global__ void __launch_bounds__(32 * WarpLinLayout<Model>::WPB_MAX) linearizat
 
     const int k = blockIdx.x * Layout::WPB + warp;
     if (k >= N) return;
+
+    if constexpr (MultiBranch) {
+        global_x_traj += (size_t)branch * (N + 1) * NX_BAR;
+        sv            += branch;
+        global_A      += (size_t)branch * N * Traits::SZ_A;
+        global_B      += (size_t)branch * N * Traits::SZ_B;
+        global_Et     += (size_t)branch * N * Traits::SZ_E;
+        global_Hi     += (size_t)branch * N * Traits::SZ_HI;
+        global_ATr    += (size_t)branch * N * Traits::SZ_ATR;
+        global_JB     += (size_t)branch * N * Traits::SZ_JB;
+    }
 
     // Per-warp shared memory workspace: persistent (Ab, Bb, Eb) followed by overlaid
     // Phase-A discretization scratch and Phase-C Cholesky scratch (H, L, Li, piv).

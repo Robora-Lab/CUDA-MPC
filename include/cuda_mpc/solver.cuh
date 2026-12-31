@@ -28,6 +28,7 @@
 #include "kernels/trajectory_kernels.cuh"
 #include "kernels/linearization_kernels.cuh"
 #include "kernels/admm_kernels.cuh"
+#include "kernels/branch_kernels.cuh"
 
 namespace cuda_mpc {
 
@@ -56,7 +57,8 @@ inline void check_option_sizes(const SolverOptions& o, int nx, int nu) {
 }
 } // namespace detail
 
-template <typename Model, typename Constraint = BoxConstraint<Model>>
+// MULTI: K branches in every solve (MultiBranchMPCSolver, below).
+template <typename Model, typename Constraint = BoxConstraint<Model>, bool MULTI = false>
 class MPCSolverCore {
 public:
     using Traits           = ModelTraits<Model>;
@@ -68,9 +70,13 @@ public:
     static constexpr int NU_CTRL = Traits::NU_CTRL;
     static constexpr int NX_BAR  = Traits::NX_BAR;
 
-    explicit MPCSolverCore(int horizon_N) : N_(horizon_N) {
+    explicit MPCSolverCore(int horizon_N, int num_branches = 1) : N_(horizon_N), K_(num_branches) {
         if (N_ < 1) {
             throw std::invalid_argument("[cuda_mpc] horizon N must be >= 1 (got " + std::to_string(N_) + ")");
+        }
+        if (MULTI ? K_ < 2 : K_ != 1) {
+            throw std::invalid_argument(std::string("[cuda_mpc] num_branches must be ") + (MULTI ? ">= 2" : "1, or use MultiBranchMPCSolver") +
+                                        " (got " + std::to_string(K_) + ")");
         }
         // Any failure below releases everything allocated so far before the exception propagates
         try {
@@ -105,49 +111,72 @@ private:
         res_bytes_ = (size_t)std::max(5 * (int)max_exch_blocks, 256) * sizeof(float);
 
         for (int b = 0; b < 2; ++b) {
-            CUDA_MPC_CHECK(cudaMalloc(&d_X_traj_[b],    traj_sz));
-            CUDA_MPC_CHECK(cudaMalloc(&d_admm_bank_[b], 5 * sz_vars));
+            CUDA_MPC_CHECK(cudaMalloc(&d_X_traj_[b],    (size_t)K_ * traj_sz));
+            CUDA_MPC_CHECK(cudaMalloc(&d_admm_bank_[b], (size_t)K_ * 5 * sz_vars));
         }
         CUDA_MPC_CHECK(cudaMalloc(&d_Ref_,    traj_sz));
-        CUDA_MPC_CHECK(cudaMalloc(&d_sv_,     sizeof(SolverVectors<NX_BAR, NU>)));
+        CUDA_MPC_CHECK(cudaMalloc(&d_sv_,     (size_t)K_ * sizeof(SolverVectors<NX_BAR, NU>)));
 
-        CUDA_MPC_CHECK(cudaMalloc(&d_Output_, Traits::OUT_TOTAL * sizeof(float)));
-        CUDA_MPC_CHECK(cudaMalloc(&d_x0u0_,   (NX + NU) * sizeof(float)));
+        CUDA_MPC_CHECK(cudaMalloc(&d_Output_, (size_t)K_ * Traits::OUT_TOTAL * sizeof(float)));
+        CUDA_MPC_CHECK(cudaMalloc(&d_x0u0_,   (size_t)K_ * (NX + NU) * sizeof(float)));
 
         const size_t mat_stages = Traits::IS_LTI ? 1 : (size_t)N_;
         const size_t hi_stages  = Traits::IS_LTI ? 2 : (size_t)N_;
-        CUDA_MPC_CHECK(cudaMalloc(&d_A_,   mat_stages * Traits::SZ_A   * sizeof(float)));
-        CUDA_MPC_CHECK(cudaMalloc(&d_B_,   mat_stages * Traits::SZ_B   * sizeof(float)));
-        CUDA_MPC_CHECK(cudaMalloc(&d_ATr_, mat_stages * Traits::SZ_ATR * sizeof(float)));
-        CUDA_MPC_CHECK(cudaMalloc(&d_Et_,  mat_stages * Traits::SZ_E   * sizeof(float)));
-        CUDA_MPC_CHECK(cudaMalloc(&d_Hi_,  hi_stages  * Traits::SZ_HI  * sizeof(float)));
-        CUDA_MPC_CHECK(cudaMalloc(&d_JB_,  mat_stages * Traits::SZ_JB  * sizeof(float)));
+        const size_t a_mult     = Traits::IS_LTI ? 1 : (size_t)K_;
+        CUDA_MPC_CHECK(cudaMalloc(&d_A_,   a_mult      * mat_stages * Traits::SZ_A   * sizeof(float)));
+        CUDA_MPC_CHECK(cudaMalloc(&d_B_,   a_mult      * mat_stages * Traits::SZ_B   * sizeof(float)));
+        CUDA_MPC_CHECK(cudaMalloc(&d_Et_,  a_mult      * mat_stages * Traits::SZ_E   * sizeof(float)));
+        CUDA_MPC_CHECK(cudaMalloc(&d_ATr_, (size_t)K_  * mat_stages * Traits::SZ_ATR * sizeof(float)));
+        CUDA_MPC_CHECK(cudaMalloc(&d_Hi_,  (size_t)K_  * hi_stages  * Traits::SZ_HI  * sizeof(float)));
+        CUDA_MPC_CHECK(cudaMalloc(&d_JB_,  (size_t)K_  * mat_stages * Traits::SZ_JB  * sizeof(float)));
 
-        CUDA_MPC_CHECK(cudaMalloc(&d_exch_X_,   exch_sz_));
-        CUDA_MPC_CHECK(cudaMalloc(&d_exch_ZVL_, 3 * exch_sz_));
-        CUDA_MPC_CHECK(cudaMemset(d_exch_X_,    0xFF, exch_sz_));
-        CUDA_MPC_CHECK(cudaMemset(d_exch_ZVL_,  0xFF, 3 * exch_sz_));
+        CUDA_MPC_CHECK(cudaMalloc(&d_exch_X_,   (size_t)K_ * exch_sz_));
+        CUDA_MPC_CHECK(cudaMalloc(&d_exch_ZVL_, (size_t)K_ * 3 * exch_sz_));
+        CUDA_MPC_CHECK(cudaMemset(d_exch_X_,    0xFF, (size_t)K_ * exch_sz_));
+        CUDA_MPC_CHECK(cudaMemset(d_exch_ZVL_,  0xFF, (size_t)K_ * 3 * exch_sz_));
 
-        CUDA_MPC_CHECK(cudaMalloc(&d_block_residuals_, res_bytes_));
-        CUDA_MPC_CHECK(cudaMemset(d_block_residuals_, 0xFF, res_bytes_));
-        CUDA_MPC_CHECK(cudaMalloc(&d_converged_, sizeof(int)));
-        CUDA_MPC_CHECK(cudaMemset(d_converged_, 0, sizeof(int)));
-        CUDA_MPC_CHECK(cudaMalloc(&d_sqp_done_, sizeof(int)));
-        CUDA_MPC_CHECK(cudaMemset(d_sqp_done_, 0, sizeof(int)));
+        CUDA_MPC_CHECK(cudaMalloc(&d_block_residuals_, (size_t)K_ * res_bytes_));
+        CUDA_MPC_CHECK(cudaMemset(d_block_residuals_, 0xFF, (size_t)K_ * res_bytes_));
+        CUDA_MPC_CHECK(cudaMalloc(&d_converged_, (size_t)K_ * sizeof(int)));
+        CUDA_MPC_CHECK(cudaMemset(d_converged_, 0, (size_t)K_ * sizeof(int)));
+        CUDA_MPC_CHECK(cudaMalloc(&d_sqp_done_, (size_t)(K_ + detail::SqpGrace::SIZE) * sizeof(int)));
+        CUDA_MPC_CHECK(cudaMemset(d_sqp_done_, 0, (size_t)(K_ + detail::SqpGrace::SIZE) * sizeof(int)));
 
         if constexpr (Constraint::COPIES > 0) {
-            const size_t w_sz = (size_t)2 * Constraint::COPIES * N_ * NX_BAR * sizeof(float);
-            const size_t s_sz = (size_t)std::max(2 * N_ * Constraint::PAIRS, 1) * sizeof(float);
+            const size_t w_sz = (size_t)K_ * 2 * Constraint::COPIES * N_ * NX_BAR * sizeof(float);
+            const size_t s_sz = (size_t)K_ * std::max(2 * N_ * Constraint::PAIRS, 1) * sizeof(float);
             for (int b = 0; b < 2; ++b) {
                 CUDA_MPC_CHECK(cudaMalloc(&d_W_[b], w_sz));
                 CUDA_MPC_CHECK(cudaMalloc(&d_S_[b], s_sz));
             }
-            CUDA_MPC_CHECK(cudaMalloc(&d_cons_, (size_t)std::max(N_ * Constraint::DATA_SIZE, 1) * sizeof(float)));
+            CUDA_MPC_CHECK(cudaMalloc(&d_cons_, (size_t)K_ * std::max(N_ * Constraint::DATA_SIZE, 1) * sizeof(float)));
         }
 
-        CUDA_MPC_CHECK(cudaHostAlloc(&h_Output_, Traits::OUT_TOTAL * sizeof(float), cudaHostAllocDefault));
-        CUDA_MPC_CHECK(cudaHostAlloc(&h_X_traj_, traj_sz,                           cudaHostAllocDefault));
-        CUDA_MPC_CHECK(cudaHostAlloc(&h_x0u0_,   (NX + NU) * sizeof(float),         cudaHostAllocDefault));
+        CUDA_MPC_CHECK(cudaHostAlloc(&h_Output_, (size_t)K_ * Traits::OUT_TOTAL * sizeof(float), cudaHostAllocDefault));
+        CUDA_MPC_CHECK(cudaHostAlloc(&h_X_traj_, (size_t)K_ * traj_sz,                           cudaHostAllocDefault));
+        CUDA_MPC_CHECK(cudaHostAlloc(&h_x0u0_,   (size_t)K_ * (NX + NU) * sizeof(float),         cudaHostAllocDefault));
+
+        branch_configs_.resize((size_t)K_);
+        branch_configs_[0].seed = BranchSeed::ShiftBest;
+        branch_start_.assign((size_t)K_, BranchStart::Cold);
+
+        if constexpr (MULTI) {
+            CUDA_MPC_CHECK(cudaMalloc(&d_Output_best_,      Traits::OUT_TOTAL * sizeof(float)));
+            CUDA_MPC_CHECK(cudaMalloc(&d_branch_starts_,    (size_t)K_ * sizeof(int)));
+            CUDA_MPC_CHECK(cudaMalloc(&d_branch_rho_scales_,(size_t)K_ * sizeof(float)));
+            CUDA_MPC_CHECK(cudaMalloc(&d_best_branch_,      sizeof(int)));
+            CUDA_MPC_CHECK(cudaMalloc(&d_branch_metrics_,   (size_t)K_ * sizeof(BranchMetrics)));
+            CUDA_MPC_CHECK(cudaMalloc(&d_branch_seed_traj_, (size_t)K_ * traj_sz));
+            CUDA_MPC_CHECK(cudaMemset(d_branch_seed_traj_,  0, (size_t)K_ * traj_sz));
+            CUDA_MPC_CHECK(cudaMemset(d_best_branch_,       0, sizeof(int)));
+            CUDA_MPC_CHECK(cudaMemset(d_branch_metrics_,    0, (size_t)K_ * sizeof(BranchMetrics)));
+            CUDA_MPC_CHECK(cudaHostAlloc(&h_best_branch_,    sizeof(int), cudaHostAllocDefault));
+            CUDA_MPC_CHECK(cudaHostAlloc(&h_branch_metrics_, (size_t)K_ * sizeof(BranchMetrics), cudaHostAllocDefault));
+            *h_best_branch_ = 0;
+            branch_seed_unscaled_.assign((size_t)K_ * (N_ + 1) * NX_BAR, 0.0f);
+            branch_metrics_host_.resize((size_t)K_);
+            upload_rho_scales();
+        }
 
         ref_traj_.assign((size_t)(N_ + 1) * NX_BAR, 0.0f);
         ref_unscaled_.assign((size_t)(N_ + 1) * NX_BAR, 0.0f);
@@ -166,13 +195,13 @@ private:
                                              " bytes of shared memory per block; this GPU allows " +
                                              std::to_string(max_shared_mem));
                 }
-                configure_kernel_smem((void*)linearization_kernel_warp<Model, false>, max_shared_mem);
-                configure_kernel_smem((void*)linearization_kernel_warp<Model, true>,  max_shared_mem);
+                configure_kernel_smem((void*)linearization_kernel_warp<Model, false, MULTI>, max_shared_mem);
+                configure_kernel_smem((void*)linearization_kernel_warp<Model, true, MULTI>,  max_shared_mem);
             } else if constexpr (Layout::SMEM > 16 * 1024) {
                 if (max_shared_mem > Layout::DEFAULT_SMEM) {
-                    cudaFuncSetAttribute((void*)linearization_kernel_warp<Model, false>,
+                    cudaFuncSetAttribute((void*)linearization_kernel_warp<Model, false, MULTI>,
                                          cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-                    cudaFuncSetAttribute((void*)linearization_kernel_warp<Model, true>,
+                    cudaFuncSetAttribute((void*)linearization_kernel_warp<Model, true, MULTI>,
                                          cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
                     cudaGetLastError();
                 }
@@ -189,28 +218,34 @@ private:
         float** dev_bufs[] = {
             &d_X_traj_[0], &d_X_traj_[1],
             &d_admm_bank_[0], &d_admm_bank_[1],
-            &d_Ref_, &d_Output_, &d_x0u0_,
+            &d_Ref_, &d_Output_, &d_Output_best_, &d_x0u0_,
             &d_A_, &d_B_, &d_Et_, &d_Hi_, &d_ATr_, &d_JB_,
             &d_block_residuals_,
             &d_W_[0], &d_W_[1], &d_S_[0], &d_S_[1], &d_cons_,
-            &d_stage_xmin_, &d_stage_xmax_, &d_stage_q_
+            &d_stage_xmin_, &d_stage_xmax_, &d_stage_q_,
+            &d_branch_rho_scales_, &d_branch_seed_traj_, &d_branch_ref_
         };
         for (float** p : dev_bufs) {
             if (*p) cudaFree(*p);
             *p = nullptr;
         }
-        if (d_exch_X_)    { cudaFree(d_exch_X_);    d_exch_X_    = nullptr; }
-        if (d_exch_ZVL_)  { cudaFree(d_exch_ZVL_);  d_exch_ZVL_  = nullptr; }
-        if (d_sv_)        { cudaFree(d_sv_);        d_sv_ = nullptr; }
-        if (d_stage_cp_)  { cudaFree(d_stage_cp_);  d_stage_cp_ = nullptr; }
-        if (d_stage_mask_) { cudaFree(d_stage_mask_); d_stage_mask_ = nullptr; }
-        if (d_converged_) { cudaFree(d_converged_); d_converged_ = nullptr; }
-        if (d_sqp_done_)  { cudaFree(d_sqp_done_);  d_sqp_done_  = nullptr; }
+        if (d_exch_X_)         { cudaFree(d_exch_X_);         d_exch_X_         = nullptr; }
+        if (d_exch_ZVL_)       { cudaFree(d_exch_ZVL_);       d_exch_ZVL_       = nullptr; }
+        if (d_sv_)             { cudaFree(d_sv_);             d_sv_             = nullptr; }
+        if (d_stage_cp_)       { cudaFree(d_stage_cp_);       d_stage_cp_       = nullptr; }
+        if (d_stage_mask_)     { cudaFree(d_stage_mask_);     d_stage_mask_     = nullptr; }
+        if (d_converged_)      { cudaFree(d_converged_);      d_converged_      = nullptr; }
+        if (d_sqp_done_)       { cudaFree(d_sqp_done_);       d_sqp_done_       = nullptr; }
+        if (d_branch_starts_)  { cudaFree(d_branch_starts_);  d_branch_starts_  = nullptr; }
+        if (d_best_branch_)    { cudaFree(d_best_branch_);    d_best_branch_    = nullptr; }
+        if (d_branch_metrics_) { cudaFree(d_branch_metrics_); d_branch_metrics_ = nullptr; }
         float** host_bufs[] = { &h_Output_, &h_X_traj_, &h_x0u0_ };
         for (float** p : host_bufs) {
             if (*p) cudaFreeHost(*p);
             *p = nullptr;
         }
+        if (h_best_branch_)    { cudaFreeHost(h_best_branch_);    h_best_branch_    = nullptr; }
+        if (h_branch_metrics_) { cudaFreeHost(h_branch_metrics_); h_branch_metrics_ = nullptr; }
         if (stream_) { cudaStreamDestroy(stream_); stream_ = nullptr; }
     }
 
@@ -362,12 +397,37 @@ private:
         h_sv_ = sv;
         upload_stage_bounds(); // keep previously set per-node bounds and costs consistent with the new scaling E
         upload_stage_cost();
-        CUDA_MPC_CHECK(cudaMemcpyAsync(d_sv_, &h_sv_, sizeof(h_sv_), cudaMemcpyHostToDevice, stream_));
+        upload_sv_all();
         upload_reference(); // keep a previously set reference consistent with the new scaling E
         CUDA_MPC_CHECK(cudaStreamSynchronize(stream_));
         lti_valid_ = false;
         cons_dirty_ = true;
         destroy_graph();
+    }
+
+    // Upload d_sv_[0..K-1], applying each branch's rho_scale to RhoVec
+    void upload_sv_all() {
+        float sum_rho = 0.0f;
+        for (int i = 0; i < NX_BAR; ++i) sum_rho += h_sv_.RhoVec[i];
+        base_rho_sum_ = std::max(sum_rho, 1e-30f);
+        if constexpr (!MULTI) {
+            CUDA_MPC_CHECK(cudaMemcpyAsync(d_sv_, &h_sv_, sizeof(h_sv_), cudaMemcpyHostToDevice, stream_));
+            return;
+        }
+        std::vector<SolverVectors<NX_BAR, NU>> svs((size_t)K_, h_sv_);
+        for (int b = 0; b < K_; ++b) {
+            const float rs = branch_configs_[b].rho_scale;
+            if (rs != 1.0f) {
+                for (int i = 0; i < NX_BAR; ++i) svs[b].RhoVec[i] = h_sv_.RhoVec[i] * rs;
+            }
+        }
+        CUDA_MPC_CHECK(cudaMemcpyAsync(d_sv_, svs.data(), (size_t)K_ * sizeof(h_sv_), cudaMemcpyHostToDevice, stream_));
+    }
+
+    void upload_rho_scales() {
+        std::vector<float> scales((size_t)K_);
+        for (int b = 0; b < K_; ++b) scales[b] = branch_configs_[b].rho_scale;
+        CUDA_MPC_CHECK(cudaMemcpyAsync(d_branch_rho_scales_, scales.data(), (size_t)K_ * sizeof(float), cudaMemcpyHostToDevice, stream_));
     }
 
     // Current active ping-pong bank accessors (always point to the most recent plan & ADMM state)
@@ -380,7 +440,7 @@ private:
     // earlier solves belongs to the old one and is cleared.
     void set_scaling(const std::vector<float>& E) {
         if (E == E_vec_) return;
-        const size_t total = (size_t)(N_ + 1) * NX_BAR;
+        const size_t total = (size_t)K_ * (N_ + 1) * NX_BAR;
         CUDA_MPC_CHECK(cudaMemcpyAsync(h_X_traj_, cur_traj(), total * sizeof(float), cudaMemcpyDeviceToHost, stream_));
         CUDA_MPC_CHECK(cudaStreamSynchronize(stream_));
         for (size_t idx = 0; idx < total; ++idx) h_X_traj_[idx] = h_X_traj_[idx] * E_inv_vec_[idx % NX_BAR] * E[idx % NX_BAR];
@@ -389,15 +449,30 @@ private:
         E_vec_ = E;
         E_inv_vec_.resize(NX_BAR);
         for (int i = 0; i < NX_BAR; ++i) E_inv_vec_[i] = 1.0f / E_vec_[i];
+        if constexpr (MULTI) {
+            upload_all_branch_seeds();
+            if (branch_ref_active_) upload_branch_references();
+        }
     }
 
     // Zero the active bank's ADMM variables, multipliers and constraint copies (asynchronously)
     void clear_admm_state() {
-        const size_t sz_vars = (size_t)N_ * NX_BAR * sizeof(float);
+        const size_t sz_vars = (size_t)K_ * N_ * NX_BAR * sizeof(float);
         CUDA_MPC_CHECK(cudaMemsetAsync(cur_admm(), 0, 5 * sz_vars, stream_));
         if constexpr (Constraint::COPIES > 0) {
-            CUDA_MPC_CHECK(cudaMemsetAsync(cur_W(), 0, (size_t)2 * Constraint::COPIES * N_ * NX_BAR * sizeof(float), stream_));
-            CUDA_MPC_CHECK(cudaMemsetAsync(cur_S(), 0, (size_t)std::max(2 * N_ * Constraint::PAIRS, 1) * sizeof(float), stream_));
+            CUDA_MPC_CHECK(cudaMemsetAsync(cur_W(), 0, (size_t)K_ * 2 * Constraint::COPIES * N_ * NX_BAR * sizeof(float), stream_));
+            CUDA_MPC_CHECK(cudaMemsetAsync(cur_S(), 0, (size_t)K_ * std::max(2 * N_ * Constraint::PAIRS, 1) * sizeof(float), stream_));
+        }
+    }
+
+    // Zero one branch's ADMM state in the active bank (asynchronously)
+    void clear_branch_admm_state(int b) {
+        const size_t n_vars = (size_t)5 * N_ * NX_BAR;
+        CUDA_MPC_CHECK(cudaMemsetAsync(cur_admm() + b * n_vars, 0, n_vars * sizeof(float), stream_));
+        if constexpr (Constraint::COPIES > 0) {
+            const size_t n_W = (size_t)2 * Constraint::COPIES * N_ * NX_BAR, n_S = (size_t)2 * N_ * Constraint::PAIRS;
+            CUDA_MPC_CHECK(cudaMemsetAsync(cur_W() + b * n_W, 0, n_W * sizeof(float), stream_));
+            if (n_S > 0) CUDA_MPC_CHECK(cudaMemsetAsync(cur_S() + b * n_S, 0, n_S * sizeof(float), stream_));
         }
     }
 
@@ -406,8 +481,12 @@ private:
     void cold_state() {
         cur_bank_ = 0;
         clear_admm_state();
-        CUDA_MPC_CHECK(cudaMemsetAsync(d_Output_, 0, Traits::OUT_TOTAL * sizeof(float), stream_));
-        CUDA_MPC_CHECK(cudaMemsetAsync(cur_traj(), 0, (size_t)(N_ + 1) * NX_BAR * sizeof(float), stream_));
+        CUDA_MPC_CHECK(cudaMemsetAsync(d_Output_, 0, (size_t)K_ * Traits::OUT_TOTAL * sizeof(float), stream_));
+        if (d_Output_best_) CUDA_MPC_CHECK(cudaMemsetAsync(d_Output_best_, 0, Traits::OUT_TOTAL * sizeof(float), stream_));
+        if (d_best_branch_) CUDA_MPC_CHECK(cudaMemsetAsync(d_best_branch_, 0, sizeof(int), stream_));
+        if (h_best_branch_) *h_best_branch_ = 0;
+        CUDA_MPC_CHECK(cudaMemsetAsync(cur_traj(), 0, (size_t)K_ * (N_ + 1) * NX_BAR * sizeof(float), stream_));
+        std::fill(branch_start_.begin(), branch_start_.end(), BranchStart::Cold);
         first_solve_ = true;
     }
 
@@ -436,7 +515,7 @@ public:
         stage_max_unscaled_ = x_max;
         if (!was_per_node) destroy_graph(); // re-capture with the PerNode ADMM kernel
         upload_stage_bounds();
-        CUDA_MPC_CHECK(cudaMemcpyAsync(d_sv_, &h_sv_, sizeof(h_sv_), cudaMemcpyHostToDevice, stream_));
+        upload_sv_all();
         CUDA_MPC_CHECK(cudaStreamSynchronize(stream_));
     }
 
@@ -447,7 +526,7 @@ public:
         stage_max_unscaled_.clear();
         if (was_per_node != per_node_active()) destroy_graph(); // back to the uniform ADMM kernel
         upload_stage_bounds();
-        CUDA_MPC_CHECK(cudaMemcpyAsync(d_sv_, &h_sv_, sizeof(h_sv_), cudaMemcpyHostToDevice, stream_));
+        upload_sv_all();
         CUDA_MPC_CHECK(cudaStreamSynchronize(stream_));
     }
 
@@ -472,7 +551,7 @@ public:
             if (!lti_hi_per_stage_ && N_ > 2) {
                 // Grow the LTI Hessian buffer from the shared stage/terminal pair to one factor per stage
                 float* grown = nullptr;
-                CUDA_MPC_CHECK(cudaMalloc(&grown, (size_t)N_ * Traits::SZ_HI * sizeof(float)));
+                CUDA_MPC_CHECK(cudaMalloc(&grown, (size_t)K_ * N_ * Traits::SZ_HI * sizeof(float)));
                 destroy_graph();
                 cudaFree(d_Hi_);
                 d_Hi_ = grown;
@@ -484,7 +563,7 @@ public:
         stage_q_unscaled_ = Q;
         if (!was_per_node) destroy_graph(); // re-capture with the PerNode ADMM kernel
         upload_stage_cost();
-        CUDA_MPC_CHECK(cudaMemcpyAsync(d_sv_, &h_sv_, sizeof(h_sv_), cudaMemcpyHostToDevice, stream_));
+        upload_sv_all();
         CUDA_MPC_CHECK(cudaStreamSynchronize(stream_));
     }
 
@@ -495,7 +574,7 @@ public:
         if (was_per_node != per_node_active()) destroy_graph(); // back to the uniform ADMM kernel
         upload_stage_cost();
         if constexpr (Traits::IS_LTI) lti_valid_ = false;  // shared stage/terminal factors again
-        CUDA_MPC_CHECK(cudaMemcpyAsync(d_sv_, &h_sv_, sizeof(h_sv_), cudaMemcpyHostToDevice, stream_));
+        upload_sv_all();
         CUDA_MPC_CHECK(cudaStreamSynchronize(stream_));
     }
 
@@ -600,19 +679,167 @@ public:
         for (size_t idx = 0; idx < total && idx < unscaled_traj.size(); ++idx) {
             h_X_traj_[idx] = unscaled_traj[idx] * E_vec_[idx % NX_BAR];
         }
-        CUDA_MPC_CHECK(cudaMemcpyAsync(cur_traj(), h_X_traj_, total * sizeof(float), cudaMemcpyHostToDevice, stream_));
+        for (int b = 0; b < K_; ++b) {
+            CUDA_MPC_CHECK(cudaMemcpyAsync(cur_traj() + (size_t)b * total, h_X_traj_, total * sizeof(float),
+                                           cudaMemcpyHostToDevice, stream_));
+            branch_start_[b] = BranchStart::Given;
+        }
         CUDA_MPC_CHECK(cudaStreamSynchronize(stream_));
         first_solve_ = false;
         plan_given_  = true;
     }
 
+    // ---- Multi-branch solves (K = num_branches() > 1; see docs/multi_branch.md) ----
+    int num_branches() const { return K_; }
+
+    void set_branch_config(int branch, const BranchConfig& cfg) {
+        check_branch_index(branch, "set_branch_config");
+        std::vector<BranchConfig> cfgs = branch_configs_;
+        cfgs[branch] = cfg;
+        set_branch_configs(cfgs);
+    }
+
+    void set_branch_configs(const std::vector<BranchConfig>& cfgs) {
+        if ((int)cfgs.size() != K_) {
+            throw std::invalid_argument("[cuda_mpc] set_branch_configs: expected K = " + std::to_string(K_) +
+                                        " entries, got " + std::to_string(cfgs.size()));
+        }
+        bool rho_changed = false;
+        for (int b = 0; b < K_; ++b) {
+            if (!(cfgs[b].rho_scale > 0.0f)) {
+                throw std::invalid_argument("[cuda_mpc] BranchConfig::rho_scale must be > 0");
+            }
+            if (!MULTI && cfgs[b].rho_scale != 1.0f) {
+                throw std::invalid_argument("[cuda_mpc] BranchConfig::rho_scale needs several branches; use SolverOptions::rho");
+            }
+            rho_changed |= (branch_configs_[b].rho_scale != cfgs[b].rho_scale);
+        }
+        branch_configs_ = cfgs;
+        if (rho_changed) {
+            upload_rho_scales();
+            upload_sv_all();
+            CUDA_MPC_CHECK(cudaStreamSynchronize(stream_));
+            lti_valid_  = false;
+            cons_dirty_ = true;
+        }
+    }
+
+    void set_branch_selector(const BranchSelectorOptions& sel) {
+        branch_sel_ = sel;
+        destroy_graph();
+    }
+
+    // The plan branch b starts from (size (N+1) * NX_BAR, unscaled): at every solve with
+    // BranchSeed::SeedTrajectory, otherwise once, at the next solve. Can be updated between solves.
+    void set_branch_seed_trajectory(int branch, const std::vector<float>& unscaled_traj) {
+        check_branch_index(branch, "set_branch_seed_trajectory");
+        const size_t total = (size_t)(N_ + 1) * NX_BAR;
+        if (unscaled_traj.size() != total) {
+            throw std::invalid_argument("[cuda_mpc] set_branch_seed_trajectory: expected (N+1)*NX_BAR = " +
+                                        std::to_string(total) + " entries, got " + std::to_string(unscaled_traj.size()));
+        }
+        if constexpr (!MULTI) { set_initial_trajectory(unscaled_traj); return; }
+        std::copy(unscaled_traj.begin(), unscaled_traj.end(), branch_seed_unscaled_.begin() + (size_t)branch * total);
+        float* tmp = h_X_traj_ + (size_t)branch * total;
+        for (size_t idx = 0; idx < total; ++idx) tmp[idx] = unscaled_traj[idx] * E_vec_[idx % NX_BAR];
+        CUDA_MPC_CHECK(cudaMemcpyAsync(d_branch_seed_traj_ + (size_t)branch * total, tmp,
+                                       total * sizeof(float), cudaMemcpyHostToDevice, stream_));
+        if (branch_configs_[branch].seed != BranchSeed::SeedTrajectory) {
+            CUDA_MPC_CHECK(cudaMemcpyAsync(cur_traj() + (size_t)branch * total, tmp,
+                                           total * sizeof(float), cudaMemcpyHostToDevice, stream_));
+            clear_branch_admm_state(branch); // the multipliers belong to the old plan
+            branch_start_[branch] = BranchStart::Given;
+        }
+        CUDA_MPC_CHECK(cudaStreamSynchronize(stream_));
+    }
+
+    // A reference of its own for branch b (size (N+1) * NX_BAR, unscaled), to lead it another way. The
+    // branches are still compared on the shared reference.
+    void set_branch_reference_trajectory(int branch, const std::vector<float>& unscaled_ref) {
+        check_branch_index(branch, "set_branch_reference_trajectory");
+        const size_t total = (size_t)(N_ + 1) * NX_BAR;
+        if (unscaled_ref.size() != total) {
+            throw std::invalid_argument("[cuda_mpc] set_branch_reference_trajectory: expected (N+1)*NX_BAR = " +
+                                        std::to_string(total) + " entries, got " + std::to_string(unscaled_ref.size()));
+        }
+        if constexpr (!MULTI) { set_reference_trajectory(unscaled_ref); return; }
+        if (!d_branch_ref_) {
+            CUDA_MPC_CHECK(cudaMalloc(&d_branch_ref_, (size_t)K_ * total * sizeof(float)));
+            branch_ref_unscaled_.resize((size_t)K_ * total);
+            branch_ref_custom_.assign((size_t)K_, false);
+            for (int b = 0; b < K_; ++b) {
+                std::copy(ref_unscaled_.begin(), ref_unscaled_.end(), branch_ref_unscaled_.begin() + (size_t)b * total);
+            }
+        }
+        std::copy(unscaled_ref.begin(), unscaled_ref.end(), branch_ref_unscaled_.begin() + (size_t)branch * total);
+        branch_ref_custom_[branch] = true;
+        const bool was_active = branch_ref_active_;
+        branch_ref_active_ = true;
+        upload_branch_references();
+        CUDA_MPC_CHECK(cudaStreamSynchronize(stream_));
+        if (!was_active) destroy_graph();
+    }
+
+    void clear_branch_references() {
+        if (branch_ref_active_) {
+            branch_ref_active_ = false;
+            std::fill(branch_ref_custom_.begin(), branch_ref_custom_.end(), false);
+            destroy_graph();
+        }
+    }
+
+    // Solve K independent problems at once, one per branch, with no winner (x_batch: K * NX, u_prev_batch: K * NU
+    // or K * NU_CTRL). Every branch keeps its own plan. Returns K * NU_CTRL inputs, and the stats of each branch.
+    std::vector<float> solve_batch(
+        const std::vector<float>& x_batch,
+        const std::vector<float>& u_prev_batch,
+        std::vector<SolveStats>* stats_out = nullptr
+    ) {
+        if ((int)x_batch.size() != K_ * NX) {
+            throw std::invalid_argument("[cuda_mpc] solve_batch(): x_batch has " + std::to_string(x_batch.size()) +
+                                        " entries, expected K * NX = " + std::to_string(K_ * NX));
+        }
+        const int u_stride = (int)u_prev_batch.size() / K_;
+        if ((int)u_prev_batch.size() != K_ * u_stride || (u_stride != NU && u_stride != NU_CTRL)) {
+            throw std::invalid_argument("[cuda_mpc] solve_batch(): u_prev_batch has " + std::to_string(u_prev_batch.size()) +
+                                        " entries, expected K * NU (" + std::to_string(K_ * NU) + ") or K * NU_CTRL (" +
+                                        std::to_string(K_ * NU_CTRL) + ")");
+        }
+        std::vector<float> u_all((size_t)K_ * NU_CTRL);
+        if (stats_out) stats_out->resize((size_t)K_);
+        if constexpr (!MULTI) {
+            solve_into(x_batch, u_prev_batch, u_all.data());
+            if (stats_out) (*stats_out)[0] = stats_;
+            return u_all;
+        }
+
+        const auto t0 = std::chrono::high_resolution_clock::now();
+        prepare_problem_data();
+        for (int b = 0; b < K_; ++b) {
+            write_x0u0(b, x_batch.data() + (size_t)b * NX, u_prev_batch.data() + (size_t)b * u_stride, u_stride);
+        }
+        run_branches(true);
+        const double solve_ms = ms_since(t0);
+
+        for (int b = 0; b < K_; ++b) {
+            SolveStats st;
+            if (!read_output(h_Output_ + (size_t)b * Traits::OUT_TOTAL, solve_ms, b,
+                             u_prev_batch.data() + (size_t)b * u_stride, u_stride, u_all.data() + (size_t)b * NU_CTRL, st)) {
+                branch_start_[b] = BranchStart::Cold; // the other branches keep their plans
+            }
+            if (b == 0) stats_ = st;
+            if (stats_out) (*stats_out)[b] = st;
+        }
+        return u_all;
+    }
+
     void reset() {
         cold_state();
-        CUDA_MPC_CHECK(cudaMemsetAsync(d_exch_X_,          0xFF, exch_sz_,     stream_));
-        CUDA_MPC_CHECK(cudaMemsetAsync(d_exch_ZVL_,        0xFF, 3 * exch_sz_, stream_));
-        CUDA_MPC_CHECK(cudaMemsetAsync(d_block_residuals_, 0xFF, res_bytes_,   stream_));
-        CUDA_MPC_CHECK(cudaMemsetAsync(d_converged_,       0,    sizeof(int), stream_));
-        CUDA_MPC_CHECK(cudaMemsetAsync(d_sqp_done_,        0,    sizeof(int), stream_));
+        CUDA_MPC_CHECK(cudaMemsetAsync(d_exch_X_,          0xFF, (size_t)K_ * exch_sz_,     stream_));
+        CUDA_MPC_CHECK(cudaMemsetAsync(d_exch_ZVL_,        0xFF, (size_t)K_ * 3 * exch_sz_, stream_));
+        CUDA_MPC_CHECK(cudaMemsetAsync(d_block_residuals_, 0xFF, (size_t)K_ * res_bytes_,   stream_));
+        CUDA_MPC_CHECK(cudaMemsetAsync(d_converged_,       0,    (size_t)K_ * sizeof(int),  stream_));
+        CUDA_MPC_CHECK(cudaMemsetAsync(d_sqp_done_,        0,    (size_t)(K_ + detail::SqpGrace::SIZE) * sizeof(int), stream_));
         CUDA_MPC_CHECK(cudaStreamSynchronize(stream_));
         solved_ = false;
         plan_given_ = false;
@@ -641,21 +868,18 @@ private:
         }
         const auto t0 = std::chrono::high_resolution_clock::now();
 
-        if constexpr (Traits::IS_LTI) {
-            if (!lti_valid_ || lti_dt_ != opts_.dt) lti_precompute(opts_.dt);
-        }
+        prepare_problem_data();
+        write_x0u0(0, x_curr.data(), u_prev.data(), (int)u_prev.size());
 
-        for (int i = 0; i < NX; ++i) h_x0u0_[i] = x_curr[i] * E_vec_[i];
-        for (int i = 0; i < NU; ++i) {
-            float uv = (i < (int)u_prev.size()) ? u_prev[i] : 0.0f;
-            h_x0u0_[NX + i] = uv * E_vec_[NX + i];
-        }
-
-        if constexpr (Constraint::COPIES > 0 && Constraint::DATA_SIZE > 0 && detail::has_static_data_of<Constraint>::value) {
-            if (cons_dirty_) {
-                update_static_cons_data();
-                cons_dirty_ = false;
+        if constexpr (MULTI) {
+            run_branches(false);
+            const double solve_ms = ms_since(t0);
+            branch_metrics_host_.assign(h_branch_metrics_, h_branch_metrics_ + K_);
+            for (int b = 0; b < K_; ++b) {
+                if (!is_finite(h_branch_metrics_[b].cost)) branch_start_[b] = BranchStart::Cold; // it diverged
             }
+            if (!read_output(h_Output_, solve_ms, *h_best_branch_, u_prev.data(), (int)u_prev.size(), u_opt, stats_)) cold_state();
+            return;
         }
 
         const bool plan_given = plan_given_;
@@ -664,8 +888,7 @@ private:
                              && opts_.warm_start != WarmStart::Off;
         first_solve_ = false;
 
-        const int n_stats = std::min(opts_.sqp_iterations, MAX_SQP_STATS);
-        const size_t out_bytes = (size_t)(Traits::OUT_SQP_OFFSET + 4 * n_stats) * sizeof(float);
+        const size_t out_bytes = output_bytes();
 
         if (!plan_given && !hold_first) {
             // Steady-state single-graph solve: H2D(x0, u0) -> parallel ping-pong prep_step -> SQP -> D2H(Output)
@@ -703,57 +926,130 @@ private:
             CUDA_MPC_CHECK(cudaStreamSynchronize(stream_));
         }
 
-        const double solve_ms = std::chrono::duration<double, std::milli>(
-            std::chrono::high_resolution_clock::now() - t0
-        ).count();
+        if (!read_output(h_Output_, ms_since(t0), 0, u_prev.data(), (int)u_prev.size(), u_opt, stats_)) cold_state();
+    }
 
-        // Populate diagnostics (only over actually executed SQP iterations)
-        const float* fin     = h_Output_ + 2 * NU;
-        const float* sqp_out = h_Output_ + Traits::OUT_SQP_OFFSET;
+    static double ms_since(std::chrono::high_resolution_clock::time_point t0) {
+        return std::chrono::duration<double, std::milli>(std::chrono::high_resolution_clock::now() - t0).count();
+    }
+
+    // Bytes of a branch's output block in use: inputs, residuals and the statistics of the SQP iterations
+    size_t output_bytes() const {
+        return (size_t)(Traits::OUT_SQP_OFFSET + 4 * std::min(opts_.sqp_iterations, MAX_SQP_STATS)) * sizeof(float);
+    }
+
+    // Host- or once-computed data that a solve needs: the LTI factors and the constraints' static data
+    void prepare_problem_data() {
+        if constexpr (Traits::IS_LTI) {
+            if (!lti_valid_ || lti_dt_ != opts_.dt) lti_precompute(opts_.dt);
+        }
+        if constexpr (Constraint::COPIES > 0 && Constraint::DATA_SIZE > 0 && detail::has_static_data_of<Constraint>::value) {
+            if (cons_dirty_) {
+                update_static_cons_data();
+                cons_dirty_ = false;
+            }
+        }
+    }
+
+    void write_x0u0(int slot, const float* x, const float* u_prev, int n_u) {
+        float* dst = h_x0u0_ + (size_t)slot * (NX + NU);
+        for (int i = 0; i < NX; ++i) dst[i] = x[i] * E_vec_[i];
+        for (int i = 0; i < NU; ++i) {
+            float uv = (i < n_u) ? u_prev[i] : 0.0f;
+            dst[NX + i] = uv * E_vec_[NX + i];
+        }
+    }
+
+    // What the next solve finds in a branch: the plan of the last one, nothing usable, or a plan the user gave
+    enum class BranchStart { Previous, Cold, Given };
+
+    // Where branch b starts the next solve (BranchSeed value or detail::BRANCH_GIVEN_PLAN)
+    int branch_start(int b, bool batch) const {
+        const BranchSeed seed = batch ? BranchSeed::ShiftOwn : branch_configs_[b].seed;
+        if (seed == BranchSeed::SeedTrajectory) return (int)seed;
+        if (branch_start_[b] == BranchStart::Given) return detail::BRANCH_GIVEN_PLAN;
+        const bool shifts = seed == BranchSeed::ShiftBest || seed == BranchSeed::ShiftOwn;
+        // The best plan is never a diverged one, so only the first solve finds none to shift
+        const bool cold = first_solve_ || (branch_start_[b] == BranchStart::Cold && seed == BranchSeed::ShiftOwn);
+        if (shifts && (cold || opts_.warm_start == WarmStart::Off)) {
+            return (int)(opts_.initial_guess == InitialGuess::HoldState ? BranchSeed::HoldState : BranchSeed::Zero);
+        }
+        return (int)seed;
+    }
+
+    // One solve of all K > 1 branches from h_x0u0_ into the host outputs: solve() with batch = false (one
+    // state, winner picked on the GPU), solve_batch() with batch = true (a state per branch, no winner).
+    void run_branches(bool batch) {
+        if (batch != graphs_for_batch_) {
+            destroy_graph();
+            graphs_for_batch_ = batch;
+        }
+        if (!full_graphs_created_) capture_full_graphs();
+
+        std::vector<int> starts((size_t)K_);
+        for (int b = 0; b < K_; ++b) starts[b] = branch_start(b, batch);
+        if (starts != branch_starts_uploaded_) {
+            CUDA_MPC_CHECK(cudaMemcpyAsync(d_branch_starts_, starts.data(), (size_t)K_ * sizeof(int), cudaMemcpyHostToDevice, stream_));
+            branch_starts_uploaded_ = starts;
+        }
+        std::fill(branch_start_.begin(), branch_start_.end(), BranchStart::Previous);
+        first_solve_ = false;
+        plan_given_  = false;
+
+        CUDA_MPC_CHECK(cudaGraphLaunch(full_instance_[cur_bank_], stream_));
+        cur_bank_ = 1 - cur_bank_;
+        solved_   = true;
+        CUDA_MPC_CHECK(cudaStreamSynchronize(stream_));
+    }
+
+    // Unpack one output block into the inputs u (NU_CTRL, physical) and statistics. If the solution is not
+    // finite, returns false with the previous input in u.
+    bool read_output(const float* out, double solve_ms, int branch, const float* u_prev, int n_u, float* u, SolveStats& st) const {
+        const int n_stats    = std::min(opts_.sqp_iterations, MAX_SQP_STATS);
+        const float* fin     = out + 2 * NU;
+        const float* sqp_out = out + Traits::OUT_SQP_OFFSET;
         const int sqp_used   = (opts_.sqp_iterations > 0)
-            ? std::max(0, std::min((int)h_Output_[Traits::OUT_SQP_EXECUTED], opts_.sqp_iterations))
+            ? std::max(0, std::min((int)out[Traits::OUT_SQP_EXECUTED], opts_.sqp_iterations))
             : 0;
         const int n_exec = std::min(sqp_used, n_stats);
         int iters_total = 0;
         for (int sq = 0; sq < n_exec; ++sq) {
             iters_total += (int)sqp_out[sq * 4];
         }
-        stats_.iters_total      = iters_total;
-        stats_.residual         = (sqp_used > 0) ? fin[1] : 0.0f;
-        stats_.iters_sqp0       = (n_exec > 0) ? (int)sqp_out[0] : 0;
-        stats_.res_sqp0         = (n_exec > 0) ? sqp_out[1] : 0.0f;
-        stats_.prim_sqp0        = (n_exec > 0) ? sqp_out[2] : 0.0f;
-        stats_.dual_sqp0        = (n_exec > 0) ? sqp_out[3] : 0.0f;
-        stats_.iters_sqp1       = (n_exec > 1) ? (int)sqp_out[4] : 0;
-        stats_.res_sqp1         = (n_exec > 1) ? sqp_out[5] : 0.0f;
-        stats_.prim_sqp1        = (n_exec > 1) ? sqp_out[6] : 0.0f;
-        stats_.dual_sqp1        = (n_exec > 1) ? sqp_out[7] : 0.0f;
-        stats_.solve_ms         = solve_ms;
-        stats_.admm_blocks      = admm_blocks_;
-        stats_.stages_per_block = admm_N_L_;
-        stats_.used_smem_cache  = admm_uses_cache_;
-        stats_.sqp_iters_used   = sqp_used;
-        stats_.sqp_step         = (sqp_used > 0) ? h_Output_[Traits::OUT_SQP_STEP] : 0.0f;
-
-        // The last executed SQP iteration's ADMM summary [iters, c, prim, dual]
-        stats_.primal_residual = (sqp_used > 0) ? fin[2] : 0.0f;
-        stats_.dual_residual   = (sqp_used > 0) ? fin[3] : 0.0f;
+        st.iters_total      = iters_total;
+        st.residual         = (sqp_used > 0) ? fin[1] : 0.0f;
+        st.iters_sqp0       = (n_exec > 0) ? (int)sqp_out[0] : 0;
+        st.res_sqp0         = (n_exec > 0) ? sqp_out[1] : 0.0f;
+        st.prim_sqp0        = (n_exec > 0) ? sqp_out[2] : 0.0f;
+        st.dual_sqp0        = (n_exec > 0) ? sqp_out[3] : 0.0f;
+        st.iters_sqp1       = (n_exec > 1) ? (int)sqp_out[4] : 0;
+        st.res_sqp1         = (n_exec > 1) ? sqp_out[5] : 0.0f;
+        st.prim_sqp1        = (n_exec > 1) ? sqp_out[6] : 0.0f;
+        st.dual_sqp1        = (n_exec > 1) ? sqp_out[7] : 0.0f;
+        st.solve_ms         = solve_ms;
+        st.admm_blocks      = admm_blocks_;
+        st.stages_per_block = admm_N_L_;
+        st.used_smem_cache  = admm_uses_cache_;
+        st.sqp_iters_used   = sqp_used;
+        st.sqp_step         = (sqp_used > 0) ? out[Traits::OUT_SQP_STEP] : 0.0f;
+        st.primal_residual  = (sqp_used > 0) ? fin[2] : 0.0f;
+        st.dual_residual    = (sqp_used > 0) ? fin[3] : 0.0f;
+        st.best_branch      = branch;
 
         bool finite = is_finite(fin[1]); // c sums the residuals of every stage: NaN anywhere shows here
         for (int i = 0; i < NU_CTRL; ++i) {
-            u_opt[i] = h_Output_[i] * E_inv_vec_[NX + i];
-            finite = finite && is_finite(u_opt[i]);
+            u[i] = out[i] * E_inv_vec_[NX + i];
+            finite = finite && is_finite(u[i]);
         }
         if (!finite) {
-            // Hold the previous input and start the next solve cold, not from a poisoned warm start
-            stats_.status = SolveStatus::NonFinite;
-            for (int i = 0; i < NU_CTRL; ++i) u_opt[i] = (i < (int)u_prev.size()) ? u_prev[i] : 0.0f;
-            cold_state();
-        } else {
-            const bool tol_set = opts_.exit_tol > 0.0f || opts_.rel_tol > 0.0f;
-            const bool met = tol_set && ((int)fin[0] < opts_.admm_iterations || fin[1] <= opts_.exit_tol);
-            stats_.status = met ? SolveStatus::Converged : SolveStatus::IterationLimit;
+            st.status = SolveStatus::NonFinite;
+            for (int i = 0; i < NU_CTRL; ++i) u[i] = (i < n_u) ? u_prev[i] : 0.0f;
+            return false;
         }
+        const bool tol_set = opts_.exit_tol > 0.0f || opts_.rel_tol > 0.0f;
+        const bool met = tol_set && ((int)fin[0] < opts_.admm_iterations || fin[1] <= opts_.exit_tol);
+        st.status = met ? SolveStatus::Converged : SolveStatus::IterationLimit;
+        return true;
     }
 
     // Exponent bits all set = Inf or NaN; independent of -ffast-math, unlike std::isfinite
@@ -766,32 +1062,86 @@ private:
 public:
     const SolveStats& last_stats() const { return stats_; }
 
-    // Predicted horizon, (N+1) x NX_BAR, unscaled (row-major)
+    // Predicted horizon of the winning branch, (N+1) x NX_BAR, unscaled (row-major)
     const float* predicted_trajectory() {
+        return branch_trajectory(stats_.best_branch);
+    }
+
+    // Predicted horizon of a specific branch b (0..K-1), (N+1) x NX_BAR, unscaled (row-major)
+    const float* branch_trajectory(int branch) {
+        check_branch_index(branch, "branch_trajectory");
+        const size_t elems = (size_t)(N_ + 1) * NX_BAR;
+        float* dst = h_X_traj_ + (size_t)branch * elems;
         CUDA_MPC_CHECK(cudaMemcpyAsync(
-            h_X_traj_, cur_traj(), (size_t)(N_ + 1) * NX_BAR * sizeof(float),
+            dst, cur_traj() + (size_t)branch * elems, elems * sizeof(float),
             cudaMemcpyDeviceToHost, stream_
         ));
         CUDA_MPC_CHECK(cudaStreamSynchronize(stream_));
         for (int k = 0; k <= N_; ++k) {
             for (int d = 0; d < NX_BAR; ++d) {
-                h_X_traj_[k * NX_BAR + d] *= E_inv_vec_[d];
+                dst[k * NX_BAR + d] *= E_inv_vec_[d];
             }
+        }
+        return dst;
+    }
+
+    // All K predicted horizons in one D2H copy, K x (N+1) x NX_BAR, unscaled (row-major)
+    const float* all_branch_trajectories() {
+        const size_t elems = (size_t)(N_ + 1) * NX_BAR;
+        const size_t total = (size_t)K_ * elems;
+        CUDA_MPC_CHECK(cudaMemcpyAsync(h_X_traj_, cur_traj(), total * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+        CUDA_MPC_CHECK(cudaStreamSynchronize(stream_));
+        for (size_t idx = 0; idx < total; ++idx) {
+            h_X_traj_[idx] *= E_inv_vec_[idx % NX_BAR];
         }
         return h_X_traj_;
     }
 
     // The same as a view: plan(k, i), plan.state(k), plan.input(k), rows(), cols(), to_vector()
     TrajectoryView trajectory() { return TrajectoryView{predicted_trajectory(), N_ + 1, NX_BAR, NX}; }
+    TrajectoryView branch_trajectory_view(int branch) { return TrajectoryView{branch_trajectory(branch), N_ + 1, NX_BAR, NX}; }
+
+    const std::vector<BranchMetrics>& branch_metrics() const { return branch_metrics_host_; }
 
     int horizon() const { return N_; }
 
 private:
+    void check_branch_index(int branch, const char* who) const {
+        if (branch < 0 || branch >= K_) {
+            throw std::out_of_range(std::string("[cuda_mpc] ") + who + ": branch " + std::to_string(branch) +
+                                    " out of range [0, " + std::to_string(K_) + ")");
+        }
+    }
+
     // Scale the stored physical reference by the current E and upload it
     void upload_reference() {
         const size_t total = (size_t)(N_ + 1) * NX_BAR;
         for (size_t idx = 0; idx < total; ++idx) ref_traj_[idx] = ref_unscaled_[idx] * E_vec_[idx % NX_BAR];
         CUDA_MPC_CHECK(cudaMemcpyAsync(d_Ref_, ref_traj_.data(), total * sizeof(float), cudaMemcpyHostToDevice, stream_));
+        if (branch_ref_active_ && d_branch_ref_) {
+            for (int b = 0; b < K_; ++b) {
+                if (!branch_ref_custom_[b]) {
+                    std::copy(ref_unscaled_.begin(), ref_unscaled_.end(), branch_ref_unscaled_.begin() + (size_t)b * total);
+                }
+            }
+            upload_branch_references();
+        }
+    }
+
+    void upload_branch_references() {
+        if (!d_branch_ref_) return;
+        const size_t total = (size_t)K_ * (N_ + 1) * NX_BAR;
+        std::vector<float> scaled(total);
+        for (size_t idx = 0; idx < total; ++idx) scaled[idx] = branch_ref_unscaled_[idx] * E_vec_[idx % NX_BAR];
+        CUDA_MPC_CHECK(cudaMemcpyAsync(d_branch_ref_, scaled.data(), total * sizeof(float), cudaMemcpyHostToDevice, stream_));
+    }
+
+    void upload_all_branch_seeds() {
+        if (!d_branch_seed_traj_) return;
+        const size_t total = (size_t)K_ * (N_ + 1) * NX_BAR;
+        std::vector<float> scaled(total);
+        for (size_t idx = 0; idx < total; ++idx) scaled[idx] = branch_seed_unscaled_[idx] * E_vec_[idx % NX_BAR];
+        CUDA_MPC_CHECK(cudaMemcpyAsync(d_branch_seed_traj_, scaled.data(), total * sizeof(float), cudaMemcpyHostToDevice, stream_));
     }
 
     static void configure_kernel_smem(void* kfn, int max_shared_mem) {
@@ -879,14 +1229,59 @@ private:
         full_graphs_created_ = false;
     }
 
-    // Launch one parallel ping-pong warm-start preparation pass (src_b -> dst_b) on stream_
-    void launch_prep_step(int src_b, int dst_b, detail::TrajPrepMode traj_mode, detail::AdmmPrepMode admm_mode) {
+    // Blocks of a warm-start preparation pass of one trajectory (256 threads each)
+    int prep_blocks() const {
         constexpr int COPIES = Constraint::COPIES;
         constexpr int PAIRS  = Constraint::PAIRS;
         const size_t n_total = (size_t)(N_ + 1) * NX_BAR
                              + (size_t)5 * N_ * NX_BAR
                              + (COPIES > 0 ? ((size_t)2 * COPIES * N_ * NX_BAR + (size_t)2 * N_ * PAIRS) : 0);
-        const int blocks = (int)((n_total + 255) / 256);
+        return (int)((n_total + 255) / 256);
+    }
+
+    // Start every branch: the pass of launch_prep_step for all K at once, each from where d_branch_starts_ says
+    template <int NU_FIXED>
+    void launch_prep_branches(int src_b, int dst_b, detail::AdmmPrepMode admm_mode) {
+        const bool batch = graphs_for_batch_;
+        const int  grace = (batch || opts_.warm_start == WarmStart::Off) ? -1 : branch_sel_.sqp_grace;
+        prep_branches_kernel<NX, NU_FIXED, NX_BAR, Constraint::COPIES, Constraint::PAIRS><<<dim3(prep_blocks(), K_), 256, 0, stream_>>>(
+            N_, d_branch_starts_, d_best_branch_, d_branch_metrics_, grace, admm_mode,
+            d_x0u0_, batch ? NX + NU : 0,
+            d_X_traj_[src_b], d_X_traj_[dst_b],
+            d_admm_bank_[src_b], d_admm_bank_[dst_b],
+            d_W_[src_b], d_W_[dst_b],
+            d_S_[src_b], d_S_[dst_b],
+            d_branch_seed_traj_, d_sqp_done_
+        );
+        CUDA_MPC_CHECK(cudaGetLastError());
+    }
+
+    // Score all branches, one block each, then pick the winner
+    void launch_branch_selection(int bank) {
+        const auto score = &score_branches_kernel<Model, Constraint>;
+        const int  tpb   = 32 * std::min(8, (N_ + 31) / 32);
+        score_branches_kernel<Model, Constraint><<<dim3(1, K_), tpb, 0, stream_>>>(
+            N_, opts_.dt, d_sv_, model_params_, constraint_params_,
+            stage_cp_active() ? d_stage_cp_ : nullptr, stage_mask_set_ ? d_stage_mask_ : nullptr,
+            d_x0u0_, d_Ref_, d_X_traj_[bank], d_Output_, d_branch_rho_scales_, base_rho_sum_,
+            std::min(opts_.sqp_iterations, MAX_SQP_STATS), branch_sel_, d_branch_metrics_
+        );
+        CUDA_MPC_CHECK(cudaGetLastError());
+        const cudaGraphNode_t node = last_captured_node();
+        add_param_node(node, arity(score), 3, ParamKind::ModelParams);
+        add_param_node(node, arity(score), 4, ParamKind::ConstraintParams);
+
+        select_branch_kernel<Traits::OUT_TOTAL><<<1, 128, 0, stream_>>>(
+            K_, d_branch_starts_, d_branch_metrics_, branch_sel_, d_Output_, d_best_branch_, d_Output_best_
+        );
+        CUDA_MPC_CHECK(cudaGetLastError());
+    }
+
+    // Launch one parallel ping-pong warm-start preparation pass (src_b -> dst_b) on stream_
+    void launch_prep_step(int src_b, int dst_b, detail::TrajPrepMode traj_mode, detail::AdmmPrepMode admm_mode) {
+        constexpr int COPIES = Constraint::COPIES;
+        constexpr int PAIRS  = Constraint::PAIRS;
+        const int blocks = prep_blocks();
         constexpr int NU_FIXED = (Traits::N_DUAL > 0 && !Traits::IS_LTI) ? NU_CTRL : NU;
         if (Traits::IS_LTI && Traits::N_DUAL > 0 && opts_.carry_passive_inputs) {
             prep_step_kernel<NX, NU_CTRL, NX_BAR, COPIES, PAIRS><<<blocks, 256, 0, stream_>>>(
@@ -918,7 +1313,7 @@ private:
         const bool per_node = per_node_active();
         const bool masked   = stage_mask_set_; // implies per_node
 
-        auto try_kernel = [&](void* kfn, int max_tpb, bool cache, int& best_nl, int& best_sps, int& best_blks) -> bool {
+        auto try_kernel = [&](void* kfn, int max_tpb, bool cache, int& best_nl, int& best_sps, int& best_blks, int& best_bps) -> bool {
             configure_kernel_smem(kfn, max_shared_mem);
             cudaFuncAttributes attr;
             CUDA_MPC_CHECK(cudaFuncGetAttributes(&attr, kfn));
@@ -928,6 +1323,7 @@ private:
             bool fits = false;
             best_sps  = N_ + 1;
             best_blks = N_ + 1;
+            best_bps  = N_ + 1;
             best_nl   = 1;
 
             for (int cand = std::min(N_, max_allowed); cand >= 1; --cand) {
@@ -945,16 +1341,24 @@ private:
                 }
                 const int max_concurrent  = max_active_per_sm * num_sms;
                 const int required_blocks = (N_ + cand - 1) / cand;
-                if (required_blocks <= max_concurrent) {
+                const int total_blocks    = required_blocks * K_;
+                if (total_blocks <= max_concurrent) {
                     const int bal_nl = (N_ + required_blocks - 1) / required_blocks;
-                    const int bps    = (required_blocks + num_sms - 1) / num_sms;
+                    const int bps    = (total_blocks + num_sms - 1) / num_sms;
                     const int sps    = bal_nl * bps;
-                    if (!fits || sps < best_sps ||
-                        (sps == best_sps && required_blocks < best_blks)) {
+                    // For multi-branch (K > 1), prefer 1 block per SM (bps == 1) whenever it fits so
+                    // branches never contend on the same SM and P2P boundary hops stay minimal.
+                    const bool cand_1bps = MULTI && (bps == 1);
+                    const bool best_1bps = MULTI && (best_bps == 1);
+                    const bool better = !fits
+                        || (cand_1bps && !best_1bps)
+                        || (cand_1bps == best_1bps && (sps < best_sps || (sps == best_sps && required_blocks < best_blks)));
+                    if (better) {
                         fits = true;
                         best_nl   = cand;
                         best_sps  = sps;
                         best_blks = required_blocks;
+                        best_bps  = bps;
                     }
                 }
             }
@@ -965,15 +1369,19 @@ private:
         // MaxTpb=1024 (64 regs/thread, required for blocks of 513..1024 threads). Prefer 512
         // whenever it achieves the same or fewer stages per SM (and no more blocks).
         auto pick_tier = [&](void* kfn_1024, void* kfn_512, bool cache, void*& chosen_kfn, int& chosen_nl) -> bool {
-            int nl_1024 = 1, sps_1024 = N_ + 1, blks_1024 = N_ + 1;
-            const bool fit_1024 = try_kernel(kfn_1024, 1024, cache, nl_1024, sps_1024, blks_1024);
+            int nl_1024 = 1, sps_1024 = N_ + 1, blks_1024 = N_ + 1, bps_1024 = N_ + 1;
+            const bool fit_1024 = try_kernel(kfn_1024, 1024, cache, nl_1024, sps_1024, blks_1024, bps_1024);
 
-            int nl_512 = 1, sps_512 = N_ + 1, blks_512 = N_ + 1;
+            int nl_512 = 1, sps_512 = N_ + 1, blks_512 = N_ + 1, bps_512 = N_ + 1;
             const bool fit_512 = (kfn_512 != nullptr) &&
-                                 try_kernel(kfn_512, 512, cache, nl_512, sps_512, blks_512);
+                                 try_kernel(kfn_512, 512, cache, nl_512, sps_512, blks_512, bps_512);
 
-            if (fit_512 && (!fit_1024 || sps_512 < sps_1024 ||
-                            (sps_512 == sps_1024 && blks_512 <= blks_1024))) {
+            const bool p512_1bps  = MULTI && (bps_512  == 1);
+            const bool p1024_1bps = MULTI && (bps_1024 == 1);
+            if (fit_512 && (!fit_1024
+                            || (p512_1bps && !p1024_1bps)
+                            || (p512_1bps == p1024_1bps && (sps_512 < sps_1024 ||
+                                (sps_512 == sps_1024 && blks_512 <= blks_1024))))) {
                 chosen_kfn = kfn_512;
                 chosen_nl  = nl_512;
                 return true;
@@ -987,15 +1395,15 @@ private:
         };
 
         // Per-node bounds / cost weights select the PerNode kernel; otherwise the uniform default
-        void* const kfn_plain_1024 = masked   ? (void*)fused_admm_kernel<false, Model, Constraint, true, true, 1024>
-                                   : per_node ? (void*)fused_admm_kernel<false, Model, Constraint, true, false, 1024>
-                                              : (void*)fused_admm_kernel<false, Model, Constraint, false, false, 1024>;
+        void* const kfn_plain_1024 = masked   ? (void*)fused_admm_kernel<false, Model, Constraint, true, true, 1024, MULTI>
+                                   : per_node ? (void*)fused_admm_kernel<false, Model, Constraint, true, false, 1024, MULTI>
+                                              : (void*)fused_admm_kernel<false, Model, Constraint, false, false, 1024, MULTI>;
         // With USE_SMEM_CACHE the plain kernel is only the fallback, so its 512 tier is not compiled
         void* kfn_plain_512 = nullptr;
         if constexpr (NX_BAR <= 512 && !Traits::USE_SMEM_CACHE) {
-            kfn_plain_512 = masked   ? (void*)fused_admm_kernel<false, Model, Constraint, true, true, 512>
-                          : per_node ? (void*)fused_admm_kernel<false, Model, Constraint, true, false, 512>
-                                     : (void*)fused_admm_kernel<false, Model, Constraint, false, false, 512>;
+            kfn_plain_512 = masked   ? (void*)fused_admm_kernel<false, Model, Constraint, true, true, 512, MULTI>
+                          : per_node ? (void*)fused_admm_kernel<false, Model, Constraint, true, false, 512, MULTI>
+                                     : (void*)fused_admm_kernel<false, Model, Constraint, false, false, 512, MULTI>;
         }
 
         int nl = 1;
@@ -1004,14 +1412,14 @@ private:
 
         bool ok = false;
         if constexpr (Traits::USE_SMEM_CACHE) {
-            void* const kfn_cache_1024 = masked   ? (void*)fused_admm_kernel<true, Model, Constraint, true, true, 1024>
-                                       : per_node ? (void*)fused_admm_kernel<true, Model, Constraint, true, false, 1024>
-                                                  : (void*)fused_admm_kernel<true, Model, Constraint, false, false, 1024>;
+            void* const kfn_cache_1024 = masked   ? (void*)fused_admm_kernel<true, Model, Constraint, true, true, 1024, MULTI>
+                                       : per_node ? (void*)fused_admm_kernel<true, Model, Constraint, true, false, 1024, MULTI>
+                                                  : (void*)fused_admm_kernel<true, Model, Constraint, false, false, 1024, MULTI>;
             void* kfn_cache_512 = nullptr;
             if constexpr (NX_BAR <= 512) {
-                kfn_cache_512 = masked   ? (void*)fused_admm_kernel<true, Model, Constraint, true, true, 512>
-                              : per_node ? (void*)fused_admm_kernel<true, Model, Constraint, true, false, 512>
-                                         : (void*)fused_admm_kernel<true, Model, Constraint, false, false, 512>;
+                kfn_cache_512 = masked   ? (void*)fused_admm_kernel<true, Model, Constraint, true, true, 512, MULTI>
+                              : per_node ? (void*)fused_admm_kernel<true, Model, Constraint, true, false, 512, MULTI>
+                                         : (void*)fused_admm_kernel<true, Model, Constraint, false, false, 512, MULTI>;
             }
             if (pick_tier(kfn_cache_1024, kfn_cache_512, true, out_kfn, nl)) {
                 out_cache = true;
@@ -1020,9 +1428,10 @@ private:
         }
         if (!ok) {
             if (!pick_tier(kfn_plain_1024, kfn_plain_512, false, out_kfn, nl)) {
-                throw std::runtime_error("[cuda_mpc] horizon N = " + std::to_string(N_) + " with NX_BAR = " +
-                                         std::to_string(NX_BAR) + " does not fit in one cooperative launch on this GPU "
-                                         "(not enough co-resident blocks / shared memory); reduce N or NX_BAR");
+                throw std::runtime_error("[cuda_mpc] horizon N = " + std::to_string(N_) + " with num_branches = " +
+                                         std::to_string(K_) + " and NX_BAR = " + std::to_string(NX_BAR) +
+                                         " does not fit in one cooperative launch on this GPU "
+                                         "(not enough co-resident blocks / shared memory); reduce N, num_branches, or NX_BAR");
             }
         }
 
@@ -1077,37 +1486,53 @@ private:
 
     // Capture both ping-pong steady-state full-solve graphs together (so step 1 pays zero capture cost):
     // full_graph_[src_b]: H2D(x0u0) -> prep_step(src_b -> 1-src_b) -> SQP(1-src_b) -> D2H(Output)
+    // K > 1 starts every branch in the same way and, unless solving a batch, picks the winner before D2H
     void capture_full_graphs() {
         const AdmmLaunchConfig cfg = prepare_admm_launch();
         const auto traj_mode = (opts_.warm_start == WarmStart::Off)
-            ? ((opts_.initial_guess == InitialGuess::HoldState)
-                ? detail::TrajPrepMode::HoldState : detail::TrajPrepMode::Zero)
+            ? ((opts_.initial_guess == InitialGuess::HoldState) ? detail::TrajPrepMode::HoldState
+                                                                : detail::TrajPrepMode::Zero)
             : detail::TrajPrepMode::Shift;
         const auto admm_mode = (opts_.warm_start == WarmStart::Full)
             ? detail::AdmmPrepMode::Shift : detail::AdmmPrepMode::Zero;
-        const int n_stats = std::min(opts_.sqp_iterations, MAX_SQP_STATS);
-        const size_t out_bytes = (size_t)(Traits::OUT_SQP_OFFSET + 4 * n_stats) * sizeof(float);
+        const bool   batch      = graphs_for_batch_;
+        const size_t x0u0_bytes = (size_t)(batch ? K_ : 1) * (NX + NU) * sizeof(float);
+        constexpr int NU_FIXED  = (Traits::N_DUAL > 0 && !Traits::IS_LTI) ? NU_CTRL : NU;
 
         try {
             for (int src_b = 0; src_b < 2; ++src_b) {
                 const int dst_b = 1 - src_b;
                 capture_and_instantiate(full_graph_[src_b], full_instance_[src_b], [&]() {
-                    CUDA_MPC_CHECK(cudaMemcpyAsync(d_x0u0_, h_x0u0_, (NX + NU) * sizeof(float),
-                                                   cudaMemcpyHostToDevice, stream_));
-                    launch_prep_step(src_b, dst_b, traj_mode, admm_mode);
+                    CUDA_MPC_CHECK(cudaMemcpyAsync(d_x0u0_, h_x0u0_, x0u0_bytes, cudaMemcpyHostToDevice, stream_));
+                    if constexpr (!MULTI) launch_prep_step(src_b, dst_b, traj_mode, admm_mode);
+                    else if (Traits::IS_LTI && Traits::N_DUAL > 0 && opts_.carry_passive_inputs)
+                        launch_prep_branches<NU_CTRL>(src_b, dst_b, admm_mode);
+                    else launch_prep_branches<NU_FIXED>(src_b, dst_b, admm_mode);
+
                     record_sqp_iterations(cfg.kfn, cfg.smem, cfg.threads_per_block, dst_b);
-                    CUDA_MPC_CHECK(cudaMemcpyAsync(h_Output_, d_Output_, out_bytes,
-                                                   cudaMemcpyDeviceToHost, stream_));
+
+                    if constexpr (!MULTI) {
+                        CUDA_MPC_CHECK(cudaMemcpyAsync(h_Output_, d_Output_, output_bytes(), cudaMemcpyDeviceToHost, stream_));
+                    } else if (batch) {
+                        CUDA_MPC_CHECK(cudaMemcpyAsync(h_Output_, d_Output_, (size_t)K_ * Traits::OUT_TOTAL * sizeof(float),
+                                                       cudaMemcpyDeviceToHost, stream_));
+                    } else {
+                        launch_branch_selection(dst_b);
+                        CUDA_MPC_CHECK(cudaMemcpyAsync(h_Output_, d_Output_best_, output_bytes(), cudaMemcpyDeviceToHost, stream_));
+                        CUDA_MPC_CHECK(cudaMemcpyAsync(h_best_branch_, d_best_branch_, sizeof(int), cudaMemcpyDeviceToHost, stream_));
+                        CUDA_MPC_CHECK(cudaMemcpyAsync(h_branch_metrics_, d_branch_metrics_, (size_t)K_ * sizeof(BranchMetrics),
+                                                       cudaMemcpyDeviceToHost, stream_));
+                    }
                 });
             }
         } catch (...) {
-            destroy_graph();
+            destroy_graph(); // clean up any half-created graph if instantiation failed
             throw;
         }
         full_graphs_created_ = true;
     }
 
-    // Lazily capture an SQP-only graph for bank b (used only on HoldState step 0 or set_initial_trajectory)
+    // Lazily capture an SQP-only graph for bank b (K = 1; used only on HoldState step 0 or set_initial_trajectory)
     void capture_sqp_graph(int bank) {
         const AdmmLaunchConfig cfg = prepare_admm_launch();
         capture_and_instantiate(sqp_graph_[bank], sqp_instance_[bank], [&]() {
@@ -1130,17 +1555,17 @@ private:
         cons_launch_dims(blocks, tpb);
         float* x_traj = cur_traj();
         if (stage_mask_set_) {
-            cons_data_kernel<Model, Constraint, true, true, detail::LinearizeMode::StaticOnly><<<blocks, tpb, 0, stream_>>>(
+            cons_data_kernel<Model, Constraint, true, true, detail::LinearizeMode::StaticOnly, MULTI><<<dim3(blocks, K_), tpb, 0, stream_>>>(
                 N_, x_traj, d_sv_, constraint_params_, d_cons_,
                 stage_cp_active() ? d_stage_cp_ : nullptr, d_stage_mask_
             );
         } else if (per_node_active()) {
-            cons_data_kernel<Model, Constraint, true, false, detail::LinearizeMode::StaticOnly><<<blocks, tpb, 0, stream_>>>(
+            cons_data_kernel<Model, Constraint, true, false, detail::LinearizeMode::StaticOnly, MULTI><<<dim3(blocks, K_), tpb, 0, stream_>>>(
                 N_, x_traj, d_sv_, constraint_params_, d_cons_,
                 stage_cp_active() ? d_stage_cp_ : nullptr, nullptr
             );
         } else {
-            cons_data_kernel<Model, Constraint, false, false, detail::LinearizeMode::StaticOnly><<<blocks, tpb, 0, stream_>>>(
+            cons_data_kernel<Model, Constraint, false, false, detail::LinearizeMode::StaticOnly, MULTI><<<dim3(blocks, K_), tpb, 0, stream_>>>(
                 N_, x_traj, d_sv_, constraint_params_, d_cons_, nullptr, nullptr
             );
         }
@@ -1169,26 +1594,29 @@ private:
         float* d_S     = d_S_[bank];
 
         const bool use_sqp_exit = (opts_.sqp_tol > 0.0f);
+        const float* ref_ptr    = (MULTI && branch_ref_active_ && d_branch_ref_) ? d_branch_ref_ : d_Ref_;
+        int          ref_stride = (MULTI && branch_ref_active_ && d_branch_ref_) ? ((N_ + 1) * NX_BAR) : 0;
+
         for (int sq = 0; sq < opts_.sqp_iterations; ++sq) {
             const int* sqp_done_ro = (use_sqp_exit && sq > 0) ? d_sqp_done_ : nullptr;
             if constexpr (!Traits::IS_LTI) {
                 if constexpr (Traits::USE_WARP_LIN) {
                     using Layout = WarpLinLayout<Model>;
-                    linearization_kernel_warp<Model, PerNode><<<(N_ + Layout::WPB - 1) / Layout::WPB, 32 * Layout::WPB, Layout::SMEM, stream_>>>(
+                    linearization_kernel_warp<Model, PerNode, MULTI><<<dim3((N_ + Layout::WPB - 1) / Layout::WPB, K_), 32 * Layout::WPB, Layout::SMEM, stream_>>>(
                         N_, opts_.dt, x_traj, d_sv_, model_params_,
                         d_A_, d_B_, d_Et_, d_Hi_, d_ATr_, d_JB_, sqp_done_ro
                     );
                     CUDA_MPC_CHECK(cudaGetLastError());
-                    constexpr auto lin = &linearization_kernel_warp<Model, PerNode>;
+                    constexpr auto lin = &linearization_kernel_warp<Model, PerNode, MULTI>;
                     note_param_node(lin, ParamKind::ModelParams, arg_of<ModelParams>(lin));
                 } else {
                     constexpr int LIN_THREADS = 128;
-                    linearization_kernel_thread<Model, PerNode><<<(N_ + LIN_THREADS - 1) / LIN_THREADS, LIN_THREADS, 0, stream_>>>(
+                    linearization_kernel_thread<Model, PerNode, MULTI><<<dim3((N_ + LIN_THREADS - 1) / LIN_THREADS, K_), LIN_THREADS, 0, stream_>>>(
                         N_, opts_.dt, x_traj, d_sv_, model_params_,
                         d_A_, d_B_, d_Et_, d_Hi_, d_ATr_, d_JB_, sqp_done_ro
                     );
                     CUDA_MPC_CHECK(cudaGetLastError());
-                    constexpr auto lin = &linearization_kernel_thread<Model, PerNode>;
+                    constexpr auto lin = &linearization_kernel_thread<Model, PerNode, MULTI>;
                     note_param_node(lin, ParamKind::ModelParams, arg_of<ModelParams>(lin));
                 }
             }
@@ -1202,24 +1630,24 @@ private:
                     const int wpb      = std::min(ConsLayout::WPB, std::max(1, (N_ + num_sms_ - 1) / num_sms_));
                     const int c_blocks = (N_ + wpb - 1) / wpb;
                     const size_t c_smem = (size_t)wpb * ConsLayout::BYTES;
-                    cons_data_kernel_warp<Model, Constraint, PerNode, UseMask, detail::LinearizeMode::DynamicOnly>
-                        <<<c_blocks, 32 * wpb, c_smem, stream_>>>(
+                    cons_data_kernel_warp<Model, Constraint, PerNode, UseMask, detail::LinearizeMode::DynamicOnly, MULTI>
+                        <<<dim3(c_blocks, K_), 32 * wpb, c_smem, stream_>>>(
                             N_, x_traj, d_sv_, constraint_params_, d_cons_,
                             stage_cp_active() ? d_stage_cp_ : nullptr,
                             UseMask ? d_stage_mask_ : nullptr, sqp_done_ro
                         );
                     CUDA_MPC_CHECK(cudaGetLastError());
-                    constexpr auto cdk = &cons_data_kernel_warp<Model, Constraint, PerNode, UseMask, detail::LinearizeMode::DynamicOnly>;
+                    constexpr auto cdk = &cons_data_kernel_warp<Model, Constraint, PerNode, UseMask, detail::LinearizeMode::DynamicOnly, MULTI>;
                     note_param_node(cdk, ParamKind::ConstraintParams, arg_of<ConstraintParams>(cdk));
                 } else {
                     int c_blocks = 1, c_tpb = 32;
                     cons_launch_dims(c_blocks, c_tpb);
-                    cons_data_kernel<Model, Constraint, PerNode, UseMask, detail::LinearizeMode::DynamicOnly><<<c_blocks, c_tpb, 0, stream_>>>(
+                    cons_data_kernel<Model, Constraint, PerNode, UseMask, detail::LinearizeMode::DynamicOnly, MULTI><<<dim3(c_blocks, K_), c_tpb, 0, stream_>>>(
                         N_, x_traj, d_sv_, constraint_params_, d_cons_, stage_cp_active() ? d_stage_cp_ : nullptr,
                         UseMask ? d_stage_mask_ : nullptr, sqp_done_ro
                     );
                     CUDA_MPC_CHECK(cudaGetLastError());
-                    constexpr auto cdk = &cons_data_kernel<Model, Constraint, PerNode, UseMask, detail::LinearizeMode::DynamicOnly>;
+                    constexpr auto cdk = &cons_data_kernel<Model, Constraint, PerNode, UseMask, detail::LinearizeMode::DynamicOnly, MULTI>;
                     note_param_node(cdk, ParamKind::ConstraintParams, arg_of<ConstraintParams>(cdk));
                 }
             }
@@ -1236,7 +1664,7 @@ private:
             void* kernelArgs[] = {
                 (void*)&N_, (void*)&admm_iter,
                 (void*)&d_sv_, (void*)&constraint_params_,
-                (void*)&d_Ref_,
+                (void*)&ref_ptr,
                 (void*)&x_traj,
                 (void*)&d_V, (void*)&d_Z, (void*)&d_Theta, (void*)&d_Beta, (void*)&d_Lam,
                 (void*)&d_Output_,
@@ -1248,11 +1676,12 @@ private:
                 (void*)&stage_cp,
                 (void*)&stage_mask,
                 (void*)&sqp_t,
-                (void*)&sqp_done
+                (void*)&sqp_done,
+                (void*)&ref_stride
             };
 
             CUDA_MPC_CHECK(cudaLaunchCooperativeKernel(
-                admm_kfn, admm_blocks_, threads_per_block, kernelArgs, admm_smem, stream_
+                admm_kfn, dim3(admm_blocks_, K_), dim3(threads_per_block), kernelArgs, admm_smem, stream_
             ));
             // kernelArgs lists every argument of the ADMM kernel; constraint_params_ is the 4th
             add_param_node(last_captured_node(), (int)(sizeof(kernelArgs) / sizeof(kernelArgs[0])), 3,
@@ -1297,91 +1726,101 @@ private:
             Eb[r] *= (double)E_vec_[r];
         }
 
-        std::vector<double> H((size_t)NX_BAR * NX_BAR, 0.0), HT((size_t)NX_BAR * NX_BAR, 0.0);
+        std::vector<float> fA(Traits::SZ_A), fB(Traits::SZ_B), fE(Traits::SZ_E);
         for (int r = 0; r < NX_BAR; ++r) {
-            for (int c = 0; c < NX_BAR; ++c) {
-                double dot = 0.0;
-                for (int m = 0; m < NX_BAR; ++m) dot += Ab[m * NX_BAR + r] * (double)h_sv_.RhoVec[m] * Ab[m * NX_BAR + c];
-                H[r * NX_BAR + c]  = dot + ((r == c) ? (double)h_sv_.QDiag[r] + (double)h_sv_.RhoVec[r] : 0.0);
-                HT[r * NX_BAR + c] = (r == c) ? (double)h_sv_.QFinal[r] + (double)h_sv_.RhoVec[r] : 0.0;
-            }
-        }
-        std::vector<double> Hi, HiT;
-        host_cholesky_inverse(H,  Hi,  NX_BAR);
-        host_cholesky_inverse(HT, HiT, NX_BAR);
-
-        // Per-node cost weights: one factor per stage k, H_k = A^T R A (k < N-1) + diag(q_{k+1}) + R
-        std::vector<float> fHiStages;
-        if (!stage_q_unscaled_.empty()) {
-            fHiStages.resize((size_t)N_ * Traits::SZ_HI);
-            std::vector<double> Hk((size_t)NX_BAR * NX_BAR), Hik;
-            for (int k = 0; k < N_; ++k) {
-                for (int r = 0; r < NX_BAR; ++r) {
-                    const double q = (double)stage_q_unscaled_[(size_t)(k + 1) * NX_BAR + r]
-                                   * (double)E_inv_vec_[r] * (double)E_inv_vec_[r];
-                    for (int c = 0; c < NX_BAR; ++c) {
-                        // A^T R A part of the shared stage Hessian H (H minus its diagonal Q + R)
-                        const double base = (k < N_ - 1)
-                            ? (H[r * NX_BAR + c] - ((r == c) ? (double)h_sv_.QDiag[r] + (double)h_sv_.RhoVec[r] : 0.0))
-                            : 0.0;
-                        Hk[r * NX_BAR + c] = base + ((r == c) ? q + (double)h_sv_.RhoVec[r] : 0.0);
-                    }
-                }
-                host_cholesky_inverse(Hk, Hik, NX_BAR);
-                for (int m = 0; m < NX_BAR * NX_BAR; ++m) fHiStages[(size_t)k * Traits::SZ_HI + m] = (float)Hik[m];
-            }
-        }
-
-        std::vector<double> Sm((size_t)NU * NU, 0.0), Si;
-        for (int r = 0; r < NU; ++r) {
-            for (int c = 0; c < NU; ++c) {
-                double v = (r == c) ? (double)h_sv_.WduDiag[r] : 0.0;
-                for (int m = 0; m < NX_BAR; ++m) v += Bb[m * NU + r] * (double)h_sv_.RhoVec[m] * Bb[m * NU + c];
-                Sm[r * NU + c] = v;
-            }
-        }
-        host_cholesky_inverse(Sm, Si, NU);
-
-        std::vector<float> fA(Traits::SZ_A), fATr(Traits::SZ_ATR), fHi(2 * (size_t)Traits::SZ_HI);
-        std::vector<float> fB(Traits::SZ_B), fE(Traits::SZ_E), fJB(Traits::SZ_JB);
-
-        for (int r = 0; r < NX_BAR; ++r) {
-            for (int c = 0; c < NX_BAR; ++c) {
-                fA[r * NX_BAR + c]   = (float)Ab[r * NX_BAR + c];
-                fATr[c * NX_BAR + r] = (float)(Ab[r * NX_BAR + c] * (double)h_sv_.RhoVec[r]);
-                fHi[r * NX_BAR + c]                    = (float)Hi[r * NX_BAR + c];
-                fHi[(size_t)Traits::SZ_HI + r * NX_BAR + c] = (float)HiT[r * NX_BAR + c];
-            }
+            for (int c = 0; c < NX_BAR; ++c) fA[r * NX_BAR + c] = (float)Ab[r * NX_BAR + c];
             fE[r] = (float)Eb[r];
         }
-
         for (int r = 0; r < NX_BAR; ++r) {
             for (int c = 0; c < NU; ++c) {
                 if constexpr (Traits::BIG_LAYOUT) fB[c * NX_BAR + r] = (float)Bb[r * NU + c];
                 else                              fB[r * NU + c]     = (float)Bb[r * NU + c];
             }
         }
+        CUDA_MPC_CHECK(cudaMemcpy(d_A_,  fA.data(), fA.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_MPC_CHECK(cudaMemcpy(d_B_,  fB.data(), fB.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_MPC_CHECK(cudaMemcpy(d_Et_, fE.data(), fE.size() * sizeof(float), cudaMemcpyHostToDevice));
 
-        for (int r = 0; r < NU; ++r) {
-            for (int c = 0; c < NX_BAR; ++c) {
-                double s = 0.0;
-                for (int m = 0; m < NU; ++m) s += Si[r * NU + m] * Bb[c * NU + m];
-                float val = (float)(s * (double)h_sv_.RhoVec[c]);
-                if constexpr (Traits::BIG_LAYOUT) fJB[c * NU + r]     = val;
-                else                              fJB[r * NX_BAR + c] = val;
+        const size_t hi_per_b = !stage_q_unscaled_.empty() ? (size_t)N_ : (size_t)2;
+        std::vector<float> fATr_all((size_t)K_ * Traits::SZ_ATR);
+        std::vector<float> fHi_all((size_t)K_ * hi_per_b * Traits::SZ_HI);
+        std::vector<float> fJB_all((size_t)K_ * Traits::SZ_JB);
+
+        for (int br = 0; br < K_; ++br) {
+            const double rscale = (double)branch_configs_[br].rho_scale;
+            std::vector<double> rho_b(NX_BAR);
+            for (int i = 0; i < NX_BAR; ++i) rho_b[i] = (double)h_sv_.RhoVec[i] * rscale;
+
+            std::vector<double> H((size_t)NX_BAR * NX_BAR, 0.0), HT((size_t)NX_BAR * NX_BAR, 0.0);
+            for (int r = 0; r < NX_BAR; ++r) {
+                for (int c = 0; c < NX_BAR; ++c) {
+                    double dot = 0.0;
+                    for (int m = 0; m < NX_BAR; ++m) dot += Ab[m * NX_BAR + r] * rho_b[m] * Ab[m * NX_BAR + c];
+                    H[r * NX_BAR + c]  = dot + ((r == c) ? (double)h_sv_.QDiag[r] + rho_b[r] : 0.0);
+                    HT[r * NX_BAR + c] = (r == c) ? (double)h_sv_.QFinal[r] + rho_b[r] : 0.0;
+                }
+            }
+            std::vector<double> Hi, HiT;
+            host_cholesky_inverse(H,  Hi,  NX_BAR);
+            host_cholesky_inverse(HT, HiT, NX_BAR);
+
+            float* dst_hi = fHi_all.data() + (size_t)br * hi_per_b * Traits::SZ_HI;
+            if (!stage_q_unscaled_.empty()) {
+                std::vector<double> Hk((size_t)NX_BAR * NX_BAR), Hik;
+                for (int k = 0; k < N_; ++k) {
+                    for (int r = 0; r < NX_BAR; ++r) {
+                        const double q = (double)stage_q_unscaled_[(size_t)(k + 1) * NX_BAR + r]
+                                       * (double)E_inv_vec_[r] * (double)E_inv_vec_[r];
+                        for (int c = 0; c < NX_BAR; ++c) {
+                            const double base = (k < N_ - 1)
+                                ? (H[r * NX_BAR + c] - ((r == c) ? (double)h_sv_.QDiag[r] + rho_b[r] : 0.0))
+                                : 0.0;
+                            Hk[r * NX_BAR + c] = base + ((r == c) ? q + rho_b[r] : 0.0);
+                        }
+                    }
+                    host_cholesky_inverse(Hk, Hik, NX_BAR);
+                    for (int m = 0; m < NX_BAR * NX_BAR; ++m) dst_hi[(size_t)k * Traits::SZ_HI + m] = (float)Hik[m];
+                }
+            } else {
+                for (int r = 0; r < NX_BAR; ++r) {
+                    for (int c = 0; c < NX_BAR; ++c) {
+                        dst_hi[r * NX_BAR + c]                      = (float)Hi[r * NX_BAR + c];
+                        dst_hi[(size_t)Traits::SZ_HI + r * NX_BAR + c] = (float)HiT[r * NX_BAR + c];
+                    }
+                }
+            }
+
+            std::vector<double> Sm((size_t)NU * NU, 0.0), Si;
+            for (int r = 0; r < NU; ++r) {
+                for (int c = 0; c < NU; ++c) {
+                    double v = (r == c) ? (double)h_sv_.WduDiag[r] : 0.0;
+                    for (int m = 0; m < NX_BAR; ++m) v += Bb[m * NU + r] * rho_b[m] * Bb[m * NU + c];
+                    Sm[r * NU + c] = v;
+                }
+            }
+            host_cholesky_inverse(Sm, Si, NU);
+
+            float* dst_atr = fATr_all.data() + (size_t)br * Traits::SZ_ATR;
+            float* dst_jb  = fJB_all.data()  + (size_t)br * Traits::SZ_JB;
+            for (int r = 0; r < NX_BAR; ++r) {
+                for (int c = 0; c < NX_BAR; ++c) {
+                    dst_atr[c * NX_BAR + r] = (float)(Ab[r * NX_BAR + c] * rho_b[r]);
+                }
+            }
+            for (int r = 0; r < NU; ++r) {
+                for (int c = 0; c < NX_BAR; ++c) {
+                    double s = 0.0;
+                    for (int m = 0; m < NU; ++m) s += Si[r * NU + m] * Bb[c * NU + m];
+                    float val = (float)(s * rho_b[c]);
+                    if constexpr (Traits::BIG_LAYOUT) dst_jb[c * NU + r]     = val;
+                    else                              dst_jb[r * NX_BAR + c] = val;
+                }
             }
         }
 
-        CUDA_MPC_CHECK(cudaMemcpy(d_A_,   fA.data(),   fA.size()   * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_MPC_CHECK(cudaMemcpy(d_ATr_, fATr.data(), fATr.size() * sizeof(float), cudaMemcpyHostToDevice));
-        if (!fHiStages.empty()) {
-            CUDA_MPC_CHECK(cudaMemcpy(d_Hi_, fHiStages.data(), fHiStages.size() * sizeof(float), cudaMemcpyHostToDevice));
-        } else {
-            CUDA_MPC_CHECK(cudaMemcpy(d_Hi_, fHi.data(), fHi.size() * sizeof(float), cudaMemcpyHostToDevice));
-        }
-        CUDA_MPC_CHECK(cudaMemcpy(d_B_,   fB.data(),   fB.size()   * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_MPC_CHECK(cudaMemcpy(d_Et_,  fE.data(),   fE.size()   * sizeof(float), cudaMemcpyHostToDevice));
-        CUDA_MPC_CHECK(cudaMemcpy(d_JB_,  fJB.data(),  fJB.size()  * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_MPC_CHECK(cudaMemcpy(d_ATr_, fATr_all.data(), fATr_all.size() * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_MPC_CHECK(cudaMemcpy(d_Hi_,  fHi_all.data(),  fHi_all.size()  * sizeof(float), cudaMemcpyHostToDevice));
+        CUDA_MPC_CHECK(cudaMemcpy(d_JB_,  fJB_all.data(),  fJB_all.size()  * sizeof(float), cudaMemcpyHostToDevice));
 
         lti_dt_    = dt;
         lti_valid_ = true;
@@ -1391,6 +1830,7 @@ private:
     int device_  = 0;
     int num_sms_ = 1;
     int N_ = 0;
+    int K_ = 1;
 
     std::vector<ParamNode> param_nodes_; // nodes of sqp_graph_ that take model_params_ / constraint_params_
     ModelParams      model_params_{};
@@ -1400,12 +1840,13 @@ private:
 
     SolverVectors<NX_BAR, NU>  h_sv_{};
     SolverVectors<NX_BAR, NU>* d_sv_ = nullptr;
+    float base_rho_sum_ = 1.0f;
 
     float *d_X_traj_[2]    = {nullptr, nullptr};
-    float *d_admm_bank_[2] = {nullptr, nullptr}; // [V, Z, Theta, Beta, Lambda] contiguous per bank
+    float *d_admm_bank_[2] = {nullptr, nullptr}; // [V, Z, Theta, Beta, Lambda] contiguous per branch per bank
     int    cur_bank_       = 0;
     float *d_Ref_          = nullptr;
-    float *d_Output_       = nullptr, *d_x0u0_ = nullptr;
+    float *d_Output_       = nullptr, *d_Output_best_ = nullptr, *d_x0u0_ = nullptr;
     float *d_A_ = nullptr, *d_B_ = nullptr, *d_Et_ = nullptr;
     float *d_Hi_ = nullptr, *d_ATr_ = nullptr, *d_JB_ = nullptr;
     unsigned *d_exch_X_ = nullptr, *d_exch_ZVL_ = nullptr;
@@ -1417,6 +1858,25 @@ private:
     float *d_W_[2] = {nullptr, nullptr}, *d_S_[2] = {nullptr, nullptr}, *d_cons_ = nullptr;
 
     float *h_Output_ = nullptr, *h_X_traj_ = nullptr, *h_x0u0_ = nullptr;
+
+    // Multi-branch device/host state (only allocated with MULTI)
+    int           *d_branch_starts_     = nullptr; // where each branch starts this solve, see branch_start()
+    float         *d_branch_rho_scales_ = nullptr;
+    int           *d_best_branch_       = nullptr;
+    BranchMetrics *d_branch_metrics_    = nullptr;
+    float         *d_branch_seed_traj_  = nullptr;
+    float         *d_branch_ref_        = nullptr;
+    int           *h_best_branch_       = nullptr;
+    BranchMetrics *h_branch_metrics_    = nullptr;
+    std::vector<BranchConfig>  branch_configs_;
+    BranchSelectorOptions      branch_sel_{};
+    std::vector<BranchStart>   branch_start_;
+    std::vector<int>           branch_starts_uploaded_;
+    std::vector<float>         branch_seed_unscaled_;
+    std::vector<float>         branch_ref_unscaled_;
+    std::vector<bool>          branch_ref_custom_;
+    bool                       branch_ref_active_ = false;
+    std::vector<BranchMetrics> branch_metrics_host_;
 
     std::vector<float> ref_traj_, ref_unscaled_;
     std::vector<float> E_vec_, E_inv_vec_;
@@ -1491,6 +1951,7 @@ private:
     cudaGraph_t     sqp_graph_[2]     = {nullptr, nullptr};
     cudaGraphExec_t sqp_instance_[2]  = {nullptr, nullptr};
     bool            sqp_graphs_created_[2] = {false, false};
+    bool            graphs_for_batch_ = false; // full_graph_ solves a batch (MULTI)
     bool first_solve_   = true;
     bool lti_valid_     = false;
     float lti_dt_       = -1.0f;
@@ -1691,12 +2152,12 @@ private:
 // constraint declares (e.g. duals >= 0), rho = rho_u[0] unless set_slack_rho() says otherwise, and,
 // for LTI models, node 0 keeps them from the previous plan. Constraint parameters are the ones you
 // fill for your model (Constraint::Params). predicted_trajectory_full() also returns the hidden entries.
-template <typename Model, typename Constraint = BoxConstraint<Model>,
+template <typename Model, typename Constraint = BoxConstraint<Model>, bool MULTI = false,
           bool LIFT = (detail::aux_of<Constraint>::value > 0)>
-class MPCSolver : public MPCSolverCore<Model, detail::device_t<Constraint>>,
-                  public detail::SolverFrontend<MPCSolver<Model, Constraint, LIFT>,
+class MPCSolver : public MPCSolverCore<Model, detail::device_t<Constraint>, MULTI>,
+                  public detail::SolverFrontend<MPCSolver<Model, Constraint, MULTI, LIFT>,
                                                 ModelTraits<Model>::NX, ModelTraits<Model>::NU> {
-    using Core  = MPCSolverCore<Model, detail::device_t<Constraint>>;
+    using Core  = MPCSolverCore<Model, detail::device_t<Constraint>, MULTI>;
     using Dev   = detail::device_form<Constraint>;
     using Front = detail::SolverFrontend<MPCSolver, ModelTraits<Model>::NX, ModelTraits<Model>::NU>;
     friend Front;
@@ -1739,6 +2200,8 @@ public:
     // Same as predicted_trajectory() / trajectory() (no hidden entries here), for code written for either solver
     const float* predicted_trajectory_full() { return Core::predicted_trajectory(); }
     TrajectoryView trajectory_full() { return Core::trajectory(); }
+    const float* branch_trajectory_full(int branch) { return Core::branch_trajectory(branch); }
+    const float* all_branch_trajectories_full() { return Core::all_branch_trajectories(); }
 
     // Low-level stage-vector cost and bounds (arrays of NX + NU values, rho given here); its bounds
     // replace the box's until the next set_cost
@@ -1764,9 +2227,9 @@ private:
     void front_stage_cost(const std::vector<float>& q) { Core::set_stage_cost(q); }
 };
 
-template <typename Model, typename Constraint>
-class MPCSolver<Model, Constraint, true>
-    : public detail::SolverFrontend<MPCSolver<Model, Constraint, true>,
+template <typename Model, typename Constraint, bool MULTI>
+class MPCSolver<Model, Constraint, MULTI, true>
+    : public detail::SolverFrontend<MPCSolver<Model, Constraint, MULTI, true>,
                                     ModelTraits<Model>::NX, ModelTraits<Model>::NU> {
     using Front = detail::SolverFrontend<MPCSolver, ModelTraits<Model>::NX, ModelTraits<Model>::NU>;
     friend Front;
@@ -1784,7 +2247,7 @@ public:
     static constexpr int NUM_HIDDEN = detail::aux_of<Constraint>::value;
     using LiftedModel      = WithPassiveInputs<Model, NUM_HIDDEN>;
     using LiftedConstraint = typename detail::rebind_of<detail::device_t<Constraint>, LiftedModel, NX_BAR, NX_BAR>::type;
-    using Core             = MPCSolverCore<LiftedModel, LiftedConstraint>;
+    using Core             = MPCSolverCore<LiftedModel, LiftedConstraint, MULTI>;
     static constexpr int FULL_NX_BAR = Core::NX_BAR;
     static constexpr int FULL_NU     = Core::NU;
 
@@ -1794,7 +2257,7 @@ public:
                   "[cuda_mpc] automatic slack/dual placement requires constraint parameters that do not depend on "
                   "the stage width (rebind width W) and are trivially copyable");
 
-    explicit MPCSolver(int horizon_N) : core_(horizon_N) {
+    explicit MPCSolver(int horizon_N, int num_branches = 1) : core_(horizon_N, num_branches) {
         for (int k = 0; k < NUM_HIDDEN; ++k) detail::aux_bounds_of<Constraint>(k, &aux_lo_[k], &aux_hi_[k]);
         core_.set_options(lift_options(opts_));
     }
@@ -1804,6 +2267,7 @@ public:
 
     void set_constraint_params(const ConstraintParams& p) {
         core_.set_constraint_params(lift_params(p));
+        cons_params_ = p;
         this->template front_box<Constraint>(p);
     }
 
@@ -1861,10 +2325,12 @@ public:
         std::vector<typename LiftedConstraint::Params> lifted(per_node.size());
         for (size_t k = 0; k < per_node.size(); ++k) lifted[k] = lift_params(per_node[k]);
         core_.set_stage_constraint_params(lifted);
+        stage_cons_params_ = per_node;
         this->template front_stage_box<Constraint>(per_node);
     }
     void clear_stage_constraint_params() {
         core_.clear_stage_constraint_params();
+        stage_cons_params_.clear();
         this->front_clear_stage_box();
     }
 
@@ -1876,9 +2342,44 @@ public:
     const std::vector<unsigned>& stage_constraint_mask() const { return this->front_mask_; }
 
     void set_constant_reference(const std::vector<float>& x_ref) { core_.set_constant_reference(x_ref); }
-    // The plan the next solve starts from, as given: row k at node k (node 0 gets x_curr and u_prev)
+    // The plan the next solve starts from, as given: row k at node k (node 0 gets x_curr and u_prev). The hidden
+    // entries get values that fit it (Constraint::aux_guess), so set the constraint parameters first
     void set_initial_trajectory(const std::vector<float>& traj) {
-        core_.set_initial_trajectory(widen_rows(traj, 0.0f, false, "set_initial_trajectory", false));
+        core_.set_initial_trajectory(widen_plan(traj, "set_initial_trajectory"));
+    }
+
+    // ---- Multi-Branch API (forwards to core_ with model-sized arrays) ----
+    int num_branches() const { return core_.num_branches(); }
+    void set_branch_config(int branch, const BranchConfig& cfg) { core_.set_branch_config(branch, cfg); }
+    void set_branch_configs(const std::vector<BranchConfig>& cfgs) { core_.set_branch_configs(cfgs); }
+    void set_branch_selector(const BranchSelectorOptions& sel) { core_.set_branch_selector(sel); }
+    void set_branch_seed_trajectory(int branch, const std::vector<float>& traj) {
+        core_.set_branch_seed_trajectory(branch, widen_plan(traj, "set_branch_seed_trajectory"));
+    }
+    void set_branch_reference_trajectory(int branch, const std::vector<float>& ref) {
+        core_.set_branch_reference_trajectory(branch, widen_rows(ref, 0.0f, false, "set_branch_reference_trajectory", false));
+    }
+    void clear_branch_references() { core_.clear_branch_references(); }
+    const std::vector<BranchMetrics>& branch_metrics() const { return core_.branch_metrics(); }
+
+    std::vector<float> solve_batch(
+        const std::vector<float>& x_batch,
+        const std::vector<float>& u_prev_batch,
+        std::vector<SolveStats>* stats_out = nullptr
+    ) {
+        const int K = core_.num_branches();
+        const int u_stride = ((int)u_prev_batch.size() == K * NU) ? NU
+                           : ((int)u_prev_batch.size() == K * NU_CTRL) ? NU_CTRL : -1;
+        if (u_stride < 0) {
+            throw std::invalid_argument("[cuda_mpc] solve_batch(): u_prev_batch has " + std::to_string(u_prev_batch.size()) +
+                                        " entries, expected K * NU (" + std::to_string(K * NU) + ") or K * NU_CTRL (" +
+                                        std::to_string(K * NU_CTRL) + ")");
+        }
+        std::vector<float> u_wide((size_t)K * FULL_NU, 0.0f);
+        for (int b = 0; b < K; ++b) {
+            for (int c = 0; c < u_stride; ++c) u_wide[(size_t)b * FULL_NU + c] = u_prev_batch[(size_t)b * u_stride + c];
+        }
+        return core_.solve_batch(x_batch, u_wide, stats_out);
     }
 
     void reset() { core_.reset(); }
@@ -1893,20 +2394,38 @@ public:
 
     const SolveStats& last_stats() const { return core_.last_stats(); }
 
-    // Predicted horizon, (N+1) x NX_BAR, unscaled (the hidden entries left out)
+    // Predicted horizon of the winning branch, (N+1) x NX_BAR, unscaled (the hidden entries left out)
     const float* predicted_trajectory() {
-        const float* full = core_.predicted_trajectory();
+        return branch_trajectory(core_.last_stats().best_branch);
+    }
+    // Predicted horizon of branch b (0..K-1), (N+1) x NX_BAR, unscaled (the hidden entries left out)
+    const float* branch_trajectory(int branch) {
+        const float* full = core_.branch_trajectory(branch);
         const int N = core_.horizon();
         traj_.resize((size_t)(N + 1) * NX_BAR);
         for (int k = 0; k <= N; ++k)
             for (int d = 0; d < NX_BAR; ++d) traj_[(size_t)k * NX_BAR + d] = full[(size_t)k * FULL_NX_BAR + d];
         return traj_.data();
     }
+    // All K predicted horizons in one D2H copy, K x (N+1) x NX_BAR, unscaled (hidden entries left out)
+    const float* all_branch_trajectories() {
+        const float* full = core_.all_branch_trajectories();
+        const int K = core_.num_branches();
+        const int N = core_.horizon();
+        const size_t rows = (size_t)K * (N + 1);
+        all_traj_.resize(rows * NX_BAR);
+        for (size_t r = 0; r < rows; ++r)
+            for (int d = 0; d < NX_BAR; ++d) all_traj_[r * NX_BAR + d] = full[r * FULL_NX_BAR + d];
+        return all_traj_.data();
+    }
     // The same with the hidden slack/dual entries, (N+1) x FULL_NX_BAR
     const float* predicted_trajectory_full() { return core_.predicted_trajectory(); }
+    const float* branch_trajectory_full(int branch) { return core_.branch_trajectory(branch); }
+    const float* all_branch_trajectories_full() { return core_.all_branch_trajectories(); }
     // Views of the two: plan(k, i), plan.state(k), plan.input(k), rows(), cols(), to_vector()
     TrajectoryView trajectory() { return TrajectoryView{predicted_trajectory(), core_.horizon() + 1, NX_BAR, NX}; }
     TrajectoryView trajectory_full() { return core_.trajectory(); }
+    TrajectoryView branch_trajectory_view(int branch) { return TrajectoryView{branch_trajectory(branch), core_.horizon() + 1, NX_BAR, NX}; }
 
     int horizon() const { return core_.horizon(); }
 
@@ -1978,6 +2497,17 @@ private:
         return out;
     }
 
+    // widen_rows for a plan, with the constraints' guess of the hidden entries
+    std::vector<float> widen_plan(const std::vector<float>& traj, const char* who) const {
+        std::vector<float> out = widen_rows(traj, 0.0f, false, who, false);
+        if (traj.size() == out.size()) return out;
+        for (int k = 0; k <= core_.horizon(); ++k) {
+            float* const w = out.data() + (size_t)k * FULL_NX_BAR;
+            detail::aux_guess_of<Constraint>(w, stage_cons_params_.empty() ? cons_params_ : stage_cons_params_[k], w + NX_BAR);
+        }
+        return out;
+    }
+
     void apply_cost() {
         const CostArgs& c = cost_;
         // Already full-size arrays are used as given
@@ -2005,11 +2535,19 @@ private:
     Core     core_;
     SolverOptions opts_{};
     CostArgs cost_;
+    ConstraintParams cons_params_{}; // as last set, for widen_plan
+    std::vector<ConstraintParams> stage_cons_params_;
     bool     cost_set_  = false; // a set_cost_and_bounds cost (re-applied by set_slack_rho)
     float    slack_rho_ = 0.0f;
     float    aux_lo_[NUM_HIDDEN] = {};
     float    aux_hi_[NUM_HIDDEN] = {};
     std::vector<float> traj_;
+    std::vector<float> all_traj_;
 };
+
+// K >= 2 solves at once, one per branch: MultiBranchMPCSolver<Model, Constraint> solver(N, K). The same
+// problem, options and calls as MPCSolver, plus the branch functions (docs/multi_branch.md).
+template <typename Model, typename Constraint = BoxConstraint<Model>>
+using MultiBranchMPCSolver = MPCSolver<Model, Constraint, true>;
 
 } // namespace cuda_mpc

@@ -14,11 +14,11 @@
 
 namespace cuda_mpc {
 
-// Single-pass ping-pong warm-start preparation kernel (replaces separate trajectory shift +
-// gather/scatter/copy kernels with one coalesced parallel pass across all SMs, zero barriers).
+// Warm start of one trajectory and its ADMM state, from one ping-pong bank into the other: the work of
+// thread tid out of stride, in one coalesced pass over [traj | V, Z, Theta, Beta, Lambda | W, Phi | S, Mu]
 template <int NX, int NU_FIXED, int NX_BAR, int COPIES, int PAIRS>
-__global__ void prep_step_kernel(
-    int N,
+__device__ __forceinline__ void prep_warm_start(
+    int tid, int stride, int N,
     detail::TrajPrepMode traj_mode,
     detail::AdmmPrepMode admm_mode,
     const float* __restrict__ x0u0,
@@ -27,8 +27,6 @@ __global__ void prep_step_kernel(
     const float* __restrict__ src_W,    float* __restrict__ dst_W,
     const float* __restrict__ src_S,    float* __restrict__ dst_S
 ) {
-    const int tid    = blockIdx.x * blockDim.x + threadIdx.x;
-    const int stride = gridDim.x * blockDim.x;
     const int n_traj = (N + 1) * NX_BAR;
     const int n_st   = N * NX_BAR;
     const int n_admm = 5 * n_st;
@@ -90,11 +88,30 @@ __global__ void prep_step_kernel(
     }
 }
 
+// Single-pass ping-pong warm-start preparation kernel (replaces separate trajectory shift +
+// gather/scatter/copy kernels with one coalesced parallel pass across all SMs, zero barriers).
+template <int NX, int NU_FIXED, int NX_BAR, int COPIES, int PAIRS>
+__global__ void prep_step_kernel(
+    int N,
+    detail::TrajPrepMode traj_mode,
+    detail::AdmmPrepMode admm_mode,
+    const float* __restrict__ x0u0,
+    const float* __restrict__ src_traj, float* __restrict__ dst_traj,
+    const float* __restrict__ src_admm, float* __restrict__ dst_admm,
+    const float* __restrict__ src_W,    float* __restrict__ dst_W,
+    const float* __restrict__ src_S,    float* __restrict__ dst_S
+) {
+    prep_warm_start<NX, NU_FIXED, NX_BAR, COPIES, PAIRS>(
+        blockIdx.x * blockDim.x + threadIdx.x, gridDim.x * blockDim.x, N, traj_mode, admm_mode, x0u0,
+        src_traj, dst_traj, src_admm, dst_admm, src_W, dst_W, src_S, dst_S);
+}
+
 // PerNode = true honours per-node bounds / constraint parameters; false is the uniform default.
 // UseMask = true (with PerNode) skips the constraints that are off at the node (stage_mask).
 // LinMode: All, StaticOnly (trajectory-independent, skips traj load), or DynamicOnly (per-SQP update).
+// MultiBranch = true linearizes at the plan of branch blockIdx.y.
 template <typename Model, typename Constraint, bool PerNode = false, bool UseMask = false,
-          detail::LinearizeMode LinMode = detail::LinearizeMode::All>
+          detail::LinearizeMode LinMode = detail::LinearizeMode::All, bool MultiBranch = false>
 __global__ void cons_data_kernel(
     int N,
     const float* __restrict__ traj,
@@ -105,12 +122,19 @@ __global__ void cons_data_kernel(
     const unsigned* __restrict__ stage_mask = nullptr,                  // optional, entry k for node k
     const int* __restrict__ d_sqp_done = nullptr
 ) {
-    if (d_sqp_done && *d_sqp_done) return;
+    const int branch = MultiBranch ? (int)blockIdx.y : 0;
+    if (d_sqp_done && d_sqp_done[branch]) return;
 
     constexpr int  NX_BAR     = ModelTraits<Model>::NX_BAR;
     constexpr bool NEEDS_PREV = detail::needs_prev_traj_of<Constraint>::value;
     const int k = blockIdx.x * blockDim.x + threadIdx.x;
     if (k >= N) return;
+
+    if constexpr (MultiBranch) {
+        traj += (size_t)branch * (N + 1) * NX_BAR;
+        sv   += branch;
+        cons += (size_t)branch * N * Constraint::DATA_SIZE;
+    }
 
     float xb[NX_BAR];
     float xp[NEEDS_PREV ? NX_BAR : 1];
@@ -167,7 +191,7 @@ struct ConsWarpLayout {
 // and runs Gram assembly + Cholesky inverse (NonlinearEqualitySet) and row packing (NonlinearInequalitySet)
 // in 32-lane parallel across each warp.
 template <typename Model, typename Constraint, bool PerNode = false, bool UseMask = false,
-          detail::LinearizeMode LinMode = detail::LinearizeMode::All>
+          detail::LinearizeMode LinMode = detail::LinearizeMode::All, bool MultiBranch = false>
 __global__ void __launch_bounds__(32 * ConsWarpLayout<Model, Constraint>::WPB_MAX) cons_data_kernel_warp(
     int N,
     const float* __restrict__ traj,
@@ -178,7 +202,8 @@ __global__ void __launch_bounds__(32 * ConsWarpLayout<Model, Constraint>::WPB_MA
     const unsigned* __restrict__ stage_mask = nullptr,
     const int* __restrict__ d_sqp_done = nullptr
 ) {
-    if (d_sqp_done && *d_sqp_done) return;
+    const int branch = MultiBranch ? (int)blockIdx.y : 0;
+    if (d_sqp_done && d_sqp_done[branch]) return;
 
     using Layout = ConsWarpLayout<Model, Constraint>;
     constexpr int  NX_BAR     = ModelTraits<Model>::NX_BAR;
@@ -188,6 +213,12 @@ __global__ void __launch_bounds__(32 * ConsWarpLayout<Model, Constraint>::WPB_MA
     const int wpb  = blockDim.x >> 5;
     const int k    = blockIdx.x * wpb + warp;
     if (k >= N) return;
+
+    if constexpr (MultiBranch) {
+        traj += (size_t)branch * (N + 1) * NX_BAR;
+        sv   += branch;
+        cons += (size_t)branch * N * Constraint::DATA_SIZE;
+    }
 
     extern __shared__ __align__(16) unsigned char cw_raw[];
     float* const xb      = (float*)(cw_raw + warp * Layout::BYTES);

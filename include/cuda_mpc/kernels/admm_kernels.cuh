@@ -159,6 +159,38 @@ constexpr size_t admm_shared_mem_bytes(int N_L, bool cache_mats, bool per_node =
     return (base_floats + mat_floats) * sizeof(float);
 }
 
+// ---- Early end of a multi-branch solve (grace: the SqpGrace entries of d_sqp_done) ----
+namespace detail {
+// At a convergence check after `iters` ADMM iterations, `stop` telling whether the branch ends here by itself: true if
+// the incumbent took no more iterations than that. The incumbent itself publishes that it goes on.
+__device__ __forceinline__ bool sqp_grace_stop(int* grace, int branch, int sqp_idx, int iters, bool stop) {
+    const int incumbent = grace[SqpGrace::INCUMBENT];
+    if (incumbent < 0 || grace[SqpGrace::WINDOW] != 0) return false;
+    unsigned* const progress = reinterpret_cast<unsigned*>(grace + SqpGrace::PROGRESS);
+    const unsigned  here     = (unsigned)SqpGrace::progress(sqp_idx, iters);
+    if (branch == incumbent) {
+        if (!stop) st_relaxed_u32(progress, here);
+        return false;
+    }
+    if (stop) return false;
+    unsigned at;
+    do { at = ld_relaxed_u32(progress); } while (at < here); // all blocks of the launch run at once, so this ends
+    __threadfence();
+    return at == (unsigned)SqpGrace::progress(sqp_idx + 1, 0) && (int)ld_relaxed_u32(reinterpret_cast<unsigned*>(grace + SqpGrace::STOP_ITER)) <= iters;
+}
+
+// At the end of a branch's SQP iteration: the incumbent publishes its ADMM iterations, and opens the window once it has
+// converged
+__device__ __forceinline__ void sqp_grace_finish(int* grace, int branch, int sqp_idx, int iters, bool converged, bool finite) {
+    if (branch != grace[SqpGrace::INCUMBENT]) return;
+    if (converged) grace[SqpGrace::DEADLINE] = sqp_idx + grace[SqpGrace::WINDOW];
+    st_relaxed_u32(reinterpret_cast<unsigned*>(grace + SqpGrace::STOP_ITER), (unsigned)(finite ? iters : SqpGrace::NONE));
+    __threadfence();
+    st_relaxed_u32(reinterpret_cast<unsigned*>(grace + SqpGrace::PROGRESS),
+                   (unsigned)SqpGrace::progress(sqp_idx + 1, 0));
+}
+} // namespace detail
+
 // ============================================
 //      UNIFIED COOPERATIVE MULTI-BLOCK ADMM KERNEL
 // ============================================
@@ -180,7 +212,8 @@ __device__ __forceinline__ bool copy_used(int j, int i, unsigned mk, const float
     return copy_on<C, UseMask>(j, mk) && (!MASKED || in_copy_at<C>(j, i, data));
 }
 
-template <bool CacheMats, typename Model, typename Constraint, bool PerNode = false, bool UseMask = false, int MaxTpb = 1024>
+template <bool CacheMats, typename Model, typename Constraint, bool PerNode = false, bool UseMask = false,
+          int MaxTpb = 1024, bool MultiBranch = false>
 __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
     int N,
     int iterations,
@@ -217,11 +250,24 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
     // nullptr: all on. Read only by the UseMask kernel.
     const unsigned* __restrict__ stage_mask,
     // Optional GPU-side SQP early exit: when sqp_tol > 0 and d_sqp_done != nullptr, sqp_idx > 0
-    // skips immediately if *d_sqp_done is set; otherwise block 0 updates *d_sqp_done on exit.
+    // skips immediately if d_sqp_done[branch] is set (or past the deadline of detail::SqpGrace);
+    // otherwise block 0 updates it on exit.
     float sqp_tol,
-    int* __restrict__ d_sqp_done
+    int* __restrict__ d_sqp_done,
+    // MultiBranch: offset between the branches' references (0: they share one)
+    int ref_stride = 0
 ) {
-    if (sqp_idx > 0 && d_sqp_done && *d_sqp_done) return;
+    // MultiBranch: the grid has one row of blocks per branch, each solving its branch on its own copy of every buffer.
+    // The pointer arguments stay as they are and accesses add the branch offset (0 otherwise), so no extra pointer is
+    // live across the ADMM loop.
+    const int branch = MultiBranch ? (int)blockIdx.y : 0;
+    if (sqp_idx > 0 && d_sqp_done) {
+        if (d_sqp_done[branch]) return;
+        if (MultiBranch && sqp_idx > d_sqp_done[gridDim.y + detail::SqpGrace::DEADLINE]) {
+            if (blockIdx.x == 0 && threadIdx.x == 0) d_sqp_done[branch] = 1;
+            return;
+        }
+    }
 
     using Traits = ModelTraits<Model>;
     constexpr int NX       = Traits::NX;
@@ -243,6 +289,16 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
     constexpr bool CONS_UNIFORM = !detail::traj_dependent_of<Constraint>::value;
     constexpr bool CACHE_CONS   = CacheMats && CONS_SHARED;
     static_assert(!UseMask || PerNode, "fused_admm_kernel: UseMask requires the PerNode variant");
+
+    const auto* __restrict__ sv_b = sv + branch;
+    // Where a branch's stage data is: A, B and E do not depend on rho, so LTI models share one copy; ATr and JB do
+    const auto lin_slot = [&](int k) { return Traits::IS_LTI ? 0 : branch * N + k; };
+    const auto rho_slot = [&](int k) { return Traits::IS_LTI ? branch : branch * N + k; };
+    // H^-1 of an LTI model: a shared stage / terminal pair, or one per stage with per-node cost weights
+    const auto hi_slot  = [&](int k) {
+        if (Traits::IS_LTI && !(PerNode && sv_b->StageQ)) return 2 * branch + ((k == N - 1) ? 1 : 0);
+        return branch * N + k;
+    };
 
     // Redundant register-held du avoids a __syncthreads() barrier on small cached models
     // (row-major JB only: BIG_LAYOUT stores JB transposed and its B*du reads s_DU)
@@ -302,9 +358,7 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
             int m_idx = idx % SZ_HI;
             int kg = block_idx * N_L + k_idx;
             if (kg < N) {
-                // LTI: shared stage/terminal factor, or one per stage with per-node cost weights
-                int hi_slot = (Traits::IS_LTI && !(PerNode && sv->StageQ)) ? ((kg == N - 1) ? 1 : 0) : kg;
-                s_Hi[idx] = global_Hi[(size_t)hi_slot * SZ_HI + m_idx];
+                s_Hi[idx] = global_Hi[(size_t)hi_slot(kg) * SZ_HI + m_idx];
             }
         }
         for (int idx = tid; idx < N_L * SZ_JB; idx += blockDim.x) {
@@ -312,21 +366,21 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
             int m_idx = idx % SZ_JB;
             int kg = block_idx * N_L + k_idx;
             if (kg < N) {
-                int jb_slot = Traits::IS_LTI ? 0 : kg;
-                s_JB[idx] = global_JB[(size_t)jb_slot * SZ_JB + m_idx];
+                s_JB[idx] = global_JB[(size_t)rho_slot(kg) * SZ_JB + m_idx];
             }
         }
         if constexpr (CACHE_CONS) {
+            const size_t cons_b_off = (size_t)branch * N * Constraint::DATA_SIZE;
             if constexpr (CONS_UNIFORM && !PerNode) {
                 for (int idx = tid; idx < Constraint::DATA_SIZE; idx += blockDim.x) {
-                    s_Cons[idx] = global_cons[idx];
+                    s_Cons[idx] = global_cons[cons_b_off + idx];
                 }
             } else {
                 for (int idx = tid; idx < N_L * Constraint::DATA_SIZE; idx += blockDim.x) {
                     int k_idx = idx / Constraint::DATA_SIZE;
                     int m_idx = idx % Constraint::DATA_SIZE;
                     int kg = block_idx * N_L + k_idx;
-                    if (kg < N) s_Cons[idx] = global_cons[(size_t)kg * Constraint::DATA_SIZE + m_idx];
+                    if (kg < N) s_Cons[idx] = global_cons[cons_b_off + (size_t)kg * Constraint::DATA_SIZE + m_idx];
                 }
             }
         }
@@ -334,17 +388,21 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
 
     // Preload per-stage ADMM variables and boundary halos
     if (active) {
-        s_V[curr_local_idx]      = global_V[curr_global_idx];
-        s_Z[curr_local_idx]      = global_Z[curr_global_idx];
-        s_Theta[curr_local_idx]  = global_Theta[curr_global_idx];
-        s_Beta[curr_local_idx]   = global_Beta[curr_global_idx];
-        s_Lambda[curr_local_idx] = global_Lambda[curr_global_idx];
+        const size_t admm_b = (size_t)branch * 5 * GW;
+        const size_t traj_b = (size_t)branch * (N + 1) * NX_BAR;
+        const size_t ref_b  = (size_t)branch * ref_stride;
+        s_V[curr_local_idx]      = global_V[admm_b + curr_global_idx];
+        s_Z[curr_local_idx]      = global_Z[admm_b + curr_global_idx];
+        s_Theta[curr_local_idx]  = global_Theta[admm_b + curr_global_idx];
+        s_Beta[curr_local_idx]   = global_Beta[admm_b + curr_global_idx];
+        s_Lambda[curr_local_idx] = global_Lambda[admm_b + curr_global_idx];
 
         if constexpr (COPIES > 0) {
+            const size_t w_b = (size_t)branch * 2 * COPIES * GW;
             #pragma unroll
             for (int j = 0; j < COPIES; ++j) {
-                s_W[j * CW + curr_local_idx]   = global_W[j * GW + curr_global_idx];
-                s_Phi[j * CW + curr_local_idx] = global_W[(COPIES + j) * GW + curr_global_idx];
+                s_W[j * CW + curr_local_idx]   = global_W[w_b + j * GW + curr_global_idx];
+                s_Phi[j * CW + curr_local_idx] = global_W[w_b + (COPIES + j) * GW + curr_global_idx];
                 if constexpr (UseMask) {
                     // A copy that is off here restarts cold if it is switched on again later
                     if (!copy_on<Constraint, UseMask>(j, mk)) s_Phi[j * CW + curr_local_idx] = 0.0f;
@@ -352,36 +410,39 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
             }
             if constexpr (PAIRS > 0) {
                 if (i < PAIRS) {
-                    s_S[k_local * PAIRS + i]  = global_S[k_global * PAIRS + i];
-                    s_Mu[k_local * PAIRS + i] = global_S[(N + k_global) * PAIRS + i];
+                    const size_t s_b = (size_t)branch * 2 * N * PAIRS;
+                    s_S[k_local * PAIRS + i]  = global_S[s_b + k_global * PAIRS + i];
+                    s_Mu[k_local * PAIRS + i] = global_S[s_b + (N + k_global) * PAIRS + i];
                 }
             }
         }
 
-        float q_val         = PerNode ? stage_cost_weights(sv, k_global, N)[i]
-                                      : ((k_global == N - 1) ? sv->QFinal[i] : sv->QDiag[i]);
-        s_Q[curr_local_idx] = q_val * global_target_traj[next_global_idx];
-        s_X[curr_local_idx] = global_x_full[curr_global_idx];
+        float q_val         = PerNode ? stage_cost_weights(sv_b, k_global, N)[i]
+                                      : ((k_global == N - 1) ? sv_b->QFinal[i] : sv_b->QDiag[i]);
+        s_Q[curr_local_idx] = q_val * global_target_traj[ref_b + next_global_idx];
+        s_X[curr_local_idx] = global_x_full[traj_b + curr_global_idx];
 
         if (is_right_boundary) {
-            s_X[next_local_idx] = global_x_full[next_global_idx];
+            s_X[next_local_idx] = global_x_full[traj_b + next_global_idx];
             if (k_global < N - 1) {
-                s_V[next_local_idx]      = global_V[next_global_idx];
-                s_Z[next_local_idx]      = global_Z[next_global_idx];
-                s_Lambda[next_local_idx] = global_Lambda[next_global_idx];
+                s_V[next_local_idx]      = global_V[admm_b + next_global_idx];
+                s_Z[next_local_idx]      = global_Z[admm_b + next_global_idx];
+                s_Lambda[next_local_idx] = global_Lambda[admm_b + next_global_idx];
             }
         }
     }
     __syncthreads();
 
-    const int mat_k = Traits::IS_LTI ? 0 : k_global;
+    const int mat_k = lin_slot(k_global);
     const float* A_ptr    = active ? (global_A  + (size_t)mat_k * SZ_A) : nullptr;
     const float* B_ptr    = active ? (global_B  + (size_t)mat_k * SZ_B) : nullptr;
     const float* Et_ptr   = active ? (global_Et + (size_t)mat_k * SZ_E) : nullptr;
     const float* cons_ptr = (COPIES > 0 && active)
         ? (CACHE_CONS
             ? ((CONS_UNIFORM && !PerNode) ? s_Cons : (s_Cons + (size_t)k_local * Constraint::DATA_SIZE))
-            : ((CONS_UNIFORM && !PerNode) ? global_cons : (global_cons + (size_t)k_global * Constraint::DATA_SIZE)))
+            : ((CONS_UNIFORM && !PerNode)
+                ? (global_cons + (size_t)branch * N * Constraint::DATA_SIZE)
+                : (global_cons + ((size_t)branch * N + k_global) * Constraint::DATA_SIZE)))
         : nullptr;
     // Constraint parameters of this stage's node k_global + 1 (the shared cp unless PerNode and set)
     const typename Constraint::Params& cpk = (PerNode && stage_cp && active) ? stage_cp[k_global + 1] : cp;
@@ -437,9 +498,9 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
                 const float zc = s_Z[curr_local_idx];
                 for_each_copy([&](int j) {
                     if constexpr (PerNode) {
-                        s_W[j * CW + curr_local_idx] = project_elem_at<Constraint>(j, i, k_global + 1, zc + s_Phi[j * CW + curr_local_idx], sv, cpk);
+                        s_W[j * CW + curr_local_idx] = project_elem_at<Constraint>(j, i, k_global + 1, zc + s_Phi[j * CW + curr_local_idx], sv_b, cpk);
                     } else {
-                        s_W[j * CW + curr_local_idx] = Constraint::project_elem(j, i, zc + s_Phi[j * CW + curr_local_idx], sv, cp);
+                        s_W[j * CW + curr_local_idx] = Constraint::project_elem(j, i, zc + s_Phi[j * CW + curr_local_idx], sv_b, cp);
                     }
                 });
             }
@@ -447,7 +508,7 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
 
         // Double-buffered block-indexed mailboxes: GPU-scope relaxed PTX (LDG/STG.E.STRONG.GPU,
         // coherent L2 bypass without L1 flush or system-scope PCIe traffic).
-        const int buf_stride = (iter & 1) * gridDim.x * NX_BAR;
+        const int buf_stride = (2 * branch + (iter & 1)) * (int)gridDim.x * NX_BAR;
         unsigned* const e_X   = exch_X   + buf_stride;
         unsigned* const e_ZVL = exch_ZVL + 3 * buf_stride;
 
@@ -475,8 +536,9 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
         } else {
             if (active && i < NU) {
                 float acc = 0.0f;
+                const int jb_k = rho_slot(k_global);
                 if constexpr (Traits::BLOCK_DIAGONAL_DUALS) {
-                    const float* jb_stage = CacheMats ? (s_JB + k_local * SZ_JB) : (global_JB + (size_t)mat_k * SZ_JB);
+                    const float* jb_stage = CacheMats ? (s_JB + k_local * SZ_JB) : (global_JB + (size_t)jb_k * SZ_JB);
                     if (i < NU_CTRL) {
                         const float* jb_row = jb_stage + i * NX_PHYS;
                         for (int j = 0; j < NX_PHYS; ++j) {
@@ -488,14 +550,14 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
                               (s_V[k_local * NX_BAR + col] - s_Beta[k_local * NX_BAR + col]);
                     }
                 } else if constexpr (Traits::BIG_LAYOUT) {
-                    const float* jb = (CacheMats ? (s_JB + k_local * SZ_JB) : (global_JB + (size_t)mat_k * SZ_JB)) + i; // transposed [j][r]
+                    const float* jb = (CacheMats ? (s_JB + k_local * SZ_JB) : (global_JB + (size_t)jb_k * SZ_JB)) + i; // transposed [j][r]
                     for (int j = 0; j < NX_BAR; ++j) {
                         acc += jb[j * NU] * (s_V[k_local * NX_BAR + j] - s_Beta[k_local * NX_BAR + j]);
                     }
                 } else {
                     const float* jb = CacheMats
                         ? (s_JB + k_local * SZ_JB + i * NX_BAR)
-                        : (global_JB + (size_t)mat_k * SZ_JB + i * NX_BAR);
+                        : (global_JB + (size_t)jb_k * SZ_JB + i * NX_BAR);
                     for (int j = 0; j < NX_BAR; ++j) {
                         acc += jb[j] * (s_V[k_local * NX_BAR + j] - s_Beta[k_local * NX_BAR + j]);
                     }
@@ -525,23 +587,24 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
                 for (int j = 0; j < NU; ++j) bu_val += B_ptr[i * NU + j] * s_DU[k_local * NU + j];
             }
 
-            val = s_Q[curr_local_idx] + sv->RhoVec[i] * (s_Z[curr_local_idx] - s_Theta[curr_local_idx]);
+            val = s_Q[curr_local_idx] + sv_b->RhoVec[i] * (s_Z[curr_local_idx] - s_Theta[curr_local_idx]);
             if (k_global < N - 1) {
                 const int next_base = (k_local + 1) * NX_BAR;
-                const int next_k    = Traits::IS_LTI ? 0 : (k_global + 1);
+                const int next_k    = lin_slot(k_global + 1);
+                const int atr_next  = rho_slot(k_global + 1);
                 if constexpr (Traits::BLOCK_DIAGONAL_DUALS) {
                     if (i >= NX_PHYS) {
-                        val += sv->RhoVec[i] * (s_Z[next_base + i] - s_V[next_base + i] + s_Lambda[next_base + i]);
+                        val += sv_b->RhoVec[i] * (s_Z[next_base + i] - s_V[next_base + i] + s_Lambda[next_base + i]);
                     } else {
                         float diff_accum = 0.0f;
                         const float* Et_next  = global_Et  + (size_t)next_k * SZ_E;
-                        const float* ATr_next = global_ATr + (size_t)next_k * SZ_ATR;
+                        const float* ATr_next = global_ATr + (size_t)atr_next * SZ_ATR;
                         for (int j = 0; j < NX; ++j) {
                             float diff = s_Z[next_base + j] - s_V[next_base + j] - Et_next[j] + s_Lambda[next_base + j];
                             diff_accum += ATr_next[i * NX + j] * diff;
                         }
                         if (i >= NX) {
-                            diff_accum += sv->RhoVec[i] * (s_Z[next_base + i] - s_V[next_base + i] + s_Lambda[next_base + i]);
+                            diff_accum += sv_b->RhoVec[i] * (s_Z[next_base + i] - s_V[next_base + i] + s_Lambda[next_base + i]);
                         }
                         val += diff_accum;
                     }
@@ -552,10 +615,10 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
                         const float* A_next = global_A + (size_t)next_k * SZ_A;
                         for (int j = 0; j < NX_BAR; ++j) {
                             float diff = s_Z[next_base + j] - s_V[next_base + j] - Et_next[j] + s_Lambda[next_base + j];
-                            diff_accum += A_next[j * NX_BAR + i] * sv->RhoVec[j] * diff;
+                            diff_accum += A_next[j * NX_BAR + i] * sv_b->RhoVec[j] * diff;
                         }
                     } else {
-                        const float* ATr_next = global_ATr + (size_t)next_k * SZ_ATR;
+                        const float* ATr_next = global_ATr + (size_t)atr_next * SZ_ATR;
                         for (int j = 0; j < NX_BAR; ++j) {
                             float diff = s_Z[next_base + j] - s_V[next_base + j] - Et_next[j] + s_Lambda[next_base + j];
                             diff_accum += ATr_next[i * NX_BAR + j] * diff;
@@ -601,12 +664,14 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
                             float* const w_kl = s_W + c_idx * CW + kl * NX_BAR;
                             const float* cptr_kl = CACHE_CONS
                                 ? ((CONS_UNIFORM && !PerNode) ? s_Cons : (s_Cons + (size_t)kl * Constraint::DATA_SIZE))
-                                : ((CONS_UNIFORM && !PerNode) ? global_cons : (global_cons + (size_t)kg * Constraint::DATA_SIZE));
+                                : ((CONS_UNIFORM && !PerNode)
+                                    ? (global_cons + (size_t)branch * N * Constraint::DATA_SIZE)
+                                    : (global_cons + ((size_t)branch * N + kg) * Constraint::DATA_SIZE));
                             const typename Constraint::Params& cpk_kl = (PerNode && stage_cp) ? stage_cp[kg + 1] : cp;
                             if constexpr (WARP_PROJ) {
-                                Constraint::project_stage_warp(c_idx, w_kl, cptr_kl, sv, cpk_kl, sw.sub_lane, sw.G, sw.mask);
+                                Constraint::project_stage_warp(c_idx, w_kl, cptr_kl, sv_b, cpk_kl, sw.sub_lane, sw.G, sw.mask);
                             } else {
-                                Constraint::project_stage(c_idx, w_kl, cptr_kl, sv, cpk_kl);
+                                Constraint::project_stage(c_idx, w_kl, cptr_kl, sv_b, cpk_kl);
                             }
                         }
                     }
@@ -626,7 +691,7 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
                             float r = d - sS[p];
                             sM[p] += r;
                             // Pair penalty weight rho_P = RhoVec[a], relative to this thread's RhoVec[i]
-                            pair_res += (sv->RhoVec[a] == sv->RhoVec[i]) ? r * r : (sv->RhoVec[a] / sv->RhoVec[i]) * r * r;
+                            pair_res += (sv_b->RhoVec[a] == sv_b->RhoVec[i]) ? r * r : (sv_b->RhoVec[a] / sv_b->RhoVec[i]) * r * r;
                         }
                         sp[p] = d + sM[p];
                     }
@@ -659,9 +724,7 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
         float x_res = 0.0f;
         if (active) {
             const int next_l_base = (k_local + 1) * NX_BAR;
-            // LTI: shared stage/terminal factor, or one per stage with per-node cost weights
-            const int hi_slot     = (Traits::IS_LTI && !(PerNode && sv->StageQ)) ? ((k_global == N - 1) ? 1 : 0) : k_global;
-            const float* hi_stage = CacheMats ? (s_Hi + k_local * SZ_HI) : (global_Hi + (size_t)hi_slot * SZ_HI);
+            const float* hi_stage = CacheMats ? (s_Hi + k_local * SZ_HI) : (global_Hi + (size_t)hi_slot(k_global) * SZ_HI);
 
             if constexpr (Traits::BLOCK_DIAGONAL_DUALS) {
                 if (i < NX_PHYS) {
@@ -710,9 +773,9 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
                     et = 0.0f;
                 }
             } else if constexpr (Traits::BIG_LAYOUT) {
-                const float* atr = global_ATr + (size_t)mat_k * SZ_ATR;
+                const float* atr = global_ATr + (size_t)rho_slot(k_global) * SZ_ATR;
                 for (int j = 0; j < NX_BAR; ++j) ax_val += atr[j * NX_BAR + i] * s_X[curr_l_base + j];
-                ax_val /= sv->RhoVec[i];
+                ax_val /= sv_b->RhoVec[i];
                 et = Et_ptr[i];
             } else {
                 for (int j = 0; j < NX_BAR; ++j) ax_val += A_ptr[i * NX_BAR + j] * s_X[curr_l_base + j];
@@ -729,8 +792,8 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
 
             if constexpr (COPIES == 0) {
                 z_val = (2.0f * term + gamma) * 0.33333333f;
-                if constexpr (PerNode) z_val = clamp_to_bounds(sv, k_global + 1, i, z_val);
-                else                   z_val = fmaxf(sv->XMin[i], fminf(sv->XMax[i], z_val));
+                if constexpr (PerNode) z_val = clamp_to_bounds(sv_b, k_global + 1, i, z_val);
+                else                   z_val = fmaxf(sv_b->XMin[i], fminf(sv_b->XMax[i], z_val));
             } else {
                 const float cz = 3.0f + 2.0f * (float)my_cons_count;
                 float rhs = 2.0f * term + gamma;
@@ -834,8 +897,8 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
                 dual_sq   += (float)my_cons_count * d_z * d_z;
             }
 
-            my_prim_val = sv->RhoVec[i] * primal_sq;
-            my_dual_val = sv->RhoVec[i] * dual_sq;
+            my_prim_val = sv_b->RhoVec[i] * primal_sq;
+            my_dual_val = sv_b->RhoVec[i] * dual_sq;
         }
 
         // Backward halo exchange: poll Z, V, Lambda from right
@@ -866,14 +929,15 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
         if (do_check) {
             const int p = (iter == 0) ? 0 : (((iter + 5) / 5) & 1);
             float total_c = detail::block_reduce_sum(my_prim_val + my_dual_val, s_warp_sums);
+            const size_t res_b = (size_t)branch * 5 * gridDim.x;
 
             if (block_idx == 0 && (tid >> 5) == 0) {
-                unsigned* const chk_c = reinterpret_cast<unsigned*>(d_block_residuals) + p * gridDim.x;
+                unsigned* const chk_c = reinterpret_cast<unsigned*>(d_block_residuals) + res_b + p * gridDim.x;
                 total_c = detail::gather_sentinel_slots(chk_c, gridDim.x, total_c);
             }
             if (block_idx == 0 && tid == 0) {
                 const bool nf = !detail::is_finite_bits(total_c);
-                global_Output[2 * NU + 1] = nf ? __int_as_float(0x7fc00000) : total_c;
+                global_Output[(size_t)branch * Traits::OUT_TOTAL + 2 * NU + 1] = nf ? __int_as_float(0x7fc00000) : total_c;
                 bool conv = false;
                 if (!nf) {
                     if (iter == 0) {
@@ -883,15 +947,18 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
                         conv = (total_c <= exit_tol + rel_tol * s_c_init);
                     }
                 }
-                const bool stop = nf || is_last || conv;
+                bool stop = nf || is_last || conv;
+                if constexpr (MultiBranch) {
+                    if (d_sqp_done) stop |= detail::sqp_grace_stop(d_sqp_done + gridDim.y, branch, sqp_idx, iter + 1, stop);
+                }
                 s_conv_flag = nf ? 2 : (conv ? 1 : 0);
-                unsigned* const chk_dec = reinterpret_cast<unsigned*>(d_converged);
+                unsigned* const chk_dec = reinterpret_cast<unsigned*>(d_converged + branch);
                 const unsigned token = ((unsigned)(iter + 1) << 1) | (stop ? 1u : 0u);
                 detail::st_relaxed_u32(chk_dec, token);
                 s_stop = stop ? 1 : 0;
             } else if (tid == 0) {
-                unsigned* const chk_c   = reinterpret_cast<unsigned*>(d_block_residuals) + p * gridDim.x;
-                unsigned* const chk_dec = reinterpret_cast<unsigned*>(d_converged);
+                unsigned* const chk_c   = reinterpret_cast<unsigned*>(d_block_residuals) + res_b + p * gridDim.x;
+                unsigned* const chk_dec = reinterpret_cast<unsigned*>(d_converged + branch);
                 detail::st_relaxed_u32(chk_c + block_idx, detail::encode_residual(total_c));
                 unsigned dec;
                 do { dec = detail::ld_relaxed_u32(chk_dec); } while ((dec >> 1) != (unsigned)(iter + 1));
@@ -906,25 +973,27 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
             float total_p = detail::block_reduce_sum(my_prim_val, s_warp_sums);
             __syncthreads();
             float total_d = detail::block_reduce_sum(my_dual_val, s_warp_sums);
+            const size_t res_b = (size_t)branch * 5 * gridDim.x;
 
             if (block_idx == 0 && (tid >> 5) == 0) {
-                unsigned* const fin_p = reinterpret_cast<unsigned*>(d_block_residuals) + 2 * gridDim.x;
+                unsigned* const fin_p = reinterpret_cast<unsigned*>(d_block_residuals) + res_b + 2 * gridDim.x;
                 unsigned* const fin_d = fin_p + gridDim.x;
                 total_p = detail::gather_sentinel_slots(fin_p, gridDim.x, total_p);
                 total_d = detail::gather_sentinel_slots(fin_d, gridDim.x, total_d);
             }
             if (block_idx == 0 && tid == 0) {
-                global_Output[2 * NU] = (float)(iter + 1);
+                float* const out_b = global_Output + (size_t)branch * Traits::OUT_TOTAL;
+                out_b[2 * NU] = (float)(iter + 1);
                 if (!check_conv) {
                     const float tot = total_p + total_d;
-                    global_Output[2 * NU + 1] = tot;
+                    out_b[2 * NU + 1] = tot;
                     s_conv_flag = detail::is_finite_bits(tot) ? 1 : 2;
                 }
-                global_Output[2 * NU + 2] = total_p;
-                global_Output[2 * NU + 3] = total_d;
-                detail::st_relaxed_u32(reinterpret_cast<unsigned*>(d_converged), 0u);
+                out_b[2 * NU + 2] = total_p;
+                out_b[2 * NU + 3] = total_d;
+                detail::st_relaxed_u32(reinterpret_cast<unsigned*>(d_converged + branch), 0u);
             } else if (tid == 0) {
-                unsigned* const fin_p = reinterpret_cast<unsigned*>(d_block_residuals) + 2 * gridDim.x;
+                unsigned* const fin_p = reinterpret_cast<unsigned*>(d_block_residuals) + res_b + 2 * gridDim.x;
                 unsigned* const fin_d = fin_p + gridDim.x;
                 detail::st_relaxed_u32(fin_p + block_idx, detail::encode_residual(total_p));
                 detail::st_relaxed_u32(fin_d + block_idx, detail::encode_residual(total_d));
@@ -933,14 +1002,16 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
         }
     }
 
+    float* const out_b = global_Output + (size_t)branch * Traits::OUT_TOTAL;
     if (iterations == 0 && block_idx == 0 && tid == 0) {
         #pragma unroll
-        for (int j = 0; j < 4; ++j) global_Output[2 * NU + j] = 0.0f;
+        for (int j = 0; j < 4; ++j) out_b[2 * NU + j] = 0.0f;
     }
 
     // Store consensus variables and finalize deferred pair dual update
     if constexpr (COPIES > 0 && PAIRS > 0) {
         if (active && i == NX_BAR - 1) {
+            const size_t s_b = (size_t)branch * 2 * N * PAIRS;
             float* sS = s_S  + k_local * PAIRS;
             float* sM = s_Mu + k_local * PAIRS;
             #pragma unroll
@@ -950,33 +1021,36 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
                 if (iterations > 0 && pair_on<Constraint, UseMask>(p, mk)) {
                     sM[p] += (s_Z[k_local * NX_BAR + a] - s_Z[k_local * NX_BAR + b]) - sS[p];
                 }
-                global_S[k_global * PAIRS + p]       = sS[p];
-                global_S[(N + k_global) * PAIRS + p] = sM[p];
+                global_S[s_b + k_global * PAIRS + p]       = sS[p];
+                global_S[s_b + (N + k_global) * PAIRS + p] = sM[p];
             }
         }
     }
 
     float my_step = 0.0f;
     if (active) {
+        const size_t admm_b = (size_t)branch * 5 * GW;
+        const size_t traj_b = (size_t)branch * (N + 1) * NX_BAR;
         if constexpr (COPIES > 0) {
+            const size_t w_b = (size_t)branch * 2 * COPIES * GW;
             #pragma unroll
             for (int j = 0; j < COPIES; ++j) {
-                global_W[j * GW + curr_global_idx]             = s_W[j * CW + curr_local_idx];
-                global_W[(COPIES + j) * GW + curr_global_idx] = s_Phi[j * CW + curr_local_idx];
+                global_W[w_b + j * GW + curr_global_idx]             = s_W[j * CW + curr_local_idx];
+                global_W[w_b + (COPIES + j) * GW + curr_global_idx] = s_Phi[j * CW + curr_local_idx];
             }
         }
 
-        global_V[curr_global_idx]      = s_V[curr_local_idx];
-        global_Z[curr_global_idx]      = s_Z[curr_local_idx];
-        global_Theta[curr_global_idx]  = s_Theta[curr_local_idx];
-        global_Beta[curr_global_idx]   = s_Beta[curr_local_idx];
-        global_Lambda[curr_global_idx] = s_Lambda[curr_local_idx];
+        global_V[admm_b + curr_global_idx]      = s_V[curr_local_idx];
+        global_Z[admm_b + curr_global_idx]      = s_Z[curr_local_idx];
+        global_Theta[admm_b + curr_global_idx]  = s_Theta[curr_local_idx];
+        global_Beta[admm_b + curr_global_idx]   = s_Beta[curr_local_idx];
+        global_Lambda[admm_b + curr_global_idx] = s_Lambda[curr_local_idx];
 
         const float x_new = s_X[next_local_idx];
         if (sqp_tol > 0.0f && iterations > 0) {
-            const float x_old = global_x_full[next_global_idx];
+            const float x_old = global_x_full[traj_b + next_global_idx];
             if (detail::is_finite_bits(x_new) && detail::is_finite_bits(x_old)) {
-                const float e_inv = sv->EInvVec[i];
+                const float e_inv = sv_b->EInvVec[i];
                 const float diff  = fabsf(x_new - x_old) * e_inv;
                 const float scale = fmaxf(1.0f, fabsf(x_new) * e_inv);
                 my_step = diff / scale;
@@ -985,11 +1059,11 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
                 my_step = __int_as_float(0x7f800000);
             }
         }
-        global_x_full[next_global_idx] = x_new;
+        global_x_full[traj_b + next_global_idx] = x_new;
 
         if (k_global == 0 && i < NU) {
-            global_Output[i]      = s_X[NX_BAR + NX + i];
-            global_Output[NU + i] = last_du_val;
+            out_b[i]      = s_X[NX_BAR + NX + i];
+            out_b[NU + i] = last_du_val;
         }
     }
 
@@ -998,11 +1072,12 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
         // Guard s_warp_sums against the final block_reduce_sum(my_dual_val) still reading it in warp 0
         __syncthreads();
         sqp_step = detail::block_reduce_max(my_step, s_warp_sums);
+        const size_t res_b = (size_t)branch * 5 * gridDim.x;
         if (block_idx == 0 && (tid >> 5) == 0) {
-            unsigned* const fin_step = reinterpret_cast<unsigned*>(d_block_residuals) + 4 * gridDim.x;
+            unsigned* const fin_step = reinterpret_cast<unsigned*>(d_block_residuals) + res_b + 4 * gridDim.x;
             sqp_step = detail::gather_sentinel_max(fin_step, gridDim.x, sqp_step);
         } else if (block_idx > 0 && tid == 0) {
-            unsigned* const fin_step = reinterpret_cast<unsigned*>(d_block_residuals) + 4 * gridDim.x;
+            unsigned* const fin_step = reinterpret_cast<unsigned*>(d_block_residuals) + res_b + 4 * gridDim.x;
             detail::st_relaxed_u32(fin_step + block_idx, detail::encode_residual(sqp_step));
         }
     }
@@ -1010,16 +1085,21 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
     if (block_idx == 0 && tid == 0) {
         #pragma unroll
         for (int j = 0; j < 4; ++j) {
-            global_Output[Traits::OUT_SQP_OFFSET + sqp_idx * 4 + j] = global_Output[2 * NU + j];
+            out_b[Traits::OUT_SQP_OFFSET + sqp_idx * 4 + j] = out_b[2 * NU + j];
         }
-        const int sqp_exec = (sqp_idx == 0) ? 1 : ((int)global_Output[Traits::OUT_SQP_EXECUTED] + 1);
-        global_Output[Traits::OUT_SQP_EXECUTED] = (float)sqp_exec;
-        global_Output[Traits::OUT_SQP_STEP]     = sqp_step;
+        const int sqp_exec = (sqp_idx == 0) ? 1 : ((int)out_b[Traits::OUT_SQP_EXECUTED] + 1);
+        out_b[Traits::OUT_SQP_EXECUTED] = (float)sqp_exec;
+        out_b[Traits::OUT_SQP_STEP]     = sqp_step;
         if (d_sqp_done) {
             const bool is_nf   = (s_conv_flag == 2);
             const bool is_conv = (s_conv_flag == 1);
             const bool step_ok = (iterations > 0) && detail::is_finite_bits(sqp_step) && (sqp_step <= sqp_tol);
-            *d_sqp_done = (is_nf || (is_conv && step_ok)) ? 1 : 0;
+            bool done = is_nf || (is_conv && step_ok);
+            if constexpr (MultiBranch) {
+                detail::sqp_grace_finish(d_sqp_done + gridDim.y, branch, sqp_idx, (int)out_b[2 * NU], done && !is_nf, !is_nf);
+                if (sqp_idx >= d_sqp_done[gridDim.y + detail::SqpGrace::DEADLINE]) done = true; // no need to linearize again
+            }
+            d_sqp_done[branch] = done ? 1 : 0;
         }
     }
 }

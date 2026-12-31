@@ -21,7 +21,7 @@ namespace cuda_mpc {
 // ============================================
 //      GENERAL NONLINEAR INEQUALITIES
 // ============================================
-// 7. NonlinearInequalitySet<Model, G> : g(w; p) <= 0   (G::ROWS rows, w = (x_k, u_{k-1}) in physical units)
+// NonlinearInequalitySet<Model, G> : g(w; p) <= 0   (G::ROWS rows, w = (x_k, u_{k-1}) in physical units)
 //
 //    Sequentially linearized: once per SQP iteration (the per-stage linearize step) g and its Jacobian J
 //    are evaluated at the current trajectory w_bar of the node, and the constraint is replaced by the
@@ -31,7 +31,7 @@ namespace cuda_mpc {
 //    metric R = diag(RhoVec), exactly as LinearInequalitySet. At an SQP fixed point w = w_bar, so the
 //    solution satisfies g(w) <= 0 itself (a local solution, as with any SQP).
 //
-// 8. NonlinearEqualitySet<Model, G> : g(w; p) = 0   (same G struct: ROWS, Params, eval, optional jacobian)
+// NonlinearEqualitySet<Model, G> : g(w; p) = 0   (same G struct: ROWS, Params, eval, optional jacobian)
 //
 //    Linearized the same way, into the affine subspace  J (w - w_bar) + g(w_bar) = 0  of all ROWS rows
 //    together. One consensus copy, projected exactly under the metric R = diag(RhoVec), as
@@ -116,6 +116,16 @@ struct NonlinearInequalitySet {
         if (j < 0 || j >= ROWS || i < 0 || i >= W) return false;
         const unsigned word = detail::load_u32(data + j * ROW_DATA + (i >> 5));
         return ((word >> (i & 31)) & 1u) != 0u;
+    }
+
+    // Largest violation at w (physical)
+    __device__ static float violation(const float* w, const Params& p) {
+        float g[ROWS];
+        G::eval(w, p, g);
+        float v = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r) v = fmaxf(v, g[r]);
+        return v;
     }
 
     // Jacobian of g at w (physical), row-major ROWS x W
@@ -308,6 +318,16 @@ struct NonlinearEqualitySet {
         if (i < 0 || i >= W) return false;
         const unsigned word = detail::load_u32(data + (i >> 5));
         return ((word >> (i & 31)) & 1u) != 0u;
+    }
+
+    // Largest violation at w (physical)
+    __device__ static float violation(const float* w, const Params& p) {
+        float g[ROWS];
+        G::eval(w, p, g);
+        float v = 0.0f;
+        #pragma unroll
+        for (int r = 0; r < ROWS; ++r) v = fmaxf(v, fabsf(g[r]));
+        return v;
     }
 
     __device__ static void linearize(

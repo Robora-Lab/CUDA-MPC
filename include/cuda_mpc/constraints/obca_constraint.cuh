@@ -11,6 +11,8 @@
 
 #pragma once
 
+#include <algorithm>
+#include <cmath>
 #include <type_traits>
 #include <utility>
 
@@ -104,7 +106,67 @@ struct OBCAConstraint {
         }
     };
 
+    // Duals of a pose the user gives: for each obstacle, the direction (a side of either rectangle) that separates
+    // the two most. With zero duals the first linearization would not see the obstacle.
+    __host__ static void aux_guess(const float* w, const Params& p, float* aux) {
+        for (int m = 0; m < N_OBS; ++m, aux += 8) {
+            const float hx = 0.5f * (p.obs_max[2 * m] - p.obs_min[2 * m]), hy = 0.5f * (p.obs_max[2 * m + 1] - p.obs_min[2 * m + 1]);
+            const float dx = w[IX] - 0.5f * (p.obs_min[2 * m] + p.obs_max[2 * m]);
+            const float dy = w[IY] - 0.5f * (p.obs_min[2 * m + 1] + p.obs_max[2 * m + 1]);
+            const float co = std::cos(p.obs_theta[m]), so = std::sin(p.obs_theta[m]);
+            const float px = co * dx + so * dy, py = -so * dx + co * dy; // body pose in the obstacle's frame
+            const float c = std::cos(w[ITHETA] - p.obs_theta[m]), s = std::sin(w[ITHETA] - p.obs_theta[m]);
+            const float dirs[8][2] = {{1, 0}, {-1, 0}, {0, 1}, {0, -1}, {c, s}, {-c, -s}, {-s, c}, {s, -c}};
+            float best = -1e30f;
+            for (const auto& n : dirs) {
+                const float bx = -(c * n[0] + s * n[1]), by = s * n[0] - c * n[1]; // -n in the body's frame
+                const float dual[8] = {std::max(n[0], 0.0f), std::max(-n[0], 0.0f), std::max(n[1], 0.0f), std::max(-n[1], 0.0f),
+                                       std::max(bx, 0.0f),   std::max(-bx, 0.0f),   std::max(by, 0.0f),   std::max(-by, 0.0f)};
+                float gap = n[0] * px + n[1] * py - hx * std::fabs(n[0]) - hy * std::fabs(n[1]);
+                for (int i = 0; i < 4; ++i) gap -= p.ego_g[i] * dual[4 + i];
+                if (gap > best) { best = gap; std::copy(dual, dual + 8, aux); }
+            }
+        }
+    }
+
     __device__ static constexpr bool in_copy(int /*j*/, int /*i*/) { return true; }
+
+    // Largest violation of the distance d_min at w (physical), from the pose alone: the distance of two
+    // rectangles is that of a corner of one to the other; if they overlap, minus the smallest penetration
+    __device__ static float violation(const float* w, const Params& p) {
+        const float c = cosf(w[ITHETA]), s = sinf(w[ITHETA]);
+        float worst = 0.0f;
+        for (int m = 0; m < N_OBS; ++m) {
+            const float co = cosf(p.obs_theta[m]), so = sinf(p.obs_theta[m]);
+            const float hx = 0.5f * (p.obs_max[2 * m] - p.obs_min[2 * m]), hy = 0.5f * (p.obs_max[2 * m + 1] - p.obs_min[2 * m + 1]);
+            const float dx = w[IX] - 0.5f * (p.obs_min[2 * m] + p.obs_max[2 * m]);
+            const float dy = w[IY] - 0.5f * (p.obs_min[2 * m + 1] + p.obs_max[2 * m + 1]);
+            // Body pose in the obstacle's frame
+            const float px = co * dx + so * dy, py = -so * dx + co * dy;
+            const float cr = co * c + so * s,   sr = co * s - so * c;
+
+            float dist2 = 1e30f; // smallest corner distance, squared
+            float lo[4] = {1e30f, 1e30f, 1e30f, 1e30f}, hi[4] = {-1e30f, -1e30f, -1e30f, -1e30f};
+            for (int j = 0; j < 4; ++j) {
+                const float sx = (j & 1) ? -1.0f : 1.0f, sy = (j & 2) ? -1.0f : 1.0f;
+                // corner j of the body in the obstacle's frame, and of the obstacle in the body's
+                const float bx = (j & 1) ? -p.ego_g[1] : p.ego_g[0], by = (j & 2) ? -p.ego_g[3] : p.ego_g[2];
+                const float qx = px + cr * bx - sr * by, qy = py + sr * bx + cr * by;
+                const float ox = sx * hx - px, oy = sy * hy - py;
+                const float rx = cr * ox + sr * oy, ry = -sr * ox + cr * oy;
+                const float ex = fmaxf(fabsf(qx) - hx, 0.0f), ey = fmaxf(fabsf(qy) - hy, 0.0f);
+                const float fx = fmaxf(fmaxf(rx - p.ego_g[0], -p.ego_g[1] - rx), 0.0f);
+                const float fy = fmaxf(fmaxf(ry - p.ego_g[2], -p.ego_g[3] - ry), 0.0f);
+                dist2 = fminf(dist2, fminf(ex * ex + ey * ey, fx * fx + fy * fy));
+                const float along[4] = {qx, qy, rx, ry};
+                for (int a = 0; a < 4; ++a) { lo[a] = fminf(lo[a], along[a]); hi[a] = fmaxf(hi[a], along[a]); }
+            }
+            float gap = fmaxf(fmaxf(lo[0] - hx, -hx - hi[0]), fmaxf(lo[1] - hy, -hy - hi[1]));
+            gap = fmaxf(gap, fmaxf(fmaxf(lo[2] - p.ego_g[0], -p.ego_g[1] - hi[2]), fmaxf(lo[3] - p.ego_g[2], -p.ego_g[3] - hi[3])));
+            worst = fmaxf(worst, p.d_min - ((gap > 0.0f) ? sqrtf(dist2) : gap));
+        }
+        return worst;
+    }
 
     // Obstacle m as {p : A_m p <= b_m}: rows +-r1, +-r2 with r1 = (cos phi, sin phi), r2 = (-sin phi, cos phi),
     // b_j = a_j . c + h_j for center c and half-extents h of [obs_min, obs_max]. phi = 0 keeps the
@@ -678,6 +740,33 @@ struct OBCA3DConstraint {
                 Jw[2 * NX + c] = (S[3] - S[1]) / (4.0f * eps);
             }
         }
+    }
+
+    // Largest violation at w (physical), with the plan's own multipliers: how far the distance they prove is below
+    // d_min, and the residual of G^T mu + R^T A^T lambda = 0
+    __device__ static float violation(const float* w, const Params& p) {
+        float pos[3], R[9], worst = 0.0f;
+        Pose::eval(w, p.pose, pos, R);
+        for (int m = 0; m < N_OBS; ++m) {
+            const float* const Ro  = p.obs_rot + 9 * m;
+            const float* const lam = w + D0 + N_DUAL * m;
+            const float* const mu  = lam + 6;
+            float dist = 0.0f, L[3] = {0.0f, 0.0f, 0.0f};
+            for (int i = 0; i < 3; ++i) {
+                float off = 0.0f;
+                for (int r = 0; r < 3; ++r) {
+                    off  += Ro[3 * r + i] * (pos[r] - p.obs_center[3 * m + r]);
+                    L[r] += Ro[3 * r + i] * (lam[2 * i] - lam[2 * i + 1]);
+                }
+                dist += (off - p.obs_half[3 * m + i]) * lam[2 * i] + (-off - p.obs_half[3 * m + i]) * lam[2 * i + 1]
+                      - p.ego_g[2 * i] * mu[2 * i] - p.ego_g[2 * i + 1] * mu[2 * i + 1];
+            }
+            worst = fmaxf(worst, p.d_min - dist);
+            for (int r = 0; r < 3; ++r) {
+                worst = fmaxf(worst, fabsf(mu[2 * r] - mu[2 * r + 1] + R[r] * L[0] + R[3 + r] * L[1] + R[6 + r] * L[2]));
+            }
+        }
+        return worst;
     }
 
     __device__ static void linearize(

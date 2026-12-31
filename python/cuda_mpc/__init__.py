@@ -50,8 +50,14 @@ Constraints
     VanishingQuadratic      a limit that applies only where a variable is positive
     Here w = (x, u) is the state followed by the input: entry i is x[i], entry nx + i is u[i].
 
+Multi-Branch MPC
+    compile_solver(..., num_branches=K) solves the problem from K starting plans at once and returns the best
+    result, e.g. left and right around an obstacle: see set_branch_seed_trajectory, help(cuda_mpc.BranchConfig)
+    and docs/multi_branch.md. MPCSolver.solve_batch solves K separate problems at once.
+
 More help
-    help(cuda_mpc.compile_solver), help(cuda_mpc.SolverOptions), help(cuda_mpc.OBCA3D), ...
+    help(cuda_mpc.compile_solver), help(cuda_mpc.SolverOptions), help(cuda_mpc.BranchConfig),
+    help(cuda_mpc.BranchSelectorOptions), help(cuda_mpc.OBCA3D), ...
     python -m cuda_mpc               check the GPU, driver and compilers, and solve the example above
     python -m cuda_mpc examples      robots and vehicles to run, also with: from cuda_mpc import examples
     https://github.com/Robora-Lab/CUDA-MPC      documentation
@@ -65,7 +71,7 @@ Copyright (c) 2026 Babak Akbari and Melissa Greeff, MIT License
 __version__ = "1.4.0"  # the version in pyproject.toml
 
 from . import models
-from .compiler import MPCSolver, SolverOptions, compile_solver
+from .compiler import BranchConfig, BranchSelectorOptions, MPCSolver, SolverOptions, compile_solver
 from .constraints import (
     ConstraintSpec,
     Box,
@@ -87,6 +93,8 @@ from .constraints import (
 from .models import ModelSpec
 
 __all__ = [
+    "BranchConfig",
+    "BranchSelectorOptions",
     "MPCSolver",
     "ModelSpec",
     "SolverOptions",

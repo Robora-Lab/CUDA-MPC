@@ -85,6 +85,18 @@ struct MultiAgentCollisionConstraint {
         return is_dual(i);
     }
 
+    // Largest violation of the pair distances at w (physical)
+    __device__ static float violation(const float* w, const Params& p) {
+        float worst = 0.0f;
+        for (int ai = 0; ai < N_AGENTS; ++ai) {
+            for (int aj = ai + 1; aj < N_AGENTS; ++aj) {
+                const float dx = w[4 * ai] - w[4 * aj], dy = w[4 * ai + 1] - w[4 * aj + 1];
+                worst = fmaxf(worst, 2.0f * p.radius + p.epsilon - sqrtf(dx * dx + dy * dy));
+            }
+        }
+        return worst;
+    }
+
     __device__ static void linearize(
         int /*k*/, const float* w, const float* /*wp*/,
         const SolverVectors<NX_BAR, NU>* sv,

@@ -456,6 +456,24 @@ __device__ __forceinline__ bool pair_on(int p, unsigned mk) {
     else return true;
 }
 
+// How far w (physical units) violates constraint C, for constraints the solver linearizes: they provide
+// violation(w, p), the largest violation of the nonlinear constraint. The others are projected onto exactly,
+// so the ADMM residual already measures them. Constraints that are off in mask do not count.
+namespace detail {
+template <typename C, typename P, typename = void>
+struct has_violation : std::false_type {};
+template <typename C, typename P>
+struct has_violation<C, P, std::void_t<decltype(C::violation(static_cast<const float*>(nullptr), std::declval<const P&>()))>>
+    : std::true_type {};
+} // namespace detail
+
+template <typename C, typename P>
+__device__ __forceinline__ float constraint_violation(const float* w, const P& p, unsigned mask = ~0u) {
+    if constexpr (detail::has_constraint_count<C>::value)   return C::violation(w, p, mask);
+    else if constexpr (detail::has_violation<C, P>::value)  return (mask & 1u) ? C::violation(w, p) : 0.0f;
+    else return 0.0f;
+}
+
 // linearize restricted to the constraints that are on in mask
 template <typename C, typename SV, typename P>
 __device__ __forceinline__ void linearize_masked(int k, const float* w, const float* wp, const SV* sv,
@@ -640,6 +658,71 @@ enum class SolveStatus {
     NonFinite       // NaN or Inf in the solution: the returned input is u_prev, and the solver was reset
 };
 
+// ---- Multi-branch solves (num_branches = K > 1) ----
+
+// Where a branch starts each solve from
+enum class BranchSeed : int {
+    ShiftBest      = 0, // the previous winner's plan, shifted by one step
+    ShiftOwn       = 1, // its own previous plan, shifted by one step
+    HoldState      = 2, // the current state and input, held over the horizon
+    Zero           = 3, // zeros
+    SeedTrajectory = 4  // the trajectory given by set_branch_seed_trajectory
+};
+
+struct BranchConfig {
+    BranchSeed seed      = BranchSeed::ShiftOwn;
+    float      rho_scale = 1.0f; // multiplies the ADMM penalty of this branch
+};
+
+// How the winner is picked. A branch is feasible if it keeps all four bounds (physical units).
+struct BranchSelectorOptions {
+    float switch_margin        = 0.02f; // a feasible incumbent is replaced only by a cost lower by this fraction
+    float max_prim_rms         = 5e-2f; // RMS ADMM primal residual
+    float max_dyn_defect       = 1e-1f; // |f_rk4(x_k, u_k) - x_{k+1}|
+    float max_box_viol         = 1e-2f; // violation of the box bounds
+    float max_cons_viol        = 5e-2f; // violation of the nonlinear constraints
+    float infeasibility_weight = 1e5f;  // no feasible branch: lowest cost + weight * (sum of the four)
+    int   sqp_grace            = 0;     // stop all branches this many SQP iterations after the incumbent has converged
+                                        // (needs SolverOptions::sqp_tol > 0); -1: wait for every branch
+};
+
+// Score of one branch in the last solve
+struct BranchMetrics {
+    float cost            = 0.0f; // cost of the plan against the shared reference (infinite if the branch diverged)
+    float primal_residual = 0.0f; // ADMM primal residual, as in SolveStats
+    float prim_rms        = 0.0f;
+    float dyn_defect      = 0.0f;
+    float box_viol        = 0.0f;
+    float cons_viol       = 0.0f;
+    int   feasible        = 0;
+    int   iters           = 0;    // ADMM iterations, all SQP iterations together
+};
+
+namespace detail {
+// Start of a branch (besides the BranchSeed values) whose plan was just set: use that plan as it is
+constexpr int BRANCH_GIVEN_PLAN = 5;
+
+// The branch that carries the previous winner's plan in this solve
+__device__ __forceinline__ int incumbent_branch(const int* starts, int best_branch) {
+    return (starts[0] == (int)BranchSeed::ShiftBest) ? 0 : best_branch;
+}
+
+// BranchSelectorOptions::sqp_grace on the GPU: entries K + ... of d_sqp_done, after the K per-branch flags
+struct SqpGrace {
+    static constexpr int INCUMBENT = 0; // branch whose convergence starts the window (-1: none)
+    static constexpr int WINDOW    = 1; // SQP iterations allowed after that
+    static constexpr int DEADLINE  = 2; // last SQP iteration allowed
+    // With a window of 0 the other branches also run no more ADMM iterations than the incumbent in any SQP iteration.
+    // They check that against its published progress, so the result does not depend on timing.
+    static constexpr int PROGRESS  = 3; // progress() of the incumbent
+    static constexpr int STOP_ITER = 4; // ADMM iterations of the incumbent in the SQP iteration it has just finished
+    static constexpr int SIZE      = 5;
+    static constexpr int NONE      = 0x7fffffff;
+    static constexpr int ITER_BITS = 20;
+    __device__ static constexpr int progress(int sqp_idx, int iter) { return (sqp_idx << ITER_BITS) | iter; }
+};
+} // namespace detail
+
 struct SolveStats {
     SolveStatus status = SolveStatus::IterationLimit;
     float primal_residual = 0.0f; // last SQP iteration, at the end of its ADMM
@@ -660,6 +743,7 @@ struct SolveStats {
     bool  used_smem_cache  = false;
     int   sqp_iters_used   = 0;    // actual outer SQP iterations executed (<= sqp_iterations)
     float sqp_step         = 0.0f; // final outer SQP max relative-absolute step (0 if sqp_tol == 0)
+    int   best_branch      = 0;    // winning branch index (0 when num_branches == 1)
 };
 
 // ============================================
@@ -750,6 +834,8 @@ __device__ __forceinline__ void finite_diff_jacobian_warp(
 //   template <typename LM, int OFF, int W> using Rebind = <same constraint on model LM, block at OFF,
 //                                                          parameter rows W = the user's NX_BAR wide>;
 //   __host__ static void aux_bounds(int k, float* lo, float* hi);      // optional, k in [0, AUX)
+//   __host__ static void aux_guess(const float* w, const Params& p, float* aux); // optional: their values that fit
+//                                                                      // a stage w of a plan the user gives (else 0)
 //
 // MPCSolver<Model, Constraint> then appends all of them to the model as passive inputs (no dynamics,
 // zero cost, Wdu 0) and runs on the rebound constraint, while every user-facing array keeps the
@@ -766,6 +852,14 @@ namespace detail {
     __host__ inline void aux_bounds_of(int k, float* lo, float* hi) {
         *lo = -1e7f; *hi = 1e7f;
         if constexpr (has_aux_bounds<C>::value) C::aux_bounds(k, lo, hi);
+    }
+
+    template <typename C, typename = void> struct has_aux_guess : std::false_type {};
+    template <typename C> struct has_aux_guess<C, std::void_t<decltype(&C::aux_guess)>> : std::true_type {};
+
+    template <typename C>
+    __host__ inline void aux_guess_of(const float* w, const typename C::Params& p, float* aux) {
+        if constexpr (has_aux_guess<C>::value && aux_of<C>::value > 0) C::aux_guess(w, p, aux);
     }
 
     template <typename...> inline constexpr bool always_false = false;

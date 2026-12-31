@@ -32,6 +32,18 @@ Closed-loop simulations from [`examples/`](examples/) (C++) and [`python/example
 <table>
   <tr>
     <td align="center" width="50%">
+      <strong>Multi-Branch MPC: Overtaking in Traffic, 4 MPCs in Parallel (Python)</strong><br/>
+      <sub><code>N = 50</code> · <code>NX_BAR = 30</code> · <code>Box + OBCA (3 Nearest Cars)</code> · <code>4 Branches</code> · <strong>256 Hz</strong></sub><br/><br/>
+      <img src="media/racing_overtake_homotopy_py.gif" alt="Multi-Branch MPC Overtaking in Traffic CUDA MPC" width="100%" />
+    </td>
+    <td align="center" width="50%">
+      <strong>Multi-Branch MPC: Overtaking on a Curved Road, 4 MPCs in Parallel (Python)</strong><br/>
+      <sub><code>N = 50</code> · <code>NX_BAR = 30</code> · <code>Box + LinearIneq + OBCA (3 Nearest Cars)</code> · <code>4 Branches</code> · <strong>224 Hz</strong></sub><br/><br/>
+      <img src="media/racing_overtake_curved_homotopy_py.gif" alt="Multi-Branch MPC Overtaking on a Curved Road CUDA MPC" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
       <strong>Unitree G1 Humanoid Standing Backflip (360°) (Python)</strong><br/>
       <sub><code>N = 90</code> · <code>NX_BAR = 34</code> · <code>Box + NonlinearEq + AffineEq + 6×Complementarity + 4×VanishingQuadratic</code> · <strong>1,465 Hz</strong></sub><br/><br/>
       <img src="media/unitree_g1_backflip_py.gif" alt="Unitree G1 Humanoid Standing Backflip Contact CUDA MPC" width="100%" />
@@ -326,6 +338,29 @@ Arrays have `N + 1` rows, one per node. While none of these are set, the solver 
 
 ---
 
+## Multi-Branch MPC
+
+Multi-Branch MPC solves the same MPC problem from several starting plans in parallel on the GPU and applies the best result. Each of these parallel solves is called a *branch*.
+
+This helps when a problem has more than one locally optimal solution, such as passing an obstacle on the left or on the right. A single solve finds only the solution near its starting plan, which may be a poor one. Several branches can find different solutions, and the solver picks the feasible one with the lowest cost. Set the number of branches with `num_branches`:
+
+```python
+solver = cuda_mpc.compile_solver(model, N=56, constraints=constraints, num_branches=3)
+# ... options, cost and reference as usual ...
+solver.set_branch_seed_trajectory(1, plan_left)    # rough plans to start from, shape (N + 1, NX)
+solver.set_branch_seed_trajectory(2, plan_right)
+
+u, stats = solver.solve(x, u)                      # stats["best_branch"]: which one won
+```
+
+- **The same problem.** All branches have the same model, cost and constraints. Starting plans are only guesses.
+- **A checked winner.** The GPU checks every branch on the nonlinear dynamics and constraints and takes the cheapest feasible one.
+- **Little extra time.** The branches run side by side on GPU cores that one solve leaves partly idle, and by default the solve does not wait for the slower ones. A solver without branches is as fast as before.
+
+`solve_batch` uses the branches for `K` separate problems instead, such as several robots. In C++ the solver is `MultiBranchMPCSolver<Model, Constraints> solver(N, K)`. Everything else is in [`docs/multi_branch.md`](docs/multi_branch.md).
+
+---
+
 ## Benchmarks
 
 Solve time is the CPU wall-clock time of the full synchronous `solver.solve(x, u)` call: host-to-device copy, CUDA graph execution, device-to-host copy and synchronization (Python adds the ctypes call). Each example reports the median over all its closed-loop solves except the first (graph capture), and frequency = 1000 / median. The example summaries also print p99, maximum and the number of converged solves. Multi-SQP examples enable GPU-side SQP early exit (`sqp_tol` between `1e-4` and `5e-3` matching each problem's `exit_tol`, while `SolverOptions::sqp_tol` defaults to `0` for fixed-SQP paper reproduction), preserving closed-loop cost within `0.04%` while skipping redundant linearizations once the trajectory converges. Measured on an NVIDIA GeForce RTX 3060 Laptop GPU with CUDA 12.9 (3-run median).
@@ -338,6 +373,7 @@ Solve time is the CPU wall-clock time of the full synchronous `solver.solve(x, u
 | [`rocket_landing_py`](python/examples/rocket_landing_py.py) | Python | 100 | 9 | `Box + 2×AffineSOC + 2×L2Ball` | 0.062 ms | **16,215 Hz** | Soft-lands at `(-0.001, 0.001, -0.000) m`, all 5 limits active |
 | [`parallel_parking_py`](python/examples/parallel_parking_py.py) | Python | 200 | 30 | `Box + OBCA (3 Obstacles)` | 0.137 ms | **7,308 Hz** | Parallel-parks at `(0.007, 0.030, 0.004)`, clearance `+0.275 m` |
 | [`quadpend`](examples/quadpend/) | C++ | 240 | 21 | Unconstrained | 0.161 ms | **6,192 Hz** | Pole stabilized (`rx = ry = -0.001 m, z = -0.003 m`) |
+| [`u_parking_homotopy_py`](python/examples/u_parking_homotopy_py.py) | Python | 56 | 30 | `Box + OBCA (3 Walls)`, 4 branches | 0.165 ms | **6,067 Hz** | Drives around the bay and parks to `0.002 m`; one branch gets stuck behind the back wall, `6.9 m` away |
 | [`car_parking`](examples/car_parking/) | C++ | 1000 | 22 | `Box + OBCA (2 Obstacles)` | 0.166 ms | **6,022 Hz** | From the aisle in front of the gap, pulls forward and reverses into the bay between two parked cars to `(-0.007, -0.065, 0.003)` (`d_min = 0.25 m`) |
 | [`cartpole`](examples/cartpole/) | C++ | 480 | 5 | Unconstrained | 0.188 ms | **5,326 Hz** | Swings up & balances (`x = 0.015 m, theta = 0.002 rad`) |
 | [`reverse_parking_rotated_py`](python/examples/reverse_parking_rotated_py.py) | Python | 1000 | 22 | `Box + OBCA (2 Rotated Obstacles)` | 0.204 ms | **4,905 Hz** | From perpendicular in front of the gap, pulls out and reverses in to `(-1.193, -0.404, 0.299)` |
@@ -348,6 +384,8 @@ Solve time is the CPU wall-clock time of the full synchronous `solver.solve(x, u
 | [`unitree_g1_flip_py`](python/examples/unitree_g1_flip_py.py) | Python | 90 | 34 | `Box + NonlinearEq (heel/toe contact, clearances, uprightness) + AffineEq (friction cone) + 6×Complementarity (contact/stick/slide) + 4×VanishingQuadratic (inelastic/upright)` | 0.683 ms | **1,465 Hz** | Full 6-DOF Unitree G1 humanoid standing backflip (+360°): lands flat on both heel and toe `14 mm` from the target mark at `x = −0.40 m` (pitch error `2.84°`, peak foot height `1.02 m`, min head height `0.21 m`); crouch, launch, tuck and landing are not scheduled, and every solve, the first included, uses the same problem and settings |
 | [`franka_peg_in_hole_py`](python/examples/franka_peg_in_hole_py.py) | Python | 50 | 81 | `Box + 2×OBCA3D (5 Obstacles)` | 1.604 ms | **624 Hz** | 7-DOF Franka FR3 (full rigid-body dynamics, torque control) puts a held 40 mm square peg into a tilted 44 mm square hole: `59.7 mm` deep (target `60 mm`), `0.27 mm` off the axis, clearance `+0.25 mm`; one constant target |
 | [`truck_parking`](examples/truck_parking/) | C++ | 600 | 43 | `Box + 2×OBCA (2 Obstacles)` | 1.684 ms | **594 Hz** | Pulls forward, then reverses into a 3 m bay tilted 15°, truck and trailer clear by `0.201 m` |
+| [`racing_overtake_homotopy_py`](python/examples/racing_overtake_homotopy_py.py) | Python | 50 | 30 | `Box + OBCA (3 Nearest Cars)`, 4 branches | 3.906 ms | **256 Hz** | Three-lane road with parked, weaving and braking cars: passes 10 of 10 at `11.0 m/s` on average, clearance `+0.369 m`; one branch passes 4 at `7.5 m/s` |
+| [`racing_overtake_curved_homotopy_py`](python/examples/racing_overtake_curved_homotopy_py.py) | Python | 50 | 30 | `Box + LinearIneq + OBCA (3 Nearest Cars)`, 4 branches | 4.460 ms | **224 Hz** | The same traffic on a curved road, in road (Frenet) coordinates: passes 10 of 10 at `11.0 m/s`, clearance `+0.338 m`; one branch passes 4 at `7.5 m/s` |
 | [`swarm`](examples/swarm/) | C++ | 100 | 195 | `Box + SwarmCollision (45 Pairs)` | 4.836 ms | **207 Hz** | 10-agent swap (`goal_err = 0.001 m`, `min_sep = 1.589 m`) |
 | [`unitree_g1_walk_py`](python/examples/unitree_g1_walk_py.py) | Python | 60 | 56 | `Box + NonlinearEq (4 heel/toe contacts) + AffineEq (4 friction cones) + 12×Complementarity (contact/stick/slide) + 4×VanishingQuadratic (inelastic) + NonlinearIneq (ankle clearance) + LinearIneq (virtual-leg symmetry)` | 7.047 ms | **142 Hz** | Full 7-link, 9-DOF Unitree G1 humanoid (separate left/right hips, knees, ankles & heel/toe contacts) starts flat-footed from rest and walks `5.98 m` at a relaxed pace (`avg_vx = 0.85 m/s`, max pitch `5.79°`) with alternating heel-to-toe steps (`0.07 m` median swing sole clearance, `13%` of stance on the toe alone); no gait clock, phase schedule, footstep plan, or reference trajectory, and every solve, the first included, uses the same problem and `hold_state` initial guess |
 | [`franka_pick_and_insert_py`](python/examples/franka_pick_and_insert_py.py) | Python | 75 | 111 | `Box + 2×OBCA3D (6 Obstacles) + NonlinearEq (grasp offset) + AffineEq + 2×VanishingQuadratic (grasp only at the peg, lift only when held) + SecondOrderCone (approach cone)` | 10.638 ms | **94 Hz** | The same arm picks the peg from a stand and inserts it `60.8 mm` deep, `0.25 mm` off the axis, clearance `+1.64 mm`; no grasp schedule or waypoints |
@@ -359,7 +397,7 @@ Solve time is the CPU wall-clock time of the full synchronous `solver.solve(x, u
 
 ```bash
 ./build/examples/example_rocket --config examples/rocket/config.yaml --log-dir logs/rocket   # any of the 8 C++ examples
-python3 python/examples/orbital_docking_py.py --gif media/orbital_docking_py.gif           # any of the 11 Python examples
+python3 python/examples/orbital_docking_py.py --gif media/orbital_docking_py.gif           # any of the 14 Python examples
 python3 tests/run_all_tests.py                                                              # build and run the whole test suite on the GPU
 python3 scripts/generate_gifs.py                                                            # re-render the 8 C++ GIFs into media/
 ```
@@ -382,12 +420,13 @@ With plain `nvcc`: `nvcc -std=c++17 -O3 --expt-relaxed-constexpr --use_fast_math
 
 ```text
 include/cuda_mpc/      Header-only library: solver.cuh (MPCSolver), common.cuh (options, stats),
-  constraints/         box, composite (cones, balls, linear), nonlinear, complementarity, OBCA and swarm constraints
+  constraints/         one file per kind: box, linear, ball, cone, nonlinear, complementarity, OBCA, swarm; composite combines them
   kernels/             linearization, trajectory and fused ADMM kernels
 python/cuda_mpc/       Python package: ModelSpec, constraint specs, cached nvcc compiler
-python/examples/       11 Python examples
+python/examples/       14 Python examples
 examples/              8 C++ examples (main.cu, config.yaml, animate.py) and shared helpers
 docs/constraints.md    Every constraint parameter, per-node values and masks
+docs/multi_branch.md   Multi-Branch MPC: solving from several starting plans at once, and solve_batch
 tests/                 C++ and Python tests; run_all_tests.py runs them all
 scripts/               generate_gifs.py
 media/                 Example GIFs

@@ -13,17 +13,20 @@
     examples.copy()                    # copy the scripts to a folder, to read and change them
 
 Examples
-    drift_parking            car: handbrake turn into a parallel slot
-    franka_peg_in_hole       Franka FR3 arm: put a held peg into a tilted hole
-    franka_pick_and_insert   Franka FR3 arm: pick up a peg, then put it into a tilted hole
-    orbital_docking          spacecraft: rendezvous and docking
-    parallel_parking         car: park between two cars
-    quad_flip_circle         quadrotor: fast vertical circle, upside down at the top
-    reverse_parking_rotated  car: reverse into a bay between two rotated cars
-    rocket_landing           rocket: powered descent to a soft landing
-    unitree_g1_box_push      Unitree G1 humanoid: walk to a box and push it to a target
-    unitree_g1_flip          Unitree G1 humanoid: backflip (or "--flip", "front")
-    unitree_g1_walk          Unitree G1 humanoid: walk
+    drift_parking             car: handbrake turn into a parallel slot
+    franka_peg_in_hole        Franka FR3 arm: put a held peg into a tilted hole
+    franka_pick_and_insert    Franka FR3 arm: pick up a peg, then put it into a tilted hole
+    orbital_docking           spacecraft: rendezvous and docking
+    parallel_parking          car: park between two cars
+    quad_flip_circle          quadrotor: fast vertical circle, upside down at the top
+    racing_overtake_curved_homotopy  car: overtake on a curved road, with one and with four branches
+    racing_overtake_homotopy  car: overtake in dense traffic, with one and with four branches
+    reverse_parking_rotated   car: reverse into a bay between two rotated cars
+    rocket_landing            rocket: powered descent to a soft landing
+    u_parking_homotopy        car: park in a U-shaped bay from behind, with one and with four branches
+    unitree_g1_box_push       Unitree G1 humanoid: walk to a box and push it to a target
+    unitree_g1_flip           Unitree G1 humanoid: backflip (or "--flip", "front")
+    unitree_g1_walk           Unitree G1 humanoid: walk
 
 The first run of an example compiles its solver, which takes from seconds to a few minutes.
 Animations need: pip install matplotlib
