@@ -12,6 +12,7 @@
 
 #include "../common.cuh"
 #include "../linalg.cuh"
+#include "../cost.cuh"
 
 namespace cuda_mpc {
 
@@ -22,7 +23,7 @@ namespace cuda_mpc {
 // propagation via compile-time ModelTraits<Model>::EXACT_RK4_JACOBIAN.
 // PerNode = true honours per-node bounds / cost weights (see fused_admm_kernel); false is the uniform default.
 // MultiBranch = true linearizes the plan of branch blockIdx.y.
-template <typename Model, bool PerNode = false, bool MultiBranch = false>
+template <typename Model, bool PerNode = false, bool MultiBranch = false, typename Cost = NoNonlinearCost>
 __global__ void __launch_bounds__(128) linearization_kernel_thread(
     int N, float dt,
     const float* __restrict__ global_x_traj,
@@ -34,7 +35,11 @@ __global__ void __launch_bounds__(128) linearization_kernel_thread(
     float* __restrict__ global_Hi,
     float* __restrict__ global_ATr,
     float* __restrict__ global_JB,
-    const int* __restrict__ d_sqp_done = nullptr
+    const int* __restrict__ d_sqp_done = nullptr,
+    typename Cost::Params cost_p = {},
+    const typename Cost::Params* __restrict__ stage_cost_p = nullptr,
+    const unsigned* __restrict__ stage_cost_mask = nullptr,
+    float* __restrict__ global_q_nl = nullptr
 ) {
     const int branch = MultiBranch ? (int)blockIdx.y : 0;
     if (d_sqp_done && d_sqp_done[branch]) return;
@@ -62,6 +67,9 @@ __global__ void __launch_bounds__(128) linearization_kernel_thread(
         global_Hi     += (size_t)branch * N * Traits::SZ_HI;
         global_ATr    += (size_t)branch * N * Traits::SZ_ATR;
         global_JB     += (size_t)branch * N * SZ_JB;
+        if constexpr (Cost::HAS_NONLINEAR) {
+            global_q_nl += (size_t)branch * N * Cost::WIDTH;
+        }
     }
 
     // 1. Load clamped and unscaled operating point
@@ -271,17 +279,46 @@ __global__ void __launch_bounds__(128) linearization_kernel_thread(
         }
     }
 
-    // 3. Per-stage Hessian inverse H^-1 via Cholesky
+    // 3. Per-stage Hessian inverse H^-1 via Cholesky (with optional nonlinear cost quadraticization)
     const int hi = (k > 0) ? (k - 1) : (N - 1);
     const float* qd = PerNode ? stage_cost_weights(sv, hi, N) : ((hi == N - 1) ? sv->QFinal : sv->QDiag);
     const bool useA = (k > 0);
 
     float H[NX_BAR * NX_BAR], Hinv[NX_BAR * NX_BAR];
+    if constexpr (Cost::HAS_NONLINEAR) {
+        constexpr int CW = Cost::WIDTH;
+        const int node = hi + 1;
+        float w_bar[CW], g_nl[CW];
+        #pragma unroll
+        for (int i = 0; i < CW; ++i) {
+            const float raw_v = global_x_traj[node * NX_BAR + i];
+            w_bar[i] = (PerNode ? clamp_to_bounds(sv, node, i, raw_v)
+                                : fmaxf(sv->XMin[i], fminf(sv->XMax[i], raw_v))) * sv->EInvVec[i];
+            g_nl[i] = 0.0f;
+        }
+        #pragma unroll
+        for (int i = 0; i < NX_BAR * NX_BAR; ++i) H[i] = 0.0f;
+        const typename Cost::Params& cp_n = stage_cost_p ? stage_cost_p[node] : cost_p;
+        const unsigned cmask = stage_cost_mask ? stage_cost_mask[node] : ~0u;
+        Cost::accumulate_thread(w_bar, cp_n, cmask, g_nl, H, NX_BAR);
+        #pragma unroll
+        for (int r = 0; r < CW; ++r) {
+            float Hw = 0.0f;
+            #pragma unroll
+            for (int c = 0; c < CW; ++c) Hw += H[r * NX_BAR + c] * w_bar[c];
+            global_q_nl[hi * CW + r] = sv->EInvVec[r] * (Hw - g_nl[r]);
+        }
+    }
     #pragma unroll
     for (int r = 0; r < NX_BAR; ++r) {
         #pragma unroll
         for (int c = 0; c < NX_BAR; ++c) {
             float val = (r == c) ? (qd[r] + sv->RhoVec[r]) : 0.0f;
+            if constexpr (Cost::HAS_NONLINEAR) {
+                if (r < Cost::WIDTH && c < Cost::WIDTH) {
+                    val += H[r * NX_BAR + c] * sv->EInvVec[r] * sv->EInvVec[c];
+                }
+            }
             if (useA) {
                 float dot = 0.0f;
                 #pragma unroll
@@ -329,7 +366,7 @@ __global__ void __launch_bounds__(128) linearization_kernel_thread(
 //   [overlay:    max(discretization scratch, Cholesky H/L/Li/piv)]
 // Discretization buffers are dead once Ab/Bb/Eb are formed in Step 3, so Step 4/5's
 // Cholesky workspace reuses the same shared-memory region (nearly halving SMEM per warp).
-template <typename Model>
+template <typename Model, typename Cost = NoNonlinearCost>
 struct WarpLinLayout {
     using Traits = ModelTraits<Model>;
     static constexpr int NX      = Traits::NX;
@@ -349,7 +386,13 @@ struct WarpLinLayout {
         ? (4 * NXX + 4 * NXU + 4 * NX + NU_EFF)
         : (4 * NXX + 3 * NXU + 8 * NX + NU_EFF);
     static constexpr int CHOL_FLOATS = 3 * NBB + 2;
-    static constexpr int OVERLAY_FLOATS = (DISC_FLOATS > CHOL_FLOATS) ? DISC_FLOATS : CHOL_FLOATS;
+    static_assert(Cost::WIDTH <= NB_EFF, "A nonlinear cost covers the state and the control inputs only: leave the "
+                  "dual inputs out of the model (the solver adds them), or give the cost W = NX + NU_CTRL");
+    // Cost scratch overlays on (L, Li) right after H before Cholesky: H(NBB) + w_bar(W) + g_nl(W) + scratch
+    static constexpr int COST_FLOATS = Cost::HAS_NONLINEAR
+        ? (NBB + 2 * Cost::WIDTH + Cost::WARP_SMEM_FLOATS) : 0;
+    static constexpr int PHASE_C_FLOATS = (CHOL_FLOATS > COST_FLOATS) ? CHOL_FLOATS : COST_FLOATS;
+    static constexpr int OVERLAY_FLOATS = (DISC_FLOATS > PHASE_C_FLOATS) ? DISC_FLOATS : PHASE_C_FLOATS;
 
     static constexpr int align16(int b) { return (b + 15) & ~15; }
     static constexpr int OVERLAY_OFF = align16(PERSIST_FLOATS * (int)sizeof(float));
@@ -365,8 +408,8 @@ struct WarpLinLayout {
 // ============================================
 //      WARP-PER-STAGE LINEARIZATION KERNEL (MEDIUM/LARGE MODELS: NX_BAR > 8)
 // ============================================
-template <typename Model, bool PerNode = false, bool MultiBranch = false>
-__global__ void __launch_bounds__(32 * WarpLinLayout<Model>::WPB_MAX) linearization_kernel_warp(
+template <typename Model, bool PerNode = false, bool MultiBranch = false, typename Cost = NoNonlinearCost>
+__global__ void __launch_bounds__(32 * WarpLinLayout<Model, Cost>::WPB_MAX) linearization_kernel_warp(
     int N, float dt,
     const float* __restrict__ global_x_traj,
     const SolverVectors<ModelTraits<Model>::NX_BAR, ModelTraits<Model>::NU>* __restrict__ sv,
@@ -377,13 +420,17 @@ __global__ void __launch_bounds__(32 * WarpLinLayout<Model>::WPB_MAX) linearizat
     float* __restrict__ global_Hi,
     float* __restrict__ global_ATr,
     float* __restrict__ global_JB,
-    const int* __restrict__ d_sqp_done = nullptr
+    const int* __restrict__ d_sqp_done = nullptr,
+    typename Cost::Params cost_p = {},
+    const typename Cost::Params* __restrict__ stage_cost_p = nullptr,
+    const unsigned* __restrict__ stage_cost_mask = nullptr,
+    float* __restrict__ global_q_nl = nullptr
 ) {
     const int branch = MultiBranch ? (int)blockIdx.y : 0;
     if (d_sqp_done && d_sqp_done[branch]) return;
 
     using Traits = ModelTraits<Model>;
-    using Layout = WarpLinLayout<Model>;
+    using Layout = WarpLinLayout<Model, Cost>;
     constexpr int NX     = Traits::NX;
     constexpr int NU_EFF = Layout::NU_EFF;
     constexpr int NB_EFF = Layout::NB_EFF;
@@ -408,6 +455,9 @@ __global__ void __launch_bounds__(32 * WarpLinLayout<Model>::WPB_MAX) linearizat
         global_Hi     += (size_t)branch * N * Traits::SZ_HI;
         global_ATr    += (size_t)branch * N * Traits::SZ_ATR;
         global_JB     += (size_t)branch * N * Traits::SZ_JB;
+        if constexpr (Cost::HAS_NONLINEAR) {
+            global_q_nl += (size_t)branch * N * Cost::WIDTH;
+        }
     }
 
     // Per-warp shared memory workspace: persistent (Ab, Bb, Eb) followed by overlaid
@@ -668,14 +718,44 @@ __global__ void __launch_bounds__(32 * WarpLinLayout<Model>::WPB_MAX) linearizat
         }
     }
 
-    // 4. Per-stage Hessian inverse H^-1 via parallel warp Cholesky
+    // 4. Per-stage Hessian inverse H^-1 via parallel warp Cholesky (with optional nonlinear cost)
     const int hi = (k > 0) ? (k - 1) : (N - 1);
     const float* qd = PerNode ? stage_cost_weights(sv, hi, N) : ((hi == N - 1) ? sv->QFinal : sv->QDiag);
     const bool useA = (k > 0);
 
+    if constexpr (Cost::HAS_NONLINEAR) {
+        constexpr int CW = Cost::WIDTH;
+        const int node = hi + 1;
+        float* const w_bar   = H + Layout::NBB;
+        float* const g_nl    = w_bar + CW;
+        float* const scratch = g_nl + CW;
+        for (int i = lane; i < Layout::NBB; i += 32) H[i] = 0.0f;
+        for (int i = lane; i < CW; i += 32) {
+            const float raw_v = global_x_traj[node * NX_BAR + i];
+            w_bar[i] = (PerNode ? clamp_to_bounds(sv, node, i, raw_v)
+                                : fmaxf(sv->XMin[i], fminf(sv->XMax[i], raw_v))) * sv->EInvVec[i];
+            g_nl[i] = 0.0f;
+        }
+        __syncwarp();
+        const typename Cost::Params& cp_n = stage_cost_p ? stage_cost_p[node] : cost_p;
+        const unsigned cmask = stage_cost_mask ? stage_cost_mask[node] : ~0u;
+        Cost::accumulate_warp(w_bar, cp_n, cmask, g_nl, H, NB_EFF, scratch, lane);
+        for (int r = lane; r < CW; r += 32) {
+            float Hw = 0.0f;
+            for (int c = 0; c < CW; ++c) Hw += H[r * NB_EFF + c] * w_bar[c];
+            global_q_nl[hi * CW + r] = sv->EInvVec[r] * (Hw - g_nl[r]);
+        }
+        __syncwarp();
+    }
+
     for (int r = lane; r < NB_EFF; r += 32) {
         for (int c = 0; c < NB_EFF; ++c) {
             float val = (r == c) ? (qd[r] + sv->RhoVec[r]) : 0.0f;
+            if constexpr (Cost::HAS_NONLINEAR) {
+                if (r < Cost::WIDTH && c < Cost::WIDTH) {
+                    val += H[r * NB_EFF + c] * sv->EInvVec[r] * sv->EInvVec[c];
+                }
+            }
             if (useA) {
                 float dot = 0.0f;
                 for (int m = 0; m < NB_EFF; ++m) {
@@ -732,6 +812,110 @@ __global__ void __launch_bounds__(32 * WarpLinLayout<Model>::WPB_MAX) linearizat
             global_JB[k * Traits::SZ_JB + NU_EFF * NB_EFF + d] = rho_d / fmaxf(sv->WduDiag[u_idx] + rho_d, 1e-30f);
         }
     }
+}
+
+// ============================================
+//      LTI NONLINEAR COST HESSIAN/GRADIENT UPDATE KERNEL (IS_LTI && Cost::HAS_NONLINEAR)
+// ============================================
+// For LTI models, A, B, Et, ATr, JB are constant and precomputed once; only H_k^-1 and q_nl change
+// per SQP iteration when a nonlinear cost is attached.
+template <typename Model, typename Cost>
+struct LtiCostLayout {
+    using Traits = ModelTraits<Model>;
+    static constexpr int NB  = Traits::NX_BAR;
+    static constexpr int NBB = NB * NB;
+    static constexpr int CHOL_FLOATS = 3 * NBB + 2;
+    static constexpr int COST_FLOATS = NBB + 2 * Cost::WIDTH + Cost::WARP_SMEM_FLOATS;
+    static constexpr int FLOATS      = (CHOL_FLOATS > COST_FLOATS) ? CHOL_FLOATS : COST_FLOATS;
+    static constexpr int align16(int b) { return (b + 15) & ~15; }
+    static constexpr int BYTES        = align16(FLOATS * (int)sizeof(float));
+    static constexpr int WPB_MAX      = 4;
+    static constexpr int DEFAULT_SMEM = 48 * 1024;
+    static constexpr int WPB          = (DEFAULT_SMEM / BYTES) < 1 ? 1 :
+                                        ((DEFAULT_SMEM / BYTES) > WPB_MAX ? WPB_MAX : (DEFAULT_SMEM / BYTES));
+    static constexpr int SMEM         = WPB * BYTES;
+};
+
+template <typename Model, typename Cost, bool PerNode = false, bool MultiBranch = false>
+__global__ void __launch_bounds__(32 * LtiCostLayout<Model, Cost>::WPB_MAX) nonlinear_cost_lti_kernel(
+    int N,
+    const float* __restrict__ global_x_traj,
+    const SolverVectors<ModelTraits<Model>::NX_BAR, ModelTraits<Model>::NU>* __restrict__ sv,
+    const float* __restrict__ global_A, // single constant LTI A_bar (NB x NB)
+    float* __restrict__ global_Hi,
+    float* __restrict__ global_q_nl,
+    const int* __restrict__ d_sqp_done,
+    typename Cost::Params cost_p,
+    const typename Cost::Params* __restrict__ stage_cost_p,
+    const unsigned* __restrict__ stage_cost_mask
+) {
+    const int branch = MultiBranch ? (int)blockIdx.y : 0;
+    if (d_sqp_done && d_sqp_done[branch]) return;
+
+    using Traits = ModelTraits<Model>;
+    using Layout = LtiCostLayout<Model, Cost>;
+    constexpr int NB = Traits::NX_BAR;
+    constexpr int CW = Cost::WIDTH;
+
+    extern __shared__ __align__(16) unsigned char lc_raw[];
+    const int lane = threadIdx.x & 31;
+    const int warp = threadIdx.x >> 5;
+    const int hi   = blockIdx.x * Layout::WPB + warp;
+    if (hi >= N) return;
+
+    if constexpr (MultiBranch) {
+        global_x_traj += (size_t)branch * (N + 1) * NB;
+        sv            += branch;
+        global_Hi     += (size_t)branch * N * Traits::SZ_HI;
+        global_q_nl   += (size_t)branch * N * CW;
+    }
+
+    float* const H       = (float*)(lc_raw + warp * Layout::BYTES);
+    float* const L       = H + Layout::NBB;
+    float* const Li      = L + Layout::NBB;
+    float* const piv     = Li + Layout::NBB;
+    float* const w_bar   = H + Layout::NBB;
+    float* const g_nl    = w_bar + CW;
+    float* const scratch = g_nl + CW;
+
+    const int node = hi + 1;
+    for (int i = lane; i < Layout::NBB; i += 32) H[i] = 0.0f;
+    for (int i = lane; i < CW; i += 32) {
+        const float raw_v = global_x_traj[node * NB + i];
+        w_bar[i] = (PerNode ? clamp_to_bounds(sv, node, i, raw_v)
+                            : fmaxf(sv->XMin[i], fminf(sv->XMax[i], raw_v))) * sv->EInvVec[i];
+        g_nl[i] = 0.0f;
+    }
+    __syncwarp();
+
+    const typename Cost::Params& cp_n = stage_cost_p ? stage_cost_p[node] : cost_p;
+    const unsigned cmask = stage_cost_mask ? stage_cost_mask[node] : ~0u;
+    Cost::accumulate_warp(w_bar, cp_n, cmask, g_nl, H, NB, scratch, lane);
+    for (int r = lane; r < CW; r += 32) {
+        float Hw = 0.0f;
+        for (int c = 0; c < CW; ++c) Hw += H[r * NB + c] * w_bar[c];
+        global_q_nl[hi * CW + r] = sv->EInvVec[r] * (Hw - g_nl[r]);
+    }
+    __syncwarp();
+
+    const float* qd = PerNode ? stage_cost_weights(sv, hi, N) : ((hi == N - 1) ? sv->QFinal : sv->QDiag);
+    const bool useA = (hi < N - 1);
+    for (int r = lane; r < NB; r += 32) {
+        for (int c = 0; c < NB; ++c) {
+            float val = (r == c) ? (qd[r] + sv->RhoVec[r]) : 0.0f;
+            if (r < CW && c < CW) val += H[r * NB + c] * sv->EInvVec[r] * sv->EInvVec[c];
+            if (useA) {
+                float dot = 0.0f;
+                for (int m = 0; m < NB; ++m) dot += global_A[m * NB + r] * sv->RhoVec[m] * global_A[m * NB + c];
+                val += dot;
+            }
+            H[r * NB + c] = val;
+        }
+    }
+    __syncwarp();
+
+    warp_spd_inverse(H, L, Li, piv, H, NB, lane);
+    for (int i = lane; i < Layout::NBB; i += 32) global_Hi[hi * Traits::SZ_HI + i] = H[i];
 }
 
 } // namespace cuda_mpc

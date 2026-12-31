@@ -44,6 +44,18 @@ Closed-loop simulations from [`examples/`](examples/) (C++) and [`python/example
   </tr>
   <tr>
     <td align="center" width="50%">
+      <strong>Autonomous Racing on a Hairpin Circuit (Python)</strong><br/>
+      <sub><code>N = 150</code> · <code>NX_BAR = 10</code> · <code>Nonlinear Costs (path, progress) + Box + NonlinearIneq</code> · <strong>292 Hz</strong></sub><br/><br/>
+      <img src="media/mpcc_racing_py.gif" alt="Autonomous Racing on a Hairpin Circuit CUDA MPC" width="100%" />
+    </td>
+    <td align="center" width="50%">
+      <strong>Franka FR3 Follows a Curve Around a Moving Box, 7-DOF (Python)</strong><br/>
+      <sub><code>N = 150</code> · <code>NX_BAR = 45</code> · <code>Nonlinear Cost (tool pose) + Box + 2×OBCA3D</code> · <strong>97 Hz</strong></sub><br/><br/>
+      <img src="media/franka_taskspace_fk_py.gif" alt="Franka FR3 Follows a Curve Around a Moving Box CUDA MPC" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
       <strong>Unitree G1 Humanoid Standing Backflip (360°) (Python)</strong><br/>
       <sub><code>N = 90</code> · <code>NX_BAR = 34</code> · <code>Box + NonlinearEq + AffineEq + 6×Complementarity + 4×VanishingQuadratic</code> · <strong>1,465 Hz</strong></sub><br/><br/>
       <img src="media/unitree_g1_backflip_py.gif" alt="Unitree G1 Humanoid Standing Backflip Contact CUDA MPC" width="100%" />
@@ -322,6 +334,8 @@ References, costs and constraint parameters (box bounds included) are the same a
 | --- | --- | --- | --- |
 | Reference | `set_reference_trajectory(x_ref, u_ref)` | `set_reference_trajectory(x_ref, u_ref)` | `set_reference(x_ref, u_ref)` |
 | Diagonal cost weights | `set_stage_cost(Q, R)` | `set_stage_cost(Q, R)` | `clear_stage_cost()` |
+| Nonlinear cost parameters | `set_stage_cost_params(params)` | `set_stage_cost_params(lists)`, or rows from `pack_cost_params(list)` | `clear_stage_cost_params()` |
+| Which nonlinear costs are on | `set_stage_cost_mask(bits)` | `set_stage_cost_mask(mask)`, `spec.at_nodes(nodes)` | `clear_stage_cost_mask()` |
 | Constraint parameters, box bounds | `set_stage_constraint_params(params)` | `set_stage_constraint_params(lists)`, or rows from `pack_constraint_params(list)` | `clear_stage_constraint_params()` |
 | Which constraints are on | `set_stage_constraint_mask(bits)` | `set_stage_constraint_mask(mask)`, `spec.at_nodes(nodes)` | `clear_stage_constraint_mask()` |
 
@@ -335,6 +349,36 @@ constraints = [
 ```
 
 Arrays have `N + 1` rows, one per node. While none of these are set, the solver runs its default kernels at full speed. Details are in [`docs/constraints.md`](docs/constraints.md#per-node-values-and-masks).
+
+---
+
+## Nonlinear Costs
+
+`set_cost` weighs each state and input against a reference. Some goals are not of that form: the hand of a robot arm at a point in space, a car far along a race track, a value function learned from data. Write these as a *nonlinear cost*, in the variables of the stage (`x`, `u`) and parameters `p`:
+
+```python
+# Hand of a two-link arm at the point (p[0], p[1]); the joint angles are up to the solver
+hand = cuda_mpc.NonlinearCost(
+    rows=2,
+    r_body="r[0] = cosf(x[0]) + 0.8f * cosf(x[0] + x[1]) - p[0];"
+           "r[1] = sinf(x[0]) + 0.8f * sinf(x[0] + x[1]) - p[1];",
+    weights=[25.0, 25.0], params=[1.2, 0.7])
+
+solver = cuda_mpc.compile_solver(arm, N=25, constraints=constraints, costs=[hand])
+solver.set_cost(Q=[0.0, 0.0, 0.3, 0.3], R=[0.1, 0.1])    # added to the nonlinear cost: here only damping
+```
+
+| Cost | C++ API | Python API | Form |
+| --- | --- | --- | --- |
+| Sum of squares | `NonlinearLeastSquaresCost<Model, R>` | `cuda_mpc.NonlinearCost(rows, r_body, weights, params, jacobian_body)` | `1/2 * sum_i weights[i] * r_i(x, u)^2` |
+| Any smooth function | `ScalarNonlinearCost<Model, F>` | `cuda_mpc.ScalarNonlinearCost(eval_body, grad_body, hessian_body, reg, params)` | `L(x, u)` |
+| Combination | `CompositeCost<Model, Cs...>` | `costs=[c1, c2, ...]` | their sum |
+
+- **Same speed per iteration.** The cost is approximated by a quadratic one once per SQP iteration, together with the dynamics. The ADMM iterations stay the same, and a solver without nonlinear costs is as fast as before.
+- **Derivatives are optional.** Without them the GPU uses finite differences.
+- **Change it between solves.** `set_cost_params` updates targets and weights without recompiling. They can also differ per node, and `.at_nodes([N])` applies a cost to the last node only.
+
+In C++ the cost is a template argument of the solver. Both kinds, with their options and the math, are in [`docs/nonlinear_cost.md`](docs/nonlinear_cost.md).
 
 ---
 
@@ -384,10 +428,12 @@ Solve time is the CPU wall-clock time of the full synchronous `solver.solve(x, u
 | [`unitree_g1_flip_py`](python/examples/unitree_g1_flip_py.py) | Python | 90 | 34 | `Box + NonlinearEq (heel/toe contact, clearances, uprightness) + AffineEq (friction cone) + 6×Complementarity (contact/stick/slide) + 4×VanishingQuadratic (inelastic/upright)` | 0.683 ms | **1,465 Hz** | Full 6-DOF Unitree G1 humanoid standing backflip (+360°): lands flat on both heel and toe `14 mm` from the target mark at `x = −0.40 m` (pitch error `2.84°`, peak foot height `1.02 m`, min head height `0.21 m`); crouch, launch, tuck and landing are not scheduled, and every solve, the first included, uses the same problem and settings |
 | [`franka_peg_in_hole_py`](python/examples/franka_peg_in_hole_py.py) | Python | 50 | 81 | `Box + 2×OBCA3D (5 Obstacles)` | 1.604 ms | **624 Hz** | 7-DOF Franka FR3 (full rigid-body dynamics, torque control) puts a held 40 mm square peg into a tilted 44 mm square hole: `59.7 mm` deep (target `60 mm`), `0.27 mm` off the axis, clearance `+0.25 mm`; one constant target |
 | [`truck_parking`](examples/truck_parking/) | C++ | 600 | 43 | `Box + 2×OBCA (2 Obstacles)` | 1.684 ms | **594 Hz** | Pulls forward, then reverses into a 3 m bay tilted 15°, truck and trailer clear by `0.201 m` |
+| [`mpcc_racing_py`](python/examples/mpcc_racing_py.py) | Python | 150 | 10 | `NonlinearCost (path) + ScalarNonlinearCost (progress) + Box + NonlinearIneq (track edges)` | 3.427 ms | **292 Hz** | Car with Pacejka tires races a 224 m circuit, looking `7.5 s` ahead, without a given racing line or speed: `1.40` laps in 19 s, `15.9 m/s` on average and `23.0 m/s` at most, up to `10.8°` of slip, using the full allowed track width |
 | [`racing_overtake_homotopy_py`](python/examples/racing_overtake_homotopy_py.py) | Python | 50 | 30 | `Box + OBCA (3 Nearest Cars)`, 4 branches | 3.906 ms | **256 Hz** | Three-lane road with parked, weaving and braking cars: passes 10 of 10 at `11.0 m/s` on average, clearance `+0.369 m`; one branch passes 4 at `7.5 m/s` |
 | [`racing_overtake_curved_homotopy_py`](python/examples/racing_overtake_curved_homotopy_py.py) | Python | 50 | 30 | `Box + LinearIneq + OBCA (3 Nearest Cars)`, 4 branches | 4.460 ms | **224 Hz** | The same traffic on a curved road, in road (Frenet) coordinates: passes 10 of 10 at `11.0 m/s`, clearance `+0.338 m`; one branch passes 4 at `7.5 m/s` |
 | [`swarm`](examples/swarm/) | C++ | 100 | 195 | `Box + SwarmCollision (45 Pairs)` | 4.836 ms | **207 Hz** | 10-agent swap (`goal_err = 0.001 m`, `min_sep = 1.589 m`) |
 | [`unitree_g1_walk_py`](python/examples/unitree_g1_walk_py.py) | Python | 60 | 56 | `Box + NonlinearEq (4 heel/toe contacts) + AffineEq (4 friction cones) + 12×Complementarity (contact/stick/slide) + 4×VanishingQuadratic (inelastic) + NonlinearIneq (ankle clearance) + LinearIneq (virtual-leg symmetry)` | 7.047 ms | **142 Hz** | Full 7-link, 9-DOF Unitree G1 humanoid (separate left/right hips, knees, ankles & heel/toe contacts) starts flat-footed from rest and walks `5.98 m` at a relaxed pace (`avg_vx = 0.85 m/s`, max pitch `5.79°`) with alternating heel-to-toe steps (`0.07 m` median swing sole clearance, `13%` of stance on the toe alone); no gait clock, phase schedule, footstep plan, or reference trajectory, and every solve, the first included, uses the same problem and `hold_state` initial guess |
+| [`franka_taskspace_fk_py`](python/examples/franka_taskspace_fk_py.py) | Python | 150 | 45 | `NonlinearCost (tool pose) + Box + 2×OBCA3D (Moving Box)` | 10.363 ms | **97 Hz** | 7-DOF Franka FR3 (full rigid-body dynamics, torque control) draws a figure-8 with its tool tip, without inverse kinematics or a joint reference: `1.3 mm` off the curve while the box is far away; leaves the curve for a box that moves up and down, with `14.1 mm` (forearm) and `12.9 mm` (tool) clearance for a target of `15 mm` |
 | [`franka_pick_and_insert_py`](python/examples/franka_pick_and_insert_py.py) | Python | 75 | 111 | `Box + 2×OBCA3D (6 Obstacles) + NonlinearEq (grasp offset) + AffineEq + 2×VanishingQuadratic (grasp only at the peg, lift only when held) + SecondOrderCone (approach cone)` | 10.638 ms | **94 Hz** | The same arm picks the peg from a stand and inserts it `60.8 mm` deep, `0.25 mm` off the axis, clearance `+1.64 mm`; no grasp schedule or waypoints |
 | [`unitree_g1_box_push_py`](python/examples/unitree_g1_box_push_py.py) | Python | 60 | 65 | `Box + NonlinearEq (heel/toe and hand contacts) + AffineEq (hand/box friction cones, box slip) + 4×SecondOrderCone (foot friction cones) + 9×Complementarity (contact, stick/slide) + 5×VanishingQuadratic (loaded feet stick, gentle touchdown) + 2×NonlinearIneq (box tipping, hands on the face, leg and ankle clearance) + LinearIneq (virtual-leg symmetry)` | 10.965 ms | **91 Hz** | 12-DOF Unitree G1 humanoid with arms starts upright `15 cm` from a `0.5 m` high, `10 kg` box, bends down and pushes it `1.52 m` to a target at `1.50 m` (`+1.7 cm` error, `0.07 m` foot slide, `91%` hand contact) in `5` alternating steps, then stops and holds; contacts, steps and push are not scheduled, there is no reference trajectory, and every solve, the first included, uses the same problem and settings |
 
@@ -397,7 +443,7 @@ Solve time is the CPU wall-clock time of the full synchronous `solver.solve(x, u
 
 ```bash
 ./build/examples/example_rocket --config examples/rocket/config.yaml --log-dir logs/rocket   # any of the 8 C++ examples
-python3 python/examples/orbital_docking_py.py --gif media/orbital_docking_py.gif           # any of the 14 Python examples
+python3 python/examples/orbital_docking_py.py --gif media/orbital_docking_py.gif           # any of the 16 Python examples
 python3 tests/run_all_tests.py                                                              # build and run the whole test suite on the GPU
 python3 scripts/generate_gifs.py                                                            # re-render the 8 C++ GIFs into media/
 ```
@@ -419,13 +465,14 @@ With plain `nvcc`: `nvcc -std=c++17 -O3 --expt-relaxed-constexpr --use_fast_math
 ## Repository Structure
 
 ```text
-include/cuda_mpc/      Header-only library: solver.cuh (MPCSolver), common.cuh (options, stats),
+include/cuda_mpc/      Header-only library: solver.cuh (MPCSolver), cost.cuh (nonlinear costs), common.cuh (options, stats),
   constraints/         one file per kind: box, linear, ball, cone, nonlinear, complementarity, OBCA, swarm; composite combines them
   kernels/             linearization, trajectory and fused ADMM kernels
-python/cuda_mpc/       Python package: ModelSpec, constraint specs, cached nvcc compiler
-python/examples/       14 Python examples
+python/cuda_mpc/       Python package: ModelSpec, constraint specs, nonlinear cost specs, cached nvcc compiler
+python/examples/       16 Python examples
 examples/              8 C++ examples (main.cu, config.yaml, animate.py) and shared helpers
 docs/constraints.md    Every constraint parameter, per-node values and masks
+docs/nonlinear_cost.md Nonlinear costs: hand positions, race progress, any smooth function
 docs/multi_branch.md   Multi-Branch MPC: solving from several starting plans at once, and solve_batch
 tests/                 C++ and Python tests; run_all_tests.py runs them all
 scripts/               generate_gifs.py

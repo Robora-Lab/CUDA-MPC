@@ -24,6 +24,7 @@
 #include "common.cuh"
 #include "linalg.cuh"
 #include "preconditioning.cuh"
+#include "cost.cuh"
 #include "constraints/box_constraint.cuh"
 #include "kernels/trajectory_kernels.cuh"
 #include "kernels/linearization_kernels.cuh"
@@ -58,17 +59,22 @@ inline void check_option_sizes(const SolverOptions& o, int nx, int nu) {
 } // namespace detail
 
 // MULTI: K branches in every solve (MultiBranchMPCSolver, below).
-template <typename Model, typename Constraint = BoxConstraint<Model>, bool MULTI = false>
+// CostPolicy: optional nonlinear stage/terminal cost (default NoNonlinearCost: zero overhead).
+template <typename Model, typename Constraint = BoxConstraint<Model>, bool MULTI = false,
+          typename CostPolicy = NoNonlinearCost>
 class MPCSolverCore {
 public:
     using Traits           = ModelTraits<Model>;
     using ModelParams      = typename Traits::Params;
     using ConstraintParams = typename Constraint::Params;
+    using CostParams       = typename CostPolicy::Params;
 
-    static constexpr int NX      = Traits::NX;
-    static constexpr int NU      = Traits::NU;
-    static constexpr int NU_CTRL = Traits::NU_CTRL;
-    static constexpr int NX_BAR  = Traits::NX_BAR;
+    static constexpr int  NX            = Traits::NX;
+    static constexpr int  NU            = Traits::NU;
+    static constexpr int  NU_CTRL       = Traits::NU_CTRL;
+    static constexpr int  NX_BAR        = Traits::NX_BAR;
+    static constexpr bool HAS_NL_COST   = CostPolicy::HAS_NONLINEAR;
+    static constexpr int  QNL_WIDTH     = HAS_NL_COST ? CostPolicy::WIDTH : 0;
 
     explicit MPCSolverCore(int horizon_N, int num_branches = 1) : N_(horizon_N), K_(num_branches) {
         if (N_ < 1) {
@@ -121,7 +127,7 @@ private:
         CUDA_MPC_CHECK(cudaMalloc(&d_x0u0_,   (size_t)K_ * (NX + NU) * sizeof(float)));
 
         const size_t mat_stages = Traits::IS_LTI ? 1 : (size_t)N_;
-        const size_t hi_stages  = Traits::IS_LTI ? 2 : (size_t)N_;
+        const size_t hi_stages  = (Traits::IS_LTI && !HAS_NL_COST) ? 2 : (size_t)N_;
         const size_t a_mult     = Traits::IS_LTI ? 1 : (size_t)K_;
         CUDA_MPC_CHECK(cudaMalloc(&d_A_,   a_mult      * mat_stages * Traits::SZ_A   * sizeof(float)));
         CUDA_MPC_CHECK(cudaMalloc(&d_B_,   a_mult      * mat_stages * Traits::SZ_B   * sizeof(float)));
@@ -129,6 +135,11 @@ private:
         CUDA_MPC_CHECK(cudaMalloc(&d_ATr_, (size_t)K_  * mat_stages * Traits::SZ_ATR * sizeof(float)));
         CUDA_MPC_CHECK(cudaMalloc(&d_Hi_,  (size_t)K_  * hi_stages  * Traits::SZ_HI  * sizeof(float)));
         CUDA_MPC_CHECK(cudaMalloc(&d_JB_,  (size_t)K_  * mat_stages * Traits::SZ_JB  * sizeof(float)));
+        if constexpr (HAS_NL_COST) {
+            CUDA_MPC_CHECK(cudaMalloc(&d_q_nl_, (size_t)K_ * N_ * QNL_WIDTH * sizeof(float)));
+            CUDA_MPC_CHECK(cudaMemset(d_q_nl_, 0, (size_t)K_ * N_ * QNL_WIDTH * sizeof(float)));
+            if constexpr (Traits::IS_LTI) lti_hi_per_stage_ = true;
+        }
 
         CUDA_MPC_CHECK(cudaMalloc(&d_exch_X_,   (size_t)K_ * exch_sz_));
         CUDA_MPC_CHECK(cudaMalloc(&d_exch_ZVL_, (size_t)K_ * 3 * exch_sz_));
@@ -186,7 +197,7 @@ private:
         // Configure warp linearization shared memory: opt in when SMEM > 48 KB, and request
         // max shared-memory carveout when SMEM > 16 KB so multiple blocks co-reside per SM.
         if constexpr (Traits::USE_WARP_LIN) {
-            using Layout = WarpLinLayout<Model>;
+            using Layout = WarpLinLayout<Model, CostPolicy>;
             int max_shared_mem = 0;
             CUDA_MPC_CHECK(cudaDeviceGetAttribute(&max_shared_mem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device_));
             if constexpr (Layout::SMEM > Layout::DEFAULT_SMEM) {
@@ -195,16 +206,25 @@ private:
                                              " bytes of shared memory per block; this GPU allows " +
                                              std::to_string(max_shared_mem));
                 }
-                configure_kernel_smem((void*)linearization_kernel_warp<Model, false, MULTI>, max_shared_mem);
-                configure_kernel_smem((void*)linearization_kernel_warp<Model, true, MULTI>,  max_shared_mem);
+                configure_kernel_smem((void*)linearization_kernel_warp<Model, false, MULTI, CostPolicy>, max_shared_mem);
+                configure_kernel_smem((void*)linearization_kernel_warp<Model, true, MULTI, CostPolicy>,  max_shared_mem);
             } else if constexpr (Layout::SMEM > 16 * 1024) {
                 if (max_shared_mem > Layout::DEFAULT_SMEM) {
-                    cudaFuncSetAttribute((void*)linearization_kernel_warp<Model, false, MULTI>,
+                    cudaFuncSetAttribute((void*)linearization_kernel_warp<Model, false, MULTI, CostPolicy>,
                                          cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
-                    cudaFuncSetAttribute((void*)linearization_kernel_warp<Model, true, MULTI>,
+                    cudaFuncSetAttribute((void*)linearization_kernel_warp<Model, true, MULTI, CostPolicy>,
                                          cudaFuncAttributePreferredSharedMemoryCarveout, cudaSharedmemCarveoutMaxShared);
                     cudaGetLastError();
                 }
+            }
+        }
+        if constexpr (Traits::IS_LTI && HAS_NL_COST) {
+            using LLayout = LtiCostLayout<Model, CostPolicy>;
+            int max_shared_mem = 0;
+            CUDA_MPC_CHECK(cudaDeviceGetAttribute(&max_shared_mem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device_));
+            if constexpr (LLayout::SMEM > LLayout::DEFAULT_SMEM) {
+                configure_kernel_smem((void*)nonlinear_cost_lti_kernel<Model, CostPolicy, false, MULTI>, max_shared_mem);
+                configure_kernel_smem((void*)nonlinear_cost_lti_kernel<Model, CostPolicy, true, MULTI>,  max_shared_mem);
             }
         }
 
@@ -219,7 +239,7 @@ private:
             &d_X_traj_[0], &d_X_traj_[1],
             &d_admm_bank_[0], &d_admm_bank_[1],
             &d_Ref_, &d_Output_, &d_Output_best_, &d_x0u0_,
-            &d_A_, &d_B_, &d_Et_, &d_Hi_, &d_ATr_, &d_JB_,
+            &d_A_, &d_B_, &d_Et_, &d_Hi_, &d_ATr_, &d_JB_, &d_q_nl_,
             &d_block_residuals_,
             &d_W_[0], &d_W_[1], &d_S_[0], &d_S_[1], &d_cons_,
             &d_stage_xmin_, &d_stage_xmax_, &d_stage_q_,
@@ -229,11 +249,13 @@ private:
             if (*p) cudaFree(*p);
             *p = nullptr;
         }
-        if (d_exch_X_)         { cudaFree(d_exch_X_);         d_exch_X_         = nullptr; }
-        if (d_exch_ZVL_)       { cudaFree(d_exch_ZVL_);       d_exch_ZVL_       = nullptr; }
-        if (d_sv_)             { cudaFree(d_sv_);             d_sv_             = nullptr; }
-        if (d_stage_cp_)       { cudaFree(d_stage_cp_);       d_stage_cp_       = nullptr; }
-        if (d_stage_mask_)     { cudaFree(d_stage_mask_);     d_stage_mask_     = nullptr; }
+        if (d_exch_X_)          { cudaFree(d_exch_X_);          d_exch_X_          = nullptr; }
+        if (d_exch_ZVL_)        { cudaFree(d_exch_ZVL_);        d_exch_ZVL_        = nullptr; }
+        if (d_sv_)              { cudaFree(d_sv_);              d_sv_              = nullptr; }
+        if (d_stage_cp_)        { cudaFree(d_stage_cp_);        d_stage_cp_        = nullptr; }
+        if (d_stage_mask_)      { cudaFree(d_stage_mask_);      d_stage_mask_      = nullptr; }
+        if (d_stage_cost_p_)    { cudaFree(d_stage_cost_p_);    d_stage_cost_p_    = nullptr; }
+        if (d_stage_cost_mask_) { cudaFree(d_stage_cost_mask_); d_stage_cost_mask_ = nullptr; }
         if (d_converged_)      { cudaFree(d_converged_);      d_converged_      = nullptr; }
         if (d_sqp_done_)       { cudaFree(d_sqp_done_);       d_sqp_done_       = nullptr; }
         if (d_branch_starts_)  { cudaFree(d_branch_starts_);  d_branch_starts_  = nullptr; }
@@ -265,6 +287,64 @@ public:
         cons_dirty_ = true;
         update_graph_params(ParamKind::ConstraintParams);
     }
+
+    // Nonlinear cost parameters: updated in place inside the captured CUDA Graph (zero recapture).
+    void set_cost_params(const CostParams& p) {
+        cost_params_ = p;
+        update_graph_params(ParamKind::CostParams);
+    }
+
+    void set_stage_cost_params(const std::vector<CostParams>& per_node) {
+        static_assert(std::is_trivially_copyable<CostParams>::value,
+                      "per-node cost parameters require a trivially copyable CostPolicy::Params");
+        const size_t total = (size_t)(N_ + 1);
+        if (per_node.size() != total) {
+            throw std::invalid_argument("cuda_mpc::Solver::set_stage_cost_params: expected N+1 = "
+                                        + std::to_string(total) + " entries, got " + std::to_string(per_node.size()));
+        }
+        if (!d_stage_cost_p_) CUDA_MPC_CHECK(cudaMalloc(&d_stage_cost_p_, total * sizeof(CostParams)));
+        CUDA_MPC_CHECK(cudaMemcpy(d_stage_cost_p_, per_node.data(), total * sizeof(CostParams), cudaMemcpyHostToDevice));
+        if (!stage_cost_p_set_) {
+            stage_cost_p_set_ = true;
+            destroy_graph();
+        }
+    }
+
+    void clear_stage_cost_params() {
+        if (stage_cost_p_set_) {
+            stage_cost_p_set_ = false;
+            destroy_graph();
+        }
+    }
+
+    static constexpr int num_nonlinear_costs() { return CostPolicy::NUM_TERMS; }
+
+    void set_stage_cost_mask(const std::vector<unsigned>& per_node) {
+        const size_t total = (size_t)(N_ + 1);
+        if (per_node.size() != total) {
+            throw std::invalid_argument("cuda_mpc::Solver::set_stage_cost_mask: expected N+1 = "
+                                        + std::to_string(total) + " entries, got " + std::to_string(per_node.size()));
+        }
+        if (!d_stage_cost_mask_) CUDA_MPC_CHECK(cudaMalloc(&d_stage_cost_mask_, total * sizeof(unsigned)));
+        stage_cost_mask_ = per_node;
+        CUDA_MPC_CHECK(cudaMemcpyAsync(d_stage_cost_mask_, stage_cost_mask_.data(), total * sizeof(unsigned),
+                                       cudaMemcpyHostToDevice, stream_));
+        CUDA_MPC_CHECK(cudaStreamSynchronize(stream_));
+        if (!stage_cost_mask_set_) {
+            stage_cost_mask_set_ = true;
+            destroy_graph();
+        }
+    }
+
+    void clear_stage_cost_mask() {
+        if (stage_cost_mask_set_) {
+            stage_cost_mask_set_ = false;
+            stage_cost_mask_.clear();
+            destroy_graph();
+        }
+    }
+
+    const std::vector<unsigned>& stage_cost_mask() const { return stage_cost_mask_; }
 
     void set_options(const SolverOptions& opts) {
         detail::check_option_sizes(opts, NX, NU);
@@ -1151,8 +1231,8 @@ private:
         CUDA_MPC_CHECK(cudaFuncSetAttribute(kfn, cudaFuncAttributeMaxDynamicSharedMemorySize, max_dyn_smem));
     }
 
-    // Kernel nodes of the captured graphs that take the model or constraint parameters by value
-    enum class ParamKind { ModelParams, ConstraintParams };
+    // Kernel nodes of the captured graphs that take the model, constraint, or cost parameters by value
+    enum class ParamKind { ModelParams, ConstraintParams, CostParams };
     struct ParamNode {
         cudaGraphExec_t      exec;
         cudaGraphNode_t      node;
@@ -1208,7 +1288,9 @@ private:
     // Point the parameter argument of the recorded nodes across all instantiated graphs at current host values
     void update_graph_params(ParamKind kind) {
         if (param_nodes_.empty()) return; // the next capture takes the new values
-        void* value = (kind == ParamKind::ModelParams) ? (void*)&model_params_ : (void*)&constraint_params_;
+        void* value = (kind == ParamKind::ModelParams)      ? (void*)&model_params_
+                    : (kind == ParamKind::ConstraintParams) ? (void*)&constraint_params_
+                                                            : (void*)&cost_params_;
         for (ParamNode& pn : param_nodes_) {
             if (pn.kind != kind || !pn.exec) continue;
             pn.args[pn.arg] = value; // the instance copies the values
@@ -1258,18 +1340,22 @@ private:
 
     // Score all branches, one block each, then pick the winner
     void launch_branch_selection(int bank) {
-        const auto score = &score_branches_kernel<Model, Constraint>;
+        const auto score = &score_branches_kernel<Model, Constraint, CostPolicy>;
         const int  tpb   = 32 * std::min(8, (N_ + 31) / 32);
-        score_branches_kernel<Model, Constraint><<<dim3(1, K_), tpb, 0, stream_>>>(
+        score_branches_kernel<Model, Constraint, CostPolicy><<<dim3(1, K_), tpb, 0, stream_>>>(
             N_, opts_.dt, d_sv_, model_params_, constraint_params_,
             stage_cp_active() ? d_stage_cp_ : nullptr, stage_mask_set_ ? d_stage_mask_ : nullptr,
             d_x0u0_, d_Ref_, d_X_traj_[bank], d_Output_, d_branch_rho_scales_, base_rho_sum_,
-            std::min(opts_.sqp_iterations, MAX_SQP_STATS), branch_sel_, d_branch_metrics_
+            std::min(opts_.sqp_iterations, MAX_SQP_STATS), branch_sel_, d_branch_metrics_,
+            cost_params_,
+            stage_cost_p_set_ ? d_stage_cost_p_ : nullptr,
+            stage_cost_mask_set_ ? d_stage_cost_mask_ : nullptr
         );
         CUDA_MPC_CHECK(cudaGetLastError());
         const cudaGraphNode_t node = last_captured_node();
         add_param_node(node, arity(score), 3, ParamKind::ModelParams);
         add_param_node(node, arity(score), 4, ParamKind::ConstraintParams);
+        if constexpr (HAS_NL_COST) add_param_node(node, arity(score), 16, ParamKind::CostParams);
 
         select_branch_kernel<Traits::OUT_TOTAL><<<1, 128, 0, stream_>>>(
             K_, d_branch_starts_, d_branch_metrics_, branch_sel_, d_Output_, d_best_branch_, d_Output_best_
@@ -1395,15 +1481,15 @@ private:
         };
 
         // Per-node bounds / cost weights select the PerNode kernel; otherwise the uniform default
-        void* const kfn_plain_1024 = masked   ? (void*)fused_admm_kernel<false, Model, Constraint, true, true, 1024, MULTI>
-                                   : per_node ? (void*)fused_admm_kernel<false, Model, Constraint, true, false, 1024, MULTI>
-                                              : (void*)fused_admm_kernel<false, Model, Constraint, false, false, 1024, MULTI>;
+        void* const kfn_plain_1024 = masked   ? (void*)fused_admm_kernel<false, Model, Constraint, true, true, 1024, MULTI, QNL_WIDTH>
+                                   : per_node ? (void*)fused_admm_kernel<false, Model, Constraint, true, false, 1024, MULTI, QNL_WIDTH>
+                                              : (void*)fused_admm_kernel<false, Model, Constraint, false, false, 1024, MULTI, QNL_WIDTH>;
         // With USE_SMEM_CACHE the plain kernel is only the fallback, so its 512 tier is not compiled
         void* kfn_plain_512 = nullptr;
         if constexpr (NX_BAR <= 512 && !Traits::USE_SMEM_CACHE) {
-            kfn_plain_512 = masked   ? (void*)fused_admm_kernel<false, Model, Constraint, true, true, 512, MULTI>
-                          : per_node ? (void*)fused_admm_kernel<false, Model, Constraint, true, false, 512, MULTI>
-                                     : (void*)fused_admm_kernel<false, Model, Constraint, false, false, 512, MULTI>;
+            kfn_plain_512 = masked   ? (void*)fused_admm_kernel<false, Model, Constraint, true, true, 512, MULTI, QNL_WIDTH>
+                          : per_node ? (void*)fused_admm_kernel<false, Model, Constraint, true, false, 512, MULTI, QNL_WIDTH>
+                                     : (void*)fused_admm_kernel<false, Model, Constraint, false, false, 512, MULTI, QNL_WIDTH>;
         }
 
         int nl = 1;
@@ -1412,14 +1498,14 @@ private:
 
         bool ok = false;
         if constexpr (Traits::USE_SMEM_CACHE) {
-            void* const kfn_cache_1024 = masked   ? (void*)fused_admm_kernel<true, Model, Constraint, true, true, 1024, MULTI>
-                                       : per_node ? (void*)fused_admm_kernel<true, Model, Constraint, true, false, 1024, MULTI>
-                                                  : (void*)fused_admm_kernel<true, Model, Constraint, false, false, 1024, MULTI>;
+            void* const kfn_cache_1024 = masked   ? (void*)fused_admm_kernel<true, Model, Constraint, true, true, 1024, MULTI, QNL_WIDTH>
+                                       : per_node ? (void*)fused_admm_kernel<true, Model, Constraint, true, false, 1024, MULTI, QNL_WIDTH>
+                                                  : (void*)fused_admm_kernel<true, Model, Constraint, false, false, 1024, MULTI, QNL_WIDTH>;
             void* kfn_cache_512 = nullptr;
             if constexpr (NX_BAR <= 512) {
-                kfn_cache_512 = masked   ? (void*)fused_admm_kernel<true, Model, Constraint, true, true, 512, MULTI>
-                              : per_node ? (void*)fused_admm_kernel<true, Model, Constraint, true, false, 512, MULTI>
-                                         : (void*)fused_admm_kernel<true, Model, Constraint, false, false, 512, MULTI>;
+                kfn_cache_512 = masked   ? (void*)fused_admm_kernel<true, Model, Constraint, true, true, 512, MULTI, QNL_WIDTH>
+                              : per_node ? (void*)fused_admm_kernel<true, Model, Constraint, true, false, 512, MULTI, QNL_WIDTH>
+                                         : (void*)fused_admm_kernel<true, Model, Constraint, false, false, 512, MULTI, QNL_WIDTH>;
             }
             if (pick_tier(kfn_cache_1024, kfn_cache_512, true, out_kfn, nl)) {
                 out_cache = true;
@@ -1599,26 +1685,43 @@ private:
 
         for (int sq = 0; sq < opts_.sqp_iterations; ++sq) {
             const int* sqp_done_ro = (use_sqp_exit && sq > 0) ? d_sqp_done_ : nullptr;
+            const CostParams* stage_cost_p = stage_cost_p_set_ ? d_stage_cost_p_ : nullptr;
+            const unsigned*   stage_cmask  = stage_cost_mask_set_ ? d_stage_cost_mask_ : nullptr;
             if constexpr (!Traits::IS_LTI) {
                 if constexpr (Traits::USE_WARP_LIN) {
-                    using Layout = WarpLinLayout<Model>;
-                    linearization_kernel_warp<Model, PerNode, MULTI><<<dim3((N_ + Layout::WPB - 1) / Layout::WPB, K_), 32 * Layout::WPB, Layout::SMEM, stream_>>>(
+                    using Layout = WarpLinLayout<Model, CostPolicy>;
+                    linearization_kernel_warp<Model, PerNode, MULTI, CostPolicy><<<dim3((N_ + Layout::WPB - 1) / Layout::WPB, K_), 32 * Layout::WPB, Layout::SMEM, stream_>>>(
                         N_, opts_.dt, x_traj, d_sv_, model_params_,
-                        d_A_, d_B_, d_Et_, d_Hi_, d_ATr_, d_JB_, sqp_done_ro
+                        d_A_, d_B_, d_Et_, d_Hi_, d_ATr_, d_JB_, sqp_done_ro,
+                        cost_params_, stage_cost_p, stage_cmask, d_q_nl_
                     );
                     CUDA_MPC_CHECK(cudaGetLastError());
-                    constexpr auto lin = &linearization_kernel_warp<Model, PerNode, MULTI>;
-                    note_param_node(lin, ParamKind::ModelParams, arg_of<ModelParams>(lin));
+                    constexpr auto lin = &linearization_kernel_warp<Model, PerNode, MULTI, CostPolicy>;
+                    const cudaGraphNode_t node = last_captured_node();
+                    add_param_node(node, arity(lin), 4, ParamKind::ModelParams);
+                    if constexpr (HAS_NL_COST) add_param_node(node, arity(lin), 12, ParamKind::CostParams);
                 } else {
                     constexpr int LIN_THREADS = 128;
-                    linearization_kernel_thread<Model, PerNode, MULTI><<<dim3((N_ + LIN_THREADS - 1) / LIN_THREADS, K_), LIN_THREADS, 0, stream_>>>(
+                    linearization_kernel_thread<Model, PerNode, MULTI, CostPolicy><<<dim3((N_ + LIN_THREADS - 1) / LIN_THREADS, K_), LIN_THREADS, 0, stream_>>>(
                         N_, opts_.dt, x_traj, d_sv_, model_params_,
-                        d_A_, d_B_, d_Et_, d_Hi_, d_ATr_, d_JB_, sqp_done_ro
+                        d_A_, d_B_, d_Et_, d_Hi_, d_ATr_, d_JB_, sqp_done_ro,
+                        cost_params_, stage_cost_p, stage_cmask, d_q_nl_
                     );
                     CUDA_MPC_CHECK(cudaGetLastError());
-                    constexpr auto lin = &linearization_kernel_thread<Model, PerNode, MULTI>;
-                    note_param_node(lin, ParamKind::ModelParams, arg_of<ModelParams>(lin));
+                    constexpr auto lin = &linearization_kernel_thread<Model, PerNode, MULTI, CostPolicy>;
+                    const cudaGraphNode_t node = last_captured_node();
+                    add_param_node(node, arity(lin), 4, ParamKind::ModelParams);
+                    if constexpr (HAS_NL_COST) add_param_node(node, arity(lin), 12, ParamKind::CostParams);
                 }
+            } else if constexpr (HAS_NL_COST) {
+                using LLayout = LtiCostLayout<Model, CostPolicy>;
+                nonlinear_cost_lti_kernel<Model, CostPolicy, PerNode, MULTI><<<dim3((N_ + LLayout::WPB - 1) / LLayout::WPB, K_), 32 * LLayout::WPB, LLayout::SMEM, stream_>>>(
+                    N_, x_traj, d_sv_, d_A_, d_Hi_, d_q_nl_, sqp_done_ro,
+                    cost_params_, stage_cost_p, stage_cmask
+                );
+                CUDA_MPC_CHECK(cudaGetLastError());
+                constexpr auto lti_c = &nonlinear_cost_lti_kernel<Model, CostPolicy, PerNode, MULTI>;
+                add_param_node(last_captured_node(), arity(lti_c), 7, ParamKind::CostParams);
             }
 
             if constexpr (Constraint::COPIES > 0 && Constraint::DATA_SIZE > 0 && detail::traj_dependent_of<Constraint>::value) {
@@ -1677,7 +1780,8 @@ private:
                 (void*)&stage_mask,
                 (void*)&sqp_t,
                 (void*)&sqp_done,
-                (void*)&ref_stride
+                (void*)&ref_stride,
+                (void*)&d_q_nl_
             };
 
             CUDA_MPC_CHECK(cudaLaunchCooperativeKernel(
@@ -1741,7 +1845,7 @@ private:
         CUDA_MPC_CHECK(cudaMemcpy(d_B_,  fB.data(), fB.size() * sizeof(float), cudaMemcpyHostToDevice));
         CUDA_MPC_CHECK(cudaMemcpy(d_Et_, fE.data(), fE.size() * sizeof(float), cudaMemcpyHostToDevice));
 
-        const size_t hi_per_b = !stage_q_unscaled_.empty() ? (size_t)N_ : (size_t)2;
+        const size_t hi_per_b = (HAS_NL_COST || !stage_q_unscaled_.empty()) ? (size_t)N_ : (size_t)2;
         std::vector<float> fATr_all((size_t)K_ * Traits::SZ_ATR);
         std::vector<float> fHi_all((size_t)K_ * hi_per_b * Traits::SZ_HI);
         std::vector<float> fJB_all((size_t)K_ * Traits::SZ_JB);
@@ -1780,6 +1884,11 @@ private:
                     }
                     host_cholesky_inverse(Hk, Hik, NX_BAR);
                     for (int m = 0; m < NX_BAR * NX_BAR; ++m) dst_hi[(size_t)k * Traits::SZ_HI + m] = (float)Hik[m];
+                }
+            } else if constexpr (HAS_NL_COST) {
+                for (int k = 0; k < N_; ++k) {
+                    const auto& src = (k == N_ - 1) ? HiT : Hi;
+                    for (int m = 0; m < NX_BAR * NX_BAR; ++m) dst_hi[(size_t)k * Traits::SZ_HI + m] = (float)src[m];
                 }
             } else {
                 for (int r = 0; r < NX_BAR; ++r) {
@@ -1832,9 +1941,10 @@ private:
     int N_ = 0;
     int K_ = 1;
 
-    std::vector<ParamNode> param_nodes_; // nodes of sqp_graph_ that take model_params_ / constraint_params_
+    std::vector<ParamNode> param_nodes_; // nodes of sqp_graph_ that take model_params_ / constraint_params_ / cost_params_
     ModelParams      model_params_{};
     ConstraintParams constraint_params_{};
+    CostParams       cost_params_{};
     SolverOptions    opts_{};
     SolveStats       stats_{};
 
@@ -1848,7 +1958,7 @@ private:
     float *d_Ref_          = nullptr;
     float *d_Output_       = nullptr, *d_Output_best_ = nullptr, *d_x0u0_ = nullptr;
     float *d_A_ = nullptr, *d_B_ = nullptr, *d_Et_ = nullptr;
-    float *d_Hi_ = nullptr, *d_ATr_ = nullptr, *d_JB_ = nullptr;
+    float *d_Hi_ = nullptr, *d_ATr_ = nullptr, *d_JB_ = nullptr, *d_q_nl_ = nullptr;
     unsigned *d_exch_X_ = nullptr, *d_exch_ZVL_ = nullptr;
     float *d_block_residuals_ = nullptr;
     int   *d_converged_ = nullptr;
@@ -1897,6 +2007,12 @@ private:
     unsigned* d_stage_mask_ = nullptr;
     std::vector<unsigned> stage_mask_;
     bool stage_mask_set_ = false;
+
+    CostParams* d_stage_cost_p_ = nullptr;
+    bool stage_cost_p_set_ = false;
+    unsigned* d_stage_cost_mask_ = nullptr;
+    std::vector<unsigned> stage_cost_mask_;
+    bool stage_cost_mask_set_ = false;
 
     // True when per-node bounds, cost weights, constraint parameters or an on/off mask are set (selects
     // the PerNode ADMM kernel; the mask also selects its UseMask variant)
@@ -2153,11 +2269,12 @@ private:
 // for LTI models, node 0 keeps them from the previous plan. Constraint parameters are the ones you
 // fill for your model (Constraint::Params). predicted_trajectory_full() also returns the hidden entries.
 template <typename Model, typename Constraint = BoxConstraint<Model>, bool MULTI = false,
+          typename CostPolicy = NoNonlinearCost,
           bool LIFT = (detail::aux_of<Constraint>::value > 0)>
-class MPCSolver : public MPCSolverCore<Model, detail::device_t<Constraint>, MULTI>,
-                  public detail::SolverFrontend<MPCSolver<Model, Constraint, MULTI, LIFT>,
+class MPCSolver : public MPCSolverCore<Model, detail::device_t<Constraint>, MULTI, CostPolicy>,
+                  public detail::SolverFrontend<MPCSolver<Model, Constraint, MULTI, CostPolicy, LIFT>,
                                                 ModelTraits<Model>::NX, ModelTraits<Model>::NU> {
-    using Core  = MPCSolverCore<Model, detail::device_t<Constraint>, MULTI>;
+    using Core  = MPCSolverCore<Model, detail::device_t<Constraint>, MULTI, CostPolicy>;
     using Dev   = detail::device_form<Constraint>;
     using Front = detail::SolverFrontend<MPCSolver, ModelTraits<Model>::NX, ModelTraits<Model>::NU>;
     friend Front;
@@ -2227,9 +2344,9 @@ private:
     void front_stage_cost(const std::vector<float>& q) { Core::set_stage_cost(q); }
 };
 
-template <typename Model, typename Constraint, bool MULTI>
-class MPCSolver<Model, Constraint, MULTI, true>
-    : public detail::SolverFrontend<MPCSolver<Model, Constraint, MULTI, true>,
+template <typename Model, typename Constraint, bool MULTI, typename CostPolicy>
+class MPCSolver<Model, Constraint, MULTI, CostPolicy, true>
+    : public detail::SolverFrontend<MPCSolver<Model, Constraint, MULTI, CostPolicy, true>,
                                     ModelTraits<Model>::NX, ModelTraits<Model>::NU> {
     using Front = detail::SolverFrontend<MPCSolver, ModelTraits<Model>::NX, ModelTraits<Model>::NU>;
     friend Front;
@@ -2238,6 +2355,7 @@ public:
     using Traits           = ModelTraits<Model>;
     using ModelParams      = typename Traits::Params;
     using ConstraintParams = typename Constraint::Params;
+    using CostParams       = typename CostPolicy::Params;
 
     static constexpr int NX      = Traits::NX;
     static constexpr int NU      = Traits::NU;
@@ -2247,7 +2365,8 @@ public:
     static constexpr int NUM_HIDDEN = detail::aux_of<Constraint>::value;
     using LiftedModel      = WithPassiveInputs<Model, NUM_HIDDEN>;
     using LiftedConstraint = typename detail::rebind_of<detail::device_t<Constraint>, LiftedModel, NX_BAR, NX_BAR>::type;
-    using Core             = MPCSolverCore<LiftedModel, LiftedConstraint, MULTI>;
+    using LiftedCost       = typename detail::rebind_cost<CostPolicy, LiftedModel, NX_BAR>::type;
+    using Core             = MPCSolverCore<LiftedModel, LiftedConstraint, MULTI, LiftedCost>;
     static constexpr int FULL_NX_BAR = Core::NX_BAR;
     static constexpr int FULL_NU     = Core::NU;
 
@@ -2270,6 +2389,15 @@ public:
         cons_params_ = p;
         this->template front_box<Constraint>(p);
     }
+
+    // Nonlinear cost parameters / per-node mask (same layout as LiftedCost::Params)
+    void set_cost_params(const CostParams& p) { core_.set_cost_params(p); }
+    void set_stage_cost_params(const std::vector<CostParams>& per_node) { core_.set_stage_cost_params(per_node); }
+    void clear_stage_cost_params() { core_.clear_stage_cost_params(); }
+    static constexpr int num_nonlinear_costs() { return CostPolicy::NUM_TERMS; }
+    void set_stage_cost_mask(const std::vector<unsigned>& per_node) { core_.set_stage_cost_mask(per_node); }
+    void clear_stage_cost_mask() { core_.clear_stage_cost_mask(); }
+    const std::vector<unsigned>& stage_cost_mask() const { return core_.stage_cost_mask(); }
 
     // Options with the model's sizes; see lift_options for the hidden entries
     void set_options(const SolverOptions& opts) {
@@ -2547,7 +2675,7 @@ private:
 
 // K >= 2 solves at once, one per branch: MultiBranchMPCSolver<Model, Constraint> solver(N, K). The same
 // problem, options and calls as MPCSolver, plus the branch functions (docs/multi_branch.md).
-template <typename Model, typename Constraint = BoxConstraint<Model>>
-using MultiBranchMPCSolver = MPCSolver<Model, Constraint, true>;
+template <typename Model, typename Constraint = BoxConstraint<Model>, typename CostPolicy = NoNonlinearCost>
+using MultiBranchMPCSolver = MPCSolver<Model, Constraint, true, CostPolicy>;
 
 } // namespace cuda_mpc

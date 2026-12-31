@@ -31,6 +31,8 @@ LIMITS = {
     "drift_parking": (1, 32, 26),
     "franka_peg_in_hole": (1, 12, 7),
     "franka_pick_and_insert": (1, 6, 3),
+    "franka_taskspace_fk": (1, 22, 14),
+    "mpcc_racing": (1, 102, 79),
     "orbital_docking": (1, 113, 81),
     "parallel_parking": (1, 34, 28),
     "pendulum": (1, 384, 384),
@@ -63,12 +65,12 @@ class _Problem(Exception):
 
 
 def problem_of(example):
-    """Model and constraints of an example."""
+    """Model, constraints and nonlinear costs of an example."""
     if example == "pendulum":  # a C++ example; the smallest model, and the first to notice a few more registers
-        return cuda_mpc.models.pendulum(), [cuda_mpc.Box(u_min=[-30.0], u_max=[30.0])]
+        return cuda_mpc.models.pendulum(), [cuda_mpc.Box(u_min=[-30.0], u_max=[30.0])], None
 
     def stop(model, N, constraints=None, **options):
-        raise _Problem(model, constraints)
+        raise _Problem(model, constraints, options.get("costs"))
 
     compile_solver, argv = cuda_mpc.compile_solver, sys.argv
     cuda_mpc.compile_solver, sys.argv = stop, [example]
@@ -82,10 +84,10 @@ def problem_of(example):
     raise RuntimeError(f"{example} did not call compile_solver")
 
 
-def fits(model, constraints, branches, N):
+def fits(model, constraints, costs, branches, N):
     """(the solver runs with horizon N, and in the fast shared memory)"""
     try:
-        solver = cuda_mpc.compile_solver(model, N=N, constraints=constraints, num_branches=branches)
+        solver = cuda_mpc.compile_solver(model, N=N, constraints=constraints, costs=costs, num_branches=branches)
         solver.set_options(sqp_iterations=1, admm_iterations=1)
         solver.set_cost(Q=[1.0] * model.nx, R=[1.0] * model.nu)
         _, stats = solver.solve([0.1] * model.nx, [0.0] * model.nu)
@@ -115,10 +117,10 @@ def main():
 
     passed = True
     for example, (branches, *limits) in LIMITS.items():
-        model, constraints = problem_of(example)
+        problem = problem_of(example)
         for kind, name in enumerate(("fits", "fast memory")):
             def ok(per_sm):
-                return fits(model, constraints, branches, per_sm * sms)[kind]
+                return fits(*problem, branches, per_sm * sms)[kind]
 
             limit = limits[kind]
             good = ok(limit) if not measure else True

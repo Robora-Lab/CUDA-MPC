@@ -22,6 +22,7 @@
 #include "constraints/obca_constraint.cuh"
 #include "constraints/swarm_constraint.cuh"
 #include "constraints/composite_constraint.cuh"
+#include "cost.cuh"
 #include "kernels/trajectory_kernels.cuh"
 #include "kernels/linearization_kernels.cuh"
 #include "kernels/admm_kernels.cuh"

@@ -25,6 +25,7 @@ from typing import Dict, List, Optional, Sequence, Tuple, Union
 import numpy as np
 
 from .constraints import Box, ConstraintSpec
+from .costs import CostSpec
 from .models import ModelSpec
 
 _PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -229,6 +230,7 @@ class MPCSolver:
         model: ModelSpec,
         constraints: List[ConstraintSpec],
         num_branches: int = 1,
+        costs: Optional[List[CostSpec]] = None,
     ):
         self._lib = lib
         self.N = int(N)
@@ -239,6 +241,7 @@ class MPCSolver:
         self.nu_ctrl = model.eff_nu_ctrl
         self.nx_bar = model.nx_bar
         self._constraints = list(constraints)
+        self._costs = list(costs) if costs else []
 
         f32p = ctypes.POINTER(ctypes.c_float)
         vp = ctypes.c_void_p
@@ -308,6 +311,24 @@ class MPCSolver:
         self._lib.cmpc_clear_stage_cost.argtypes = [vp]
         self._lib.cmpc_clear_stage_cost.restype = ctypes.c_int
 
+        self._lib.cmpc_num_cost_params.argtypes = []
+        self._lib.cmpc_num_cost_params.restype = ctypes.c_int
+
+        self._lib.cmpc_set_cost_params.argtypes = [vp, f32p, ctypes.c_int]
+        self._lib.cmpc_set_cost_params.restype = ctypes.c_int
+
+        self._lib.cmpc_set_stage_cost_params.argtypes = [vp, f32p, ctypes.c_int]
+        self._lib.cmpc_set_stage_cost_params.restype = ctypes.c_int
+
+        self._lib.cmpc_clear_stage_cost_params.argtypes = [vp]
+        self._lib.cmpc_clear_stage_cost_params.restype = ctypes.c_int
+
+        self._lib.cmpc_set_stage_cost_mask.argtypes = [vp, ctypes.POINTER(ctypes.c_uint32)]
+        self._lib.cmpc_set_stage_cost_mask.restype = ctypes.c_int
+
+        self._lib.cmpc_clear_stage_cost_mask.argtypes = [vp]
+        self._lib.cmpc_clear_stage_cost_mask.restype = ctypes.c_int
+
         self._lib.cmpc_solve.argtypes = [vp, f32p, f32p, ctypes.c_int, f32p, ctypes.POINTER(_CSolveStats)]
         self._lib.cmpc_solve.restype = ctypes.c_int
 
@@ -354,6 +375,9 @@ class MPCSolver:
         self._n_params = int(self._lib.cmpc_num_params())
         self._compiled_types = [c.cpp_type(self.model.name, self.nx_bar) for c in self._constraints]
         self._masked = False  # a per-node on/off mask is in effect
+        self._n_cost_params = int(self._lib.cmpc_num_cost_params())
+        self._compiled_cost_types = [c.cpp_type(self.model.name, self.nx_bar) for c in self._costs]
+        self._cost_masked = False
         self._handle = self._lib.cmpc_create(self.N, self.num_branches)
         if not self._handle:
             raise RuntimeError(f"Failed to create CUDA MPCSolver instance: {self._last_error()}")
@@ -362,6 +386,11 @@ class MPCSolver:
             self.set_constraint_params(self._constraints)
             if any(c.nodes is not None for c in self._constraints):
                 self.set_stage_constraint_mask(self._initial_mask())
+
+        if self._costs:
+            self.set_cost_params(self._costs)
+            if any(c.nodes is not None for c in self._costs):
+                self.set_stage_cost_mask(self._initial_cost_mask())
 
     def _last_error(self) -> str:
         msg = self._lib.cmpc_last_error()
@@ -721,6 +750,132 @@ class MPCSolver:
         """Return to Q / Q_terminal of set_cost_and_bounds."""
         self._check(self._lib.cmpc_clear_stage_cost(self._handle))
 
+    @property
+    def num_nonlinear_costs(self) -> int:
+        """Number of compiled nonlinear cost terms (switched by set_stage_cost_mask)."""
+        return len(self._costs)
+
+    def _checked_cost_layout(self, specs, where: str) -> List[np.ndarray]:
+        specs = [specs] if isinstance(specs, CostSpec) else list(specs)
+        names = lambda cs: [type(c).__name__ for c in cs]
+        if len(specs) != len(self._costs) or any(type(a) is not type(b) for a, b in zip(specs, self._costs)):
+            raise ValueError(f"{where}: costs {names(specs)} differ from the compiled list {names(self._costs)}; "
+                             "the list's layout is fixed when compiling, only parameter/weight values can change")
+        for i, (a, tb) in enumerate(zip(specs, self._compiled_cost_types)):
+            ta = tb if a is self._costs[i] else a.cpp_type(self.model.name, self.nx_bar)
+            if ta != tb:
+                raise ValueError(f"{where}: cost {i} ({type(a).__name__}) has compile-time arguments "
+                                 f"other than the compiled one: {ta} vs {tb}")
+        chunks = [c.pack_params(self.nx_bar) for c in specs]
+        n = sum(len(c) for c in chunks)
+        if n != self._n_cost_params:
+            raise ValueError(f"{where}: {n} parameter values, the compiled cost list has {self._n_cost_params}")
+        return chunks
+
+    def _checked_cost_row(self, specs, where: str, packed: dict) -> np.ndarray:
+        if len(specs) == len(self._costs):
+            specs = [self._costs[c] if s is None else s for c, s in enumerate(specs)]
+        keys = [(id(s), c) for c, s in enumerate(specs)]
+        if all(key in packed for key in keys):
+            chunks = [packed[key] for key in keys]
+        else:
+            chunks = self._checked_cost_layout(specs, where)
+            packed.update(zip(keys, chunks))
+        return np.concatenate(chunks).astype(np.float32, copy=False) if chunks else np.zeros(0, dtype=np.float32)
+
+    def _upload_stage_cost_params(self, rows):
+        packed = np.ascontiguousarray(rows, dtype=np.float32)
+        if self._n_cost_params == 0:
+            packed = np.zeros(1, dtype=np.float32)
+        self._check(self._lib.cmpc_set_stage_cost_params(
+            self._handle, packed.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), self._n_cost_params
+        ))
+
+    def _initial_cost_mask(self) -> np.ndarray:
+        on = np.ones((self.N + 1, len(self._costs)), dtype=bool)
+        for c, spec in enumerate(self._costs):
+            if spec.nodes is not None:
+                bad = [k for k in spec.nodes if not 0 <= k <= self.N]
+                if bad:
+                    raise ValueError(f"{type(spec).__name__}.at_nodes: nodes {bad} outside 0..N = 0..{self.N}")
+                on[:, c] = False
+                on[spec.nodes, c] = True
+        return on
+
+    def set_cost_params(self, costs: Union[CostSpec, Sequence[CostSpec]]):
+        """New parameters and weights of the nonlinear costs, without recompiling: the same list of costs as given to
+        compile_solver, with other values."""
+        chunks = self._checked_cost_layout(costs, "set_cost_params")
+        packed = np.ascontiguousarray(np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32), dtype=np.float32)
+        ptr = packed.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if len(packed) > 0 else ctypes.POINTER(ctypes.c_float)()
+        self._check(self._lib.cmpc_set_cost_params(self._handle, ptr, len(packed)))
+
+    def pack_cost_params(self, costs: Union[CostSpec, Sequence[CostSpec]]) -> np.ndarray:
+        """Pack one node's nonlinear cost parameters into a row for set_stage_cost_params' fast path."""
+        specs = [costs] if isinstance(costs, CostSpec) else list(costs)
+        return self._checked_cost_row(specs, "pack_cost_params", {})
+
+    def set_stage_cost_params(self, per_node):
+        """Per-node nonlinear cost parameters: N+1 cost lists (entry k for horizon node k; entry 0 is
+        unused), or an (N+1, n_cost_params) array of rows from pack_cost_params. A None entry in a node's
+        list disables that nonlinear cost at that node."""
+        if isinstance(per_node, np.ndarray):
+            if per_node.shape != (self.N + 1, self._n_cost_params):
+                raise ValueError(f"set_stage_cost_params: packed rows must have shape (N+1, n_cost_params) = "
+                                 f"({self.N + 1}, {self._n_cost_params}), got {per_node.shape}")
+            self._upload_stage_cost_params(per_node)
+            return
+        if len(per_node) != self.N + 1:
+            raise ValueError(f"set_stage_cost_params: expected N+1 = {self.N + 1} cost lists, got {len(per_node)}")
+        rows = np.empty((self.N + 1, self._n_cost_params), dtype=np.float32)
+        on = self._initial_cost_mask()
+        done, packed = {}, {}
+        for k, node in enumerate(per_node):
+            key = id(node)
+            if key not in done:
+                specs = [node] if (node is None or isinstance(node, CostSpec)) else list(node)
+                off = [c for c, spec in enumerate(specs) if spec is None] if len(specs) == len(self._costs) else []
+                done[key] = (self._checked_cost_row(specs, f"set_stage_cost_params: node {k}", packed), off)
+            rows[k], off = done[key]
+            if off:
+                on[k, off] = False
+        self._upload_stage_cost_params(rows)
+        if self._cost_masked or not on.all():
+            self.set_stage_cost_mask(on)
+
+    def clear_stage_cost_params(self):
+        """Return to set_cost_params' shared values at every node."""
+        self._check(self._lib.cmpc_clear_stage_cost_params(self._handle))
+
+    def set_stage_cost_mask(self, mask):
+        """Per-node nonlinear cost on/off switch. mask is either a bool array of shape
+        (N+1, num_nonlinear_costs) or an integer array of N+1 bitmasks (bit c = cost c)."""
+        m = np.asarray(mask)
+        nc = len(self._costs)
+        if m.dtype == bool:
+            if m.shape != (self.N + 1, nc):
+                raise ValueError(f"set_stage_cost_mask: bool mask must have shape (N+1, num_nonlinear_costs) = "
+                                 f"({self.N + 1}, {nc}), got {m.shape}")
+            bits = (m.astype(np.uint64) << np.arange(nc, dtype=np.uint64)).sum(axis=1)
+        else:
+            if m.shape != (self.N + 1,):
+                raise ValueError(f"set_stage_cost_mask: integer mask must have N+1 = {self.N + 1} entries, got shape {m.shape}")
+            if not np.issubdtype(m.dtype, np.integer):
+                raise ValueError("set_stage_cost_mask: mask must be a bool table or integer bitmasks")
+            bits = m.astype(np.int64)
+            if (bits < 0).any() and not (bits == -1).all():
+                raise ValueError("set_stage_cost_mask: negative bitmask entries")
+        packed = np.ascontiguousarray(np.asarray(bits).astype(np.uint64) & np.uint64(0xFFFFFFFF), dtype=np.uint32)
+        self._check(self._lib.cmpc_set_stage_cost_mask(
+            self._handle, packed.ctypes.data_as(ctypes.POINTER(ctypes.c_uint32))
+        ))
+        self._cost_masked = True
+
+    def clear_stage_cost_mask(self):
+        """Enable every nonlinear cost at every node 1..N again."""
+        self._check(self._lib.cmpc_clear_stage_cost_mask(self._handle))
+        self._cost_masked = False
+
     def set_initial_trajectory(self, init_traj: np.ndarray):
         """The plan the next solve starts from: (N+1, NX + NU) stage rows, used as given (row k at node
         k, no shift). Node 0 gets x_curr and u_prev of that solve."""
@@ -928,8 +1083,13 @@ class MPCSolver:
         return out
 
 
-def _generate_wrapper_cu(model: ModelSpec, constraints: List[ConstraintSpec], multi_branch: bool = False) -> str:
-    solver = "MultiBranchMPCSolver" if multi_branch else "MPCSolver"
+def _generate_wrapper_cu(
+    model: ModelSpec,
+    constraints: List[ConstraintSpec],
+    multi_branch: bool = False,
+    costs: Optional[List[CostSpec]] = None,
+) -> str:
+    costs = list(costs) if costs else []
     nx_bar = model.nx_bar
     n_params = 0  # floats of the packed parameters (MPCSolver.set_constraint_params), checked on every call
     if len(constraints) == 0 or (len(constraints) == 1 and isinstance(constraints[0], Box)):
@@ -950,14 +1110,35 @@ def _generate_wrapper_cu(model: ModelSpec, constraints: List[ConstraintSpec], mu
 
     unpack_body = "\n    ".join(unpack_lines) if unpack_lines else "(void)p; (void)n;"
 
-    # File-scope code some constraints need (e.g. a NonlinearInequality's g struct), each emitted once
+    # Nonlinear cost policy (zero overhead NoNonlinearCost when costs is empty)
+    n_cost_params = 0
+    if len(costs) == 0:
+        cost_alias = "cuda_mpc::NoNonlinearCost"
+        cost_unpack_lines = ["(void)p; (void)n;"]
+    elif len(costs) == 1:
+        cost_alias = costs[0].cpp_type(model.name, nx_bar)
+        cost_unpack_lines, n_cost_params = costs[0].cpp_unpack_params("cp", "p", 0, nx_bar)
+    else:
+        c_inner = ",\n    ".join(c.cpp_type(model.name, nx_bar) for c in costs)
+        cost_alias = f"cuda_mpc::CompositeCost<\n    {model.name},\n    {c_inner}\n>"
+        cost_unpack_lines = []
+        coff = 0
+        for idx, c in enumerate(costs):
+            lines, coff = c.cpp_unpack_params(f"cp.template get<{idx}>()", "p", coff, nx_bar)
+            cost_unpack_lines.extend(lines)
+        n_cost_params = coff
+
+    cost_unpack_body = "\n    ".join(cost_unpack_lines) if cost_unpack_lines else "(void)p; (void)n;"
+
+    # File-scope code constraints/costs need (e.g. NonlinearInequality / NonlinearCost structs), each emitted once
     preambles = []
-    for c in constraints:
+    for c in list(constraints) + list(costs):
         code = c.cpp_preamble(model.name, nx_bar)
         if code and code not in preambles:
             preambles.append(code)
     preamble = "\n".join(preambles)
 
+    multi_flag = "true" if multi_branch else "false"
     return f"""
 #include <cuda_mpc/cuda_mpc.cuh>
 #include <cstring>
@@ -969,8 +1150,10 @@ def _generate_wrapper_cu(model: ModelSpec, constraints: List[ConstraintSpec], mu
 {preamble}
 
 using PyConstraint = {cons_alias};
-constexpr int CMPC_N_PARAMS = {n_params}; // floats of the packed constraint parameters
-using PySolver     = cuda_mpc::{solver}<{model.name}, PyConstraint>;
+using PyCost       = {cost_alias};
+constexpr int CMPC_N_PARAMS      = {n_params}; // floats of the packed constraint parameters
+constexpr int CMPC_N_COST_PARAMS = {n_cost_params}; // floats of the packed nonlinear cost parameters
+using PySolver     = cuda_mpc::MPCSolver<{model.name}, PyConstraint, {multi_flag}, PyCost>;
 
 struct CSolveStats {{
     double solve_ms;
@@ -1179,6 +1362,47 @@ int cmpc_clear_stage_cost(void* h) {{ return cmpc_guard([&] {{
     static_cast<PySolver*>(h)->clear_stage_cost();
 }}); }}
 
+int cmpc_num_cost_params() {{ return CMPC_N_COST_PARAMS; }}
+
+int cmpc_set_cost_params(void* h, const float* p, int n) {{ return cmpc_guard([&] {{
+    if (n != CMPC_N_COST_PARAMS)
+        throw std::invalid_argument("[cuda_mpc] set_cost_params: " + std::to_string(n) + " parameter values, the compiled "
+                                    "cost list has " + std::to_string(CMPC_N_COST_PARAMS));
+    typename PyCost::Params cp{{}};
+    {cost_unpack_body}
+    static_cast<PySolver*>(h)->set_cost_params(cp);
+}}); }}
+
+int cmpc_set_stage_cost_params(void* h, const float* p_all, int stride) {{ return cmpc_guard([&] {{
+    auto* s = static_cast<PySolver*>(h);
+    if (stride != CMPC_N_COST_PARAMS)
+        throw std::invalid_argument("[cuda_mpc] set_stage_cost_params: " + std::to_string(stride) + " parameter values per node, "
+                                    "the compiled cost list has " + std::to_string(CMPC_N_COST_PARAMS));
+    const int nodes = s->horizon() + 1;
+    std::vector<typename PyCost::Params> per_node((size_t)nodes);
+    for (int node = 0; node < nodes; ++node) {{
+        const float* p = p_all + (size_t)node * stride;
+        const int n = stride;
+        auto& cp = per_node[(size_t)node];
+        (void)p; (void)n; (void)cp;
+        {cost_unpack_body}
+    }}
+    s->set_stage_cost_params(per_node);
+}}); }}
+
+int cmpc_clear_stage_cost_params(void* h) {{ return cmpc_guard([&] {{
+    static_cast<PySolver*>(h)->clear_stage_cost_params();
+}}); }}
+
+int cmpc_set_stage_cost_mask(void* h, const unsigned* mask) {{ return cmpc_guard([&] {{
+    auto* s = static_cast<PySolver*>(h);
+    s->set_stage_cost_mask(std::vector<unsigned>(mask, mask + (s->horizon() + 1)));
+}}); }}
+
+int cmpc_clear_stage_cost_mask(void* h) {{ return cmpc_guard([&] {{
+    static_cast<PySolver*>(h)->clear_stage_cost_mask();
+}}); }}
+
 int cmpc_set_init_traj(void* h, const float* init_traj) {{ return cmpc_guard([&] {{
     auto* s = static_cast<PySolver*>(h);
     const size_t sz = (size_t)(s->horizon() + 1) * ({model.name}::NX + {model.name}::NU);
@@ -1365,12 +1589,13 @@ def compile_solver(
     cache_dir: Optional[str] = None,
     verbose: bool = False,
     num_branches: int = 1,
+    costs: Optional[Union[CostSpec, Sequence[CostSpec]]] = None,
 ) -> MPCSolver:
-    """Build a solver for a model and its constraints.
+    """Build a solver for a model, its constraints, and optional nonlinear cost terms.
 
     The first call compiles it for your GPU with nvcc, which can take from seconds to minutes. Later calls
-    with the same model, constraint types and GPU load it from the cache; N and the constraints'
-    parameters (limits, obstacles, ...) can change without recompiling.
+    with the same model, constraint/cost types and GPU load it from the cache; N, constraint parameters
+    (limits, obstacles, ...) and nonlinear cost parameters/weights can change without recompiling.
 
     Args:
         model: the system, a ModelSpec.
@@ -1382,6 +1607,8 @@ def compile_solver(
         verbose: print the nvcc command when compiling.
         num_branches: K > 1 solves the problem from K starting plans at once and returns the best result, see
             help(cuda_mpc.BranchConfig).
+        costs: an optional nonlinear cost (NonlinearCost or ScalarNonlinearCost) or list of them, added on
+            top of the quadratic stage cost from set_cost(). Default: None (zero overhead).
 
     Returns:
         MPCSolver. Next: set_options, set_cost, set_reference, then solve. See help(cuda_mpc) for a
@@ -1396,6 +1623,13 @@ def compile_solver(
     else:
         cons_list = list(constraints)
 
+    if costs is None:
+        cost_list: List[CostSpec] = []
+    elif isinstance(costs, CostSpec):
+        cost_list = [costs]
+    else:
+        cost_list = list(costs)
+
     # Constraints with a cheaper equal form (e.g. a selection-type AffineSecondOrderCone, which is a
     # SecondOrderCone needing no slacks) are compiled in that form; slacks/duals that remaining
     # constraints need are placed (hidden) by the C++ MPCSolver
@@ -1407,7 +1641,7 @@ def compile_solver(
     cdir = cache_dir or os.path.join(os.path.expanduser("~"), ".cache", "cuda_mpc_py")
     os.makedirs(cdir, exist_ok=True)
 
-    src = _generate_wrapper_cu(model, cons_list, num_branches > 1)
+    src = _generate_wrapper_cu(model, cons_list, num_branches > 1, cost_list)
     # Cached solvers are kept apart by the GPU they were compiled for
     target = _visible_gpu_archs() if arch == "native" else arch
     key = hashlib.sha256((src + f"|{target}|{inc}|{_headers_digest(inc)}").encode("utf-8")).hexdigest()[:16]
@@ -1437,4 +1671,4 @@ def compile_solver(
         os.replace(tmp_so, so_path)
 
     lib = ctypes.CDLL(so_path)
-    return MPCSolver(lib, N, model, cons_list, num_branches=num_branches)
+    return MPCSolver(lib, N, model, cons_list, num_branches=num_branches, costs=cost_list)

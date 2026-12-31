@@ -213,7 +213,7 @@ __device__ __forceinline__ bool copy_used(int j, int i, unsigned mk, const float
 }
 
 template <bool CacheMats, typename Model, typename Constraint, bool PerNode = false, bool UseMask = false,
-          int MaxTpb = 1024, bool MultiBranch = false>
+          int MaxTpb = 1024, bool MultiBranch = false, int QnlWidth = 0>
 __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
     int N,
     int iterations,
@@ -255,7 +255,9 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
     float sqp_tol,
     int* __restrict__ d_sqp_done,
     // MultiBranch: offset between the branches' references (0: they share one)
-    int ref_stride = 0
+    int ref_stride = 0,
+    // Optional per-stage nonlinear cost linear term (K x N x QnlWidth), read once before ADMM loop when QnlWidth > 0
+    const float* __restrict__ global_q_nl = nullptr
 ) {
     // MultiBranch: the grid has one row of blocks per branch, each solving its branch on its own copy of every buffer.
     // The pointer arguments stay as they are and accesses add the branch offset (0 otherwise), so no extra pointer is
@@ -294,9 +296,9 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
     // Where a branch's stage data is: A, B and E do not depend on rho, so LTI models share one copy; ATr and JB do
     const auto lin_slot = [&](int k) { return Traits::IS_LTI ? 0 : branch * N + k; };
     const auto rho_slot = [&](int k) { return Traits::IS_LTI ? branch : branch * N + k; };
-    // H^-1 of an LTI model: a shared stage / terminal pair, or one per stage with per-node cost weights
+    // H^-1 of an LTI model: a shared stage / terminal pair, or one per stage with per-node / nonlinear cost
     const auto hi_slot  = [&](int k) {
-        if (Traits::IS_LTI && !(PerNode && sv_b->StageQ)) return 2 * branch + ((k == N - 1) ? 1 : 0);
+        if (Traits::IS_LTI && (QnlWidth == 0) && !(PerNode && sv_b->StageQ)) return 2 * branch + ((k == N - 1) ? 1 : 0);
         return branch * N + k;
     };
 
@@ -419,7 +421,11 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
 
         float q_val         = PerNode ? stage_cost_weights(sv_b, k_global, N)[i]
                                       : ((k_global == N - 1) ? sv_b->QFinal[i] : sv_b->QDiag[i]);
-        s_Q[curr_local_idx] = q_val * global_target_traj[ref_b + next_global_idx];
+        float q_init        = q_val * global_target_traj[ref_b + next_global_idx];
+        if constexpr (QnlWidth > 0) {
+            if (i < QnlWidth) q_init += global_q_nl[((size_t)branch * N + (size_t)k_global) * QnlWidth + i];
+        }
+        s_Q[curr_local_idx] = q_init;
         s_X[curr_local_idx] = global_x_full[traj_b + curr_global_idx];
 
         if (is_right_boundary) {

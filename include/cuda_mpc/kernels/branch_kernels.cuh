@@ -11,6 +11,7 @@
 #pragma once
 
 #include "../common.cuh"
+#include "../cost.cuh"
 #include "admm_kernels.cuh"
 #include "trajectory_kernels.cuh"
 
@@ -96,7 +97,7 @@ __device__ __forceinline__ void rk4_step(float* x, const float* u, float dt, con
 // Score every branch (blockIdx.y) on the problem as posed: the shared reference, the nonlinear dynamics and
 // the nonlinear constraints, in physical units. Each thread takes stages k = tid, tid + blockDim, ...: with
 // the planned x_k as the start of stage k, the stages are independent of each other.
-template <typename Model, typename Constraint>
+template <typename Model, typename Constraint, typename Cost = NoNonlinearCost>
 __global__ void score_branches_kernel(
     int N,
     float dt,
@@ -113,7 +114,10 @@ __global__ void score_branches_kernel(
     float rho_sum, // sum of the unscaled RhoVec
     int n_sqp_stats,
     BranchSelectorOptions sel,
-    BranchMetrics* __restrict__ metrics
+    BranchMetrics* __restrict__ metrics,
+    typename Cost::Params cost_p = {},
+    const typename Cost::Params* __restrict__ stage_cost_p = nullptr,
+    const unsigned* __restrict__ stage_cost_mask = nullptr
 ) {
     using Traits = ModelTraits<Model>;
     constexpr int NX      = Traits::NX;
@@ -159,6 +163,12 @@ __global__ void score_branches_kernel(
         }
         cons_viol = fmaxf(cons_viol, constraint_violation<Constraint>(
             w, stage_cp ? stage_cp[node] : cp, stage_mask ? stage_mask[node] : ~0u));
+        if constexpr (Cost::HAS_NONLINEAR) {
+            const float c_nl = Cost::eval(w, stage_cost_p ? stage_cost_p[node] : cost_p,
+                                          stage_cost_mask ? stage_cost_mask[node] : ~0u);
+            finite = finite && detail::is_finite_bits(c_nl);
+            cost += c_nl;
+        }
     }
 
     const float inf = __int_as_float(0x7f800000);

@@ -50,6 +50,12 @@ Constraints
     VanishingQuadratic      a limit that applies only where a variable is positive
     Here w = (x, u) is the state followed by the input: entry i is x[i], entry nx + i is u[i].
 
+Nonlinear costs
+    NonlinearCost           a sum of squares of your own functions, e.g. the hand's distance to a point
+    ScalarNonlinearCost     any smooth function, e.g. a reward for progress or a learned value function
+    Pass them as compile_solver(..., costs=[...]); they are added to set_cost. set_cost_params changes targets and
+    weights between solves, cost.at_nodes([N]) applies a cost to the last node only.
+
 Multi-Branch MPC
     compile_solver(..., num_branches=K) solves the problem from K starting plans at once and returns the best
     result, e.g. left and right around an obstacle: see set_branch_seed_trajectory, help(cuda_mpc.BranchConfig)
@@ -90,6 +96,11 @@ from .constraints import (
     SwitchComplementarity,
     VanishingQuadratic,
 )
+from .costs import (
+    CostSpec,
+    NonlinearCost,
+    ScalarNonlinearCost,
+)
 from .models import ModelSpec
 
 __all__ = [
@@ -101,6 +112,9 @@ __all__ = [
     "compile_solver",
     "models",
     "ConstraintSpec",
+    "CostSpec",
+    "NonlinearCost",
+    "ScalarNonlinearCost",
     "Box",
     "LinearInequality",
     "AffineEquality",

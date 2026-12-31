@@ -16,6 +16,8 @@ Examples
     drift_parking             car: handbrake turn into a parallel slot
     franka_peg_in_hole        Franka FR3 arm: put a held peg into a tilted hole
     franka_pick_and_insert    Franka FR3 arm: pick up a peg, then put it into a tilted hole
+    franka_taskspace_fk       Franka FR3 arm: follow a curve with the tool tip around a moving box
+    mpcc_racing               car: race a hairpin circuit, with progress as the cost
     orbital_docking           spacecraft: rendezvous and docking
     parallel_parking          car: park between two cars
     quad_flip_circle          quadrotor: fast vertical circle, upside down at the top
