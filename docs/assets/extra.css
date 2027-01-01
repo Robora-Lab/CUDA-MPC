@@ -53,8 +53,9 @@
 .hero h1 { font-size: clamp(1.5rem, 3.6vw, 2.5rem); line-height: 1.15; font-weight: 400; letter-spacing: -0.015em; margin: 0; max-width: 17em; text-wrap: balance; }
 .hero h1 em { font-style: normal; color: var(--brand); }
 .hero p { font-size: 0.85rem; line-height: 1.6; color: var(--quiet); max-width: 36rem; margin: 0.9rem 0; }
-.hero__actions { display: flex; flex-wrap: wrap; gap: 0.5rem; }
-.hero__actions a { color: inherit; font-size: 0.75rem; padding: 0.5rem 0.95rem; border: 1px solid var(--edge); border-radius: 0.2rem; }
+.hero .hero__actions { display: flex; flex-wrap: wrap; gap: 0.5rem; max-width: none; }
+.hero__actions a { display: inline-flex; align-items: center; color: inherit; font-size: 0.75rem; padding: 0.5rem 0.95rem; border: 1px solid var(--edge); border-radius: 0.2rem; }
+.hero__actions svg { width: 1.35rem; margin-right: 0.45rem; fill: #f9ab00; }
 .hero__actions a:hover { border-color: var(--blue); }
 .hero__actions a.primary { background: var(--blue); border-color: var(--blue); color: #fff; font-weight: 700; }
 .hero__actions a.primary:hover { background: #2f4fe0; border-color: #2f4fe0; }
