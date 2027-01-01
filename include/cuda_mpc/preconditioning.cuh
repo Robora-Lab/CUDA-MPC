@@ -29,7 +29,7 @@ inline std::vector<float> compute_diagonal_preconditioner(
     using Traits = ModelTraits<Model>;
     constexpr int NX     = Traits::NX;
     constexpr int NU     = Traits::NU;
-    constexpr int NU_EFF = Traits::BLOCK_DIAGONAL_DUALS ? Traits::NU_CTRL : NU;
+    constexpr int NU_EFF = Traits::NU_JAC;
     constexpr int NX_BAR = Traits::NX_BAR;
 
     std::vector<float> x0(NX, 0.0f), u0(NU, 0.0f);

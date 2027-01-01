@@ -42,6 +42,44 @@ __device__ __forceinline__ unsigned ld_relaxed_u32(const unsigned* p) {
 #endif
 }
 
+// The same for 64-bit words: a float with the iteration it belongs to, so that slots need no reset between iterations
+__device__ __forceinline__ void st_relaxed_u64(unsigned long long* p, unsigned long long v) {
+#if __CUDA_ARCH__ >= 700
+    asm volatile("st.relaxed.gpu.global.u64 [%0], %1;" :: "l"(p), "l"(v) : "memory");
+#else
+    *(volatile unsigned long long*)p = v;
+#endif
+}
+
+__device__ __forceinline__ unsigned long long ld_relaxed_u64(const unsigned long long* p) {
+#if __CUDA_ARCH__ >= 700
+    unsigned long long v;
+    asm volatile("ld.relaxed.gpu.global.u64 %0, [%1];" : "=l"(v) : "l"(p) : "memory");
+    return v;
+#else
+    return *(const volatile unsigned long long*)p;
+#endif
+}
+
+__device__ __forceinline__ void st_tagged(unsigned long long* slot, unsigned tag, float v) {
+    st_relaxed_u64(slot, ((unsigned long long)tag << 32) | (unsigned long long)__float_as_uint(v));
+}
+
+__device__ __forceinline__ float ld_tagged(const unsigned long long* slot, unsigned tag) { // waits for the tag
+    unsigned long long word;
+    do { word = ld_relaxed_u64(slot); } while ((unsigned)(word >> 32) != tag);
+    return __uint_as_float((unsigned)word);
+}
+
+// Block 0, warp 0: own + the slots 1 .. n_blocks - 1 of the other blocks, loaded in parallel (sum on lane 0)
+__device__ __forceinline__ float gather_tagged_sum(const unsigned long long* slots, int n_blocks, unsigned tag, float own) {
+    const int lane = threadIdx.x & 31;
+    const int w0   = min(32, (int)blockDim.x);
+    float sum = (lane == 0) ? own : 0.0f;
+    for (int b = (lane == 0) ? w0 : lane; b < n_blocks; b += w0) sum += ld_tagged(slots + b, tag);
+    return warp_reduce_sum(sum);
+}
+
 // Encode a non-negative residual for a sentinel slot: non-finite -> -1.0f (never collides with 0xFFFFFFFF)
 __device__ __forceinline__ unsigned encode_residual(float v) {
     return __float_as_uint(is_finite_bits(v) ? v : -1.0f);
@@ -134,27 +172,31 @@ __device__ __forceinline__ float gather_sentinel_max(unsigned* slots, int n_bloc
 } // namespace detail
 
 // Dynamic shared memory requirement (bytes) for fused_admm_kernel
-template <typename Model, typename Constraint>
+template <typename Model, typename Constraint, int QnlWidth = 0>
 constexpr size_t admm_shared_mem_bytes(int N_L, bool cache_mats, bool per_node = false) {
-    using Traits = ModelTraits<Model>;
-    constexpr int NX_BAR = Traits::NX_BAR;
-    constexpr int NU     = Traits::NU;
+    using Traits  = ModelTraits<Model>;
+    using HLayout = HessianLayout<Model, QnlWidth>;
+    constexpr int NX_BAR   = Traits::NX_BAR;
+    constexpr int NU       = Traits::NU;
+    constexpr int N_GLOBAL = Traits::N_GLOBAL;
     constexpr bool CONS_SHARED  = (Constraint::COPIES > 0 && Constraint::DATA_SIZE > 0);
     constexpr bool CONS_UNIFORM = !detail::traj_dependent_of<Constraint>::value;
     constexpr int CONS_SMEM_PER_STAGE =
         (Constraint::COPIES > 0)
             ? (2 * Constraint::COPIES * NX_BAR + 2 * Constraint::PAIRS)
             : 0;
+    const size_t global_floats = (N_GLOBAL > 0) ? ((size_t)(N_L + 1) * N_GLOBAL) : 0;
     const size_t base_floats =
         (size_t)5 * (N_L + 1) * NX_BAR +
         (size_t)3 * N_L * NX_BAR +
         (size_t)N_L * NU +
-        (size_t)N_L * CONS_SMEM_PER_STAGE;
+        (size_t)N_L * CONS_SMEM_PER_STAGE +
+        global_floats;
     const size_t cons_floats = (cache_mats && CONS_SHARED)
         ? ((CONS_UNIFORM && !per_node) ? (size_t)Constraint::DATA_SIZE : (size_t)N_L * Constraint::DATA_SIZE)
         : 0;
     const size_t mat_floats = cache_mats
-        ? ((size_t)N_L * Traits::SZ_HI + (size_t)N_L * Traits::SZ_JB + cons_floats)
+        ? ((size_t)N_L * HLayout::SZ_HI + (size_t)N_L * Traits::SZ_JB + cons_floats)
         : 0;
     return (base_floats + mat_floats) * sizeof(float);
 }
@@ -257,7 +299,11 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
     // MultiBranch: offset between the branches' references (0: they share one)
     int ref_stride = 0,
     // Optional per-stage nonlinear cost linear term (K x N x QnlWidth), read once before ADMM loop when QnlWidth > 0
-    const float* __restrict__ global_q_nl = nullptr
+    const float* __restrict__ global_q_nl = nullptr,
+    // Global variables (N_GLOBAL > 0): duals of their consensus copies, and per variable a row of one
+    // slot per block (slot 0: the average, slot b: the share of block b)
+    float* __restrict__ global_Psi = nullptr,
+    unsigned long long* __restrict__ glob_share = nullptr
 ) {
     // MultiBranch: the grid has one row of blocks per branch, each solving its branch on its own copy of every buffer.
     // The pointer arguments stay as they are and accesses add the branch offset (0 otherwise), so no extra pointer is
@@ -271,18 +317,22 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
         }
     }
 
-    using Traits = ModelTraits<Model>;
-    constexpr int NX       = Traits::NX;
-    constexpr int NU_CTRL  = Traits::NU_CTRL;
-    constexpr int NX_PHYS  = Traits::NX_PHYS;
-    constexpr int NU       = Traits::NU;
-    constexpr int NX_BAR   = Traits::NX_BAR;
-    constexpr int SZ_A     = Traits::SZ_A;
-    constexpr int SZ_B     = Traits::SZ_B;
-    constexpr int SZ_ATR   = Traits::SZ_ATR;
-    constexpr int SZ_HI    = Traits::SZ_HI;
-    constexpr int SZ_JB    = Traits::SZ_JB;
-    constexpr int SZ_E     = Traits::SZ_E;
+    using Traits  = ModelTraits<Model>;
+    using HLayout = HessianLayout<Model, QnlWidth>;
+    constexpr int NX            = Traits::NX;
+    constexpr int NU_DYN        = Traits::NU_DYN;
+    constexpr int N_GLOBAL      = Traits::N_GLOBAL;
+    constexpr int GLOBAL_OFFSET = Traits::GLOBAL_OFFSET;
+    constexpr int NX_PHYS       = Traits::NX_PHYS;
+    constexpr int NB_H          = HLayout::NB_H;
+    constexpr int NU            = Traits::NU;
+    constexpr int NX_BAR        = Traits::NX_BAR;
+    constexpr int SZ_A          = Traits::SZ_A;
+    constexpr int SZ_B          = Traits::SZ_B;
+    constexpr int SZ_ATR        = Traits::SZ_ATR;
+    constexpr int SZ_HI         = HLayout::SZ_HI;
+    constexpr int SZ_JB         = Traits::SZ_JB;
+    constexpr int SZ_E          = Traits::SZ_E;
     constexpr int COPIES        = Constraint::COPIES;
     constexpr int PAIRS         = Constraint::PAIRS;
     constexpr bool MASKED       = Constraint::MASKED;
@@ -350,6 +400,11 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
     float* s_Phi  = s_W   + COPIES * CW;
     float* s_S    = s_Phi + COPIES * CW;
     float* s_Mu   = s_S   + N_L * PAIRS;
+    float* s_Psi  = s_Mu  + N_L * PAIRS;      // global variables: consensus dual of each stage,
+    float* s_Pbar = s_Psi + N_L * N_GLOBAL;   // and the value all stages agree on
+
+    const bool is_global = (N_GLOBAL > 0) && (i >= GLOBAL_OFFSET) && (i < GLOBAL_OFFSET + N_GLOBAL);
+    const int  g_idx     = is_global ? (i - GLOBAL_OFFSET) : 0;
 
     float last_du_val = 0.0f;
 
@@ -428,6 +483,12 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
         s_Q[curr_local_idx] = q_init;
         s_X[curr_local_idx] = global_x_full[traj_b + curr_global_idx];
 
+        if constexpr (N_GLOBAL > 0) {
+            if (is_global) {
+                s_Psi[k_local * N_GLOBAL + g_idx] = global_Psi[((size_t)branch * N + (size_t)k_global) * N_GLOBAL + g_idx];
+            }
+        }
+
         if (is_right_boundary) {
             s_X[next_local_idx] = global_x_full[traj_b + next_global_idx];
             if (k_global < N - 1) {
@@ -497,6 +558,14 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
     __shared__ int   s_conv_flag; // block 0 only: 0 = not converged, 1 = converged, 2 = non-finite
     if (block_idx == 0 && tid == 0) s_conv_flag = 0;
 
+    // Global variables: the value all stages agree on, and the row of slots of variable g
+    auto global_average = [&](int g, float sum) {
+        const float avg = sum / (float)N;
+        if constexpr (PerNode) return avg; // the bounds may differ per node: z has them
+        else return fmaxf(sv_b->XMin[GLOBAL_OFFSET + g], fminf(sv_b->XMax[GLOBAL_OFFSET + g], avg));
+    };
+    auto share_row = [&](int g) { return glob_share + (size_t)(branch * N_GLOBAL + g) * gridDim.x; };
+
     for (int iter = 0; iter < iterations; ++iter) {
         // 1. Consensus block-1 elementwise projection: W_j = proj_j(z + Phi_j)
         if constexpr (COPIES > 0) {
@@ -509,6 +578,27 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
                         s_W[j * CW + curr_local_idx] = Constraint::project_elem(j, i, zc + s_Phi[j * CW + curr_local_idx], sv_b, cp);
                     }
                 });
+            }
+        }
+
+        // 1b. Global variables: p_bar = average of (z + psi) over the horizon, in the bounds. Warp 0 adds up this block's
+        // stages and sends the sum to block 0, which averages in step 5: the trip overlaps with steps 2 to 5.
+        if constexpr (N_GLOBAL > 0) {
+            if ((tid >> 5) == 0) {
+                const int w0  = min(32, (int)blockDim.x);
+                const int n_k = min(N_L, N - block_idx * N_L);
+                #pragma unroll
+                for (int g = 0; g < N_GLOBAL; ++g) {
+                    float sum = 0.0f;
+                    for (int k = tid; k < n_k; k += w0) {
+                        sum += s_Z[k * NX_BAR + GLOBAL_OFFSET + g] + s_Psi[k * N_GLOBAL + g];
+                    }
+                    sum = warp_reduce_sum(sum);
+                    if (tid == 0) {
+                        if (block_idx == 0) s_Pbar[g] = (gridDim.x == 1) ? global_average(g, sum) : sum;
+                        else detail::st_tagged(share_row(g) + block_idx, iter + 1, sum);
+                    }
+                }
             }
         }
 
@@ -545,14 +635,14 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
                 const int jb_k = rho_slot(k_global);
                 if constexpr (Traits::BLOCK_DIAGONAL_DUALS) {
                     const float* jb_stage = CacheMats ? (s_JB + k_local * SZ_JB) : (global_JB + (size_t)jb_k * SZ_JB);
-                    if (i < NU_CTRL) {
+                    if (i < NU_DYN) {
                         const float* jb_row = jb_stage + i * NX_PHYS;
                         for (int j = 0; j < NX_PHYS; ++j) {
                             acc += jb_row[j] * (s_V[k_local * NX_BAR + j] - s_Beta[k_local * NX_BAR + j]);
                         }
                     } else {
                         const int col = NX + i;
-                        acc = jb_stage[NU_CTRL * NX_PHYS + (i - NU_CTRL)] *
+                        acc = jb_stage[NU_DYN * NX_PHYS + (i - NU_DYN)] *
                               (s_V[k_local * NX_BAR + col] - s_Beta[k_local * NX_BAR + col]);
                     }
                 } else if constexpr (Traits::BIG_LAYOUT) {
@@ -580,7 +670,7 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
         if (active) {
             if constexpr (Traits::BLOCK_DIAGONAL_DUALS) {
                 if (i < NX) {
-                    for (int j = 0; j < NU_CTRL; ++j) bu_val += B_ptr[i * NU_CTRL + j] * s_DU[k_local * NU + j];
+                    for (int j = 0; j < NU_DYN; ++j) bu_val += B_ptr[i * NU_DYN + j] * s_DU[k_local * NU + j];
                 } else {
                     bu_val = s_DU[k_local * NU + (i - NX)];
                 }
@@ -733,12 +823,12 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
             const float* hi_stage = CacheMats ? (s_Hi + k_local * SZ_HI) : (global_Hi + (size_t)hi_slot(k_global) * SZ_HI);
 
             if constexpr (Traits::BLOCK_DIAGONAL_DUALS) {
-                if (i < NX_PHYS) {
-                    for (int j = 0; j < NX_PHYS; ++j) {
-                        x_res += hi_stage[j * NX_PHYS + i] * s_Rhs[next_l_base + j];
+                if (i < NB_H) {
+                    for (int j = 0; j < NB_H; ++j) {
+                        x_res += hi_stage[j * NB_H + i] * s_Rhs[next_l_base + j];
                     }
                 } else {
-                    x_res = hi_stage[NX_PHYS * NX_PHYS + (i - NX_PHYS)] * s_Rhs[next_l_base + i];
+                    x_res = hi_stage[NB_H * NB_H + (i - NB_H)] * s_Rhs[next_l_base + i];
                 }
             } else {
                 #pragma unroll
@@ -761,6 +851,25 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
             } while (poll_bits == 0xFFFFFFFFu);
             s_X[curr_local_idx] = __uint_as_float(poll_bits);
             detail::st_relaxed_u32(e_X + ex_l, 0xFFFFFFFFu);
+        }
+
+        // Global variables: block 0 collects the sums and hands out the average
+        if constexpr (N_GLOBAL > 0) {
+            if (gridDim.x > 1) {
+                if (block_idx == 0 && (tid >> 5) == 0) {
+                    #pragma unroll
+                    for (int g = 0; g < N_GLOBAL; ++g) {
+                        const float sum = detail::gather_tagged_sum(share_row(g), gridDim.x, iter + 1, s_Pbar[g]);
+                        if (tid == 0) {
+                            const float avg = global_average(g, sum);
+                            detail::st_tagged(share_row(g), iter + 1, avg);
+                            s_Pbar[g] = avg;
+                        }
+                    }
+                } else if (block_idx > 0 && tid < N_GLOBAL) {
+                    s_Pbar[tid] = detail::ld_tagged(share_row(tid), iter + 1);
+                }
+            }
         }
         __syncthreads();
 
@@ -798,14 +907,25 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
 
             if constexpr (COPIES == 0) {
                 z_val = (2.0f * term + gamma) * 0.33333333f;
+                if constexpr (N_GLOBAL > 0) {
+                    if (is_global) {
+                        z_val = (2.0f * term + gamma + 2.0f * (s_Pbar[g_idx] - s_Psi[k_local * N_GLOBAL + g_idx])) * 0.2f;
+                    }
+                }
                 if constexpr (PerNode) z_val = clamp_to_bounds(sv_b, k_global + 1, i, z_val);
                 else                   z_val = fmaxf(sv_b->XMin[i], fminf(sv_b->XMax[i], z_val));
             } else {
-                const float cz = 3.0f + 2.0f * (float)my_cons_count;
+                float cz = 3.0f + 2.0f * (float)my_cons_count;
                 float rhs = 2.0f * term + gamma;
                 for_each_copy([&](int j) {
                     rhs += 2.0f * (s_W[j * CW + curr_local_idx] - s_Phi[j * CW + curr_local_idx]);
                 });
+                if constexpr (N_GLOBAL > 0) {
+                    if (is_global) {
+                        cz  += 2.0f;
+                        rhs += 2.0f * (s_Pbar[g_idx] - s_Psi[k_local * N_GLOBAL + g_idx]);
+                    }
+                }
 
                 if constexpr (PAIRS > 0) {
                     if (c_pair >= 0) {
@@ -845,7 +965,14 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
                                 rp += 2.0f * s_W[j * CW + k_local * NX_BAR + c_partner];
                             }
                         }
-                        const float czp = 3.0f + 2.0f * (float)p_cnt;
+                        float czp = 3.0f + 2.0f * (float)p_cnt;
+                        if constexpr (N_GLOBAL > 0) {
+                            if (c_partner >= GLOBAL_OFFSET && c_partner < GLOBAL_OFFSET + N_GLOBAL) {
+                                const int gp_idx = c_partner - GLOBAL_OFFSET;
+                                czp += 2.0f;
+                                rp  += 2.0f * (s_Pbar[gp_idx] - s_Psi[k_local * N_GLOBAL + gp_idx]);
+                            }
+                        }
                         z_val = ((czp + 2.0f) * rhs + 2.0f * rp) / ((cz + 2.0f) * (czp + 2.0f) - 4.0f);
                     } else {
                         z_val = rhs / cz;
@@ -901,6 +1028,14 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
                 });
                 primal_sq += pair_res;
                 dual_sq   += (float)my_cons_count * d_z * d_z;
+            }
+            if constexpr (N_GLOBAL > 0) {
+                if (is_global) {
+                    const float p_diff = z_val - s_Pbar[g_idx];
+                    s_Psi[k_local * N_GLOBAL + g_idx] += p_diff;
+                    primal_sq += p_diff * p_diff;
+                    dual_sq   += d_z * d_z;
+                }
             }
 
             my_prim_val = sv_b->RhoVec[i] * primal_sq;
@@ -986,6 +1121,14 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
                 unsigned* const fin_d = fin_p + gridDim.x;
                 total_p = detail::gather_sentinel_slots(fin_p, gridDim.x, total_p);
                 total_d = detail::gather_sentinel_slots(fin_d, gridDim.x, total_d);
+                if constexpr (N_GLOBAL > 0) {
+                    // No block reads the slots any more: clear them, the next launch starts at iteration 1 again
+                    if (gridDim.x > 1) {
+                        for (int b = tid; b < N_GLOBAL * (int)gridDim.x; b += min(32, (int)blockDim.x)) {
+                            detail::st_relaxed_u64(share_row(0) + b, 0ULL);
+                        }
+                    }
+                }
             }
             if (block_idx == 0 && tid == 0) {
                 float* const out_b = global_Output + (size_t)branch * Traits::OUT_TOTAL;
@@ -1051,6 +1194,11 @@ __global__ void __launch_bounds__(MaxTpb, 1) fused_admm_kernel(
         global_Theta[admm_b + curr_global_idx]  = s_Theta[curr_local_idx];
         global_Beta[admm_b + curr_global_idx]   = s_Beta[curr_local_idx];
         global_Lambda[admm_b + curr_global_idx] = s_Lambda[curr_local_idx];
+        if constexpr (N_GLOBAL > 0) {
+            if (is_global) {
+                global_Psi[((size_t)branch * N + (size_t)k_global) * N_GLOBAL + g_idx] = s_Psi[k_local * N_GLOBAL + g_idx];
+            }
+        }
 
         const float x_new = s_X[next_local_idx];
         if (sqp_tol > 0.0f && iterations > 0) {

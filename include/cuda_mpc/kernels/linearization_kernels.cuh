@@ -368,15 +368,20 @@ __global__ void __launch_bounds__(128) linearization_kernel_thread(
 // Cholesky workspace reuses the same shared-memory region (nearly halving SMEM per warp).
 template <typename Model, typename Cost = NoNonlinearCost>
 struct WarpLinLayout {
-    using Traits = ModelTraits<Model>;
-    static constexpr int NX      = Traits::NX;
-    static constexpr int NU_EFF  = Traits::BLOCK_DIAGONAL_DUALS ? Traits::NU_CTRL : Traits::NU;
-    static constexpr int NB_EFF  = Traits::BLOCK_DIAGONAL_DUALS ? Traits::NX_PHYS : Traits::NX_BAR;
+    using Traits  = ModelTraits<Model>;
+    using HLayout = HessianLayout<Model, Cost::HAS_NONLINEAR ? Cost::WIDTH : 0>;
+    static constexpr int NX       = Traits::NX;
+    static constexpr int NU_EFF   = Traits::BLOCK_DIAGONAL_DUALS ? Traits::NU_DYN : Traits::NU;
+    static constexpr int NB_EFF   = Traits::BLOCK_DIAGONAL_DUALS ? Traits::NX_PHYS : Traits::NX_BAR;
+    static constexpr int NB_H     = HLayout::NB_H;
+    static constexpr int N_DIAG_H = HLayout::N_DIAG_H;
+    static constexpr int SZ_HI    = HLayout::SZ_HI;
 
-    static constexpr int NXX = NX * NX;
-    static constexpr int NXU = NX * NU_EFF;
-    static constexpr int NBB = NB_EFF * NB_EFF;
-    static constexpr int NBU = NB_EFF * NU_EFF;
+    static constexpr int NXX   = NX * NX;
+    static constexpr int NXU   = NX * NU_EFF;
+    static constexpr int NBB   = NB_EFF * NB_EFF;
+    static constexpr int NBU   = NB_EFF * NU_EFF;
+    static constexpr int NBB_H = NB_H * NB_H;
 
     static constexpr int PERSIST_FLOATS = NBB + NBU + NB_EFF;
     // Exact RK4 uses J, Ad, T2, Sx (4*NXX; P aliases J after RK4), Ju, Bd, B2, Su (4*NXU), xk/uk/xs/xn/kst (4*NX + NU_EFF).
@@ -385,12 +390,12 @@ struct WarpLinLayout {
     static constexpr int DISC_FLOATS = Traits::EXACT_RK4_JACOBIAN
         ? (4 * NXX + 4 * NXU + 4 * NX + NU_EFF)
         : (4 * NXX + 3 * NXU + 8 * NX + NU_EFF);
-    static constexpr int CHOL_FLOATS = 3 * NBB + 2;
-    static_assert(Cost::WIDTH <= NB_EFF, "A nonlinear cost covers the state and the control inputs only: leave the "
-                  "dual inputs out of the model (the solver adds them), or give the cost W = NX + NU_CTRL");
-    // Cost scratch overlays on (L, Li) right after H before Cholesky: H(NBB) + w_bar(W) + g_nl(W) + scratch
+    static constexpr int CHOL_FLOATS = 3 * NBB_H + 2;
+    static_assert(!Cost::HAS_NONLINEAR || Cost::WIDTH <= NB_H,
+                  "A nonlinear cost covers state, control, global, and auxiliary variables only (leave hidden constraint duals out)");
+    // Cost scratch overlays on (L, Li) right after H before Cholesky: H(NBB_H) + w_bar(W) + g_nl(W) + scratch
     static constexpr int COST_FLOATS = Cost::HAS_NONLINEAR
-        ? (NBB + 2 * Cost::WIDTH + Cost::WARP_SMEM_FLOATS) : 0;
+        ? (NBB_H + 2 * Cost::WIDTH + Cost::WARP_SMEM_FLOATS) : 0;
     static constexpr int PHASE_C_FLOATS = (CHOL_FLOATS > COST_FLOATS) ? CHOL_FLOATS : COST_FLOATS;
     static constexpr int OVERLAY_FLOATS = (DISC_FLOATS > PHASE_C_FLOATS) ? DISC_FLOATS : PHASE_C_FLOATS;
 
@@ -431,11 +436,14 @@ __global__ void __launch_bounds__(32 * WarpLinLayout<Model, Cost>::WPB_MAX) line
 
     using Traits = ModelTraits<Model>;
     using Layout = WarpLinLayout<Model, Cost>;
-    constexpr int NX     = Traits::NX;
-    constexpr int NU_EFF = Layout::NU_EFF;
-    constexpr int NB_EFF = Layout::NB_EFF;
-    constexpr int NX_BAR = Traits::NX_BAR;
-    constexpr int N_DUAL = Traits::N_DUAL;
+    constexpr int NX       = Traits::NX;
+    constexpr int NU_EFF   = Layout::NU_EFF;
+    constexpr int NB_EFF   = Layout::NB_EFF;
+    constexpr int NB_H     = Layout::NB_H;
+    constexpr int N_DIAG_H = Layout::N_DIAG_H;
+    constexpr int SZ_HI    = Layout::SZ_HI;
+    constexpr int NX_BAR   = Traits::NX_BAR;
+    constexpr int N_DUAL   = Traits::N_DUAL;
     static_assert(Layout::BYTES <= Layout::MAX_OPTIN_SMEM,
                   "Per-stage linearization workspace exceeds the shared memory any GPU allows per block (use IS_LTI or a smaller NX_PHYS)");
 
@@ -452,7 +460,7 @@ __global__ void __launch_bounds__(32 * WarpLinLayout<Model, Cost>::WPB_MAX) line
         global_A      += (size_t)branch * N * Traits::SZ_A;
         global_B      += (size_t)branch * N * Traits::SZ_B;
         global_Et     += (size_t)branch * N * Traits::SZ_E;
-        global_Hi     += (size_t)branch * N * Traits::SZ_HI;
+        global_Hi     += (size_t)branch * N * SZ_HI;
         global_ATr    += (size_t)branch * N * Traits::SZ_ATR;
         global_JB     += (size_t)branch * N * Traits::SZ_JB;
         if constexpr (Cost::HAS_NONLINEAR) {
@@ -493,9 +501,9 @@ __global__ void __launch_bounds__(32 * WarpLinLayout<Model, Cost>::WPB_MAX) line
 
     // Phase-C pointers (Cholesky H^-1 & S^-1, live in Steps 4-5 after Phase-A is dead)
     float* const H   = ov;
-    float* const L   = H  + Layout::NBB;
-    float* const Li  = L  + Layout::NBB;
-    float* const piv = Li + Layout::NBB;
+    float* const L   = H  + Layout::NBB_H;
+    float* const Li  = L  + Layout::NBB_H;
+    float* const piv = Li + Layout::NBB_H;
 
     // 1. Load clamped and unscaled operating point
     for (int i = lane; i < NX; i += 32) {
@@ -726,10 +734,10 @@ __global__ void __launch_bounds__(32 * WarpLinLayout<Model, Cost>::WPB_MAX) line
     if constexpr (Cost::HAS_NONLINEAR) {
         constexpr int CW = Cost::WIDTH;
         const int node = hi + 1;
-        float* const w_bar   = H + Layout::NBB;
+        float* const w_bar   = H + Layout::NBB_H;
         float* const g_nl    = w_bar + CW;
         float* const scratch = g_nl + CW;
-        for (int i = lane; i < Layout::NBB; i += 32) H[i] = 0.0f;
+        for (int i = lane; i < Layout::NBB_H; i += 32) H[i] = 0.0f;
         for (int i = lane; i < CW; i += 32) {
             const float raw_v = global_x_traj[node * NX_BAR + i];
             w_bar[i] = (PerNode ? clamp_to_bounds(sv, node, i, raw_v)
@@ -739,45 +747,50 @@ __global__ void __launch_bounds__(32 * WarpLinLayout<Model, Cost>::WPB_MAX) line
         __syncwarp();
         const typename Cost::Params& cp_n = stage_cost_p ? stage_cost_p[node] : cost_p;
         const unsigned cmask = stage_cost_mask ? stage_cost_mask[node] : ~0u;
-        Cost::accumulate_warp(w_bar, cp_n, cmask, g_nl, H, NB_EFF, scratch, lane);
+        Cost::accumulate_warp(w_bar, cp_n, cmask, g_nl, H, NB_H, scratch, lane);
         for (int r = lane; r < CW; r += 32) {
             float Hw = 0.0f;
-            for (int c = 0; c < CW; ++c) Hw += H[r * NB_EFF + c] * w_bar[c];
+            for (int c = 0; c < CW; ++c) Hw += H[r * NB_H + c] * w_bar[c];
             global_q_nl[hi * CW + r] = sv->EInvVec[r] * (Hw - g_nl[r]);
         }
         __syncwarp();
     }
 
-    for (int r = lane; r < NB_EFF; r += 32) {
-        for (int c = 0; c < NB_EFF; ++c) {
+    for (int r = lane; r < NB_H; r += 32) {
+        for (int c = 0; c < NB_H; ++c) {
             float val = (r == c) ? (qd[r] + sv->RhoVec[r]) : 0.0f;
             if constexpr (Cost::HAS_NONLINEAR) {
                 if (r < Cost::WIDTH && c < Cost::WIDTH) {
-                    val += H[r * NB_EFF + c] * sv->EInvVec[r] * sv->EInvVec[c];
+                    val += H[r * NB_H + c] * sv->EInvVec[r] * sv->EInvVec[c];
                 }
             }
             if (useA) {
-                float dot = 0.0f;
-                for (int m = 0; m < NB_EFF; ++m) {
-                    dot += Ab[m * NB_EFF + r] * sv->RhoVec[m] * Ab[m * NB_EFF + c];
+                if (r < NB_EFF && c < NB_EFF) {
+                    float dot = 0.0f;
+                    for (int m = 0; m < NB_EFF; ++m) {
+                        dot += Ab[m * NB_EFF + r] * sv->RhoVec[m] * Ab[m * NB_EFF + c];
+                    }
+                    val += dot;
+                } else if (r == c) {
+                    // Passive aux entries have identity dynamics in A_bar
+                    val += sv->RhoVec[r];
                 }
-                val += dot;
             }
-            H[r * NB_EFF + c] = val;
+            H[r * NB_H + c] = val;
         }
     }
     __syncwarp();
 
-    warp_spd_inverse(H, L, Li, piv, H, NB_EFF, lane);
+    warp_spd_inverse(H, L, Li, piv, H, NB_H, lane);
 
-    for (int i = lane; i < Layout::NBB; i += 32) {
-        global_Hi[hi * Traits::SZ_HI + i] = H[i];
+    for (int i = lane; i < Layout::NBB_H; i += 32) {
+        global_Hi[hi * SZ_HI + i] = H[i];
     }
     if constexpr (Traits::BLOCK_DIAGONAL_DUALS) {
-        for (int d = lane; d < N_DUAL; d += 32) {
-            int idx = NB_EFF + d;
+        for (int d = lane; d < N_DIAG_H; d += 32) {
+            int idx = NB_H + d;
             float h_diag = qd[idx] + sv->RhoVec[idx] * (useA ? 2.0f : 1.0f);
-            global_Hi[hi * Traits::SZ_HI + Layout::NBB + d] = 1.0f / fmaxf(h_diag, 1e-30f);
+            global_Hi[hi * SZ_HI + Layout::NBB_H + d] = 1.0f / fmaxf(h_diag, 1e-30f);
         }
     }
     __syncwarp();

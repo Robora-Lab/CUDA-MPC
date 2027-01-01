@@ -292,7 +292,7 @@ In a control loop, call `solve` once per step with the measured state: each solv
 | `dt` | 0.05 | Time step of the horizon (s) |
 | `exit_tol`, `rel_tol` | 0 (off) | Stop ADMM once the residual is below `exit_tol + rel_tol` × its first value |
 | `sqp_tol` | 0 (off) | Stop outer SQP on GPU once ADMM converged and the max relative-absolute physical trajectory step across the horizon is `<= sqp_tol` (reported via `sqp_iters_used`, `sqp_step`) |
-| `rho` | 100 | ADMM penalty; `rho_x`, `rho_u` set it per entry |
+| `rho` | 100 | ADMM penalty; `rho_x`, `rho_u`, `rho_global`, `rho_aux` set it per entry |
 | `warm_start` | `Full` | `Full`: shift the previous plan and ADMM state · `Plan`: the plan only · `Off`: start every solve cold |
 | `initial_guess` | `Zero` | First solve's plan: zeros, or `HoldState` (`x0` and `u_prev` at every node) |
 | `preconditioning` | `Auto` | Diagonal scaling from the dynamics (`Dynamics`), none (`Off`), or `Auto` (the model's `USE_PRECONDITIONING`); `scaling` sets it explicitly |
@@ -305,7 +305,7 @@ List constraints in Python, or combine them with `CompositeConstraint<Model, ...
 
 | Constraint | C++ API | Python API | Form |
 | --- | --- | --- | --- |
-| Box bounds | `BoxConstraint<Model>` / `BoxSet<Model>` | `cuda_mpc.Box(x_min, x_max, u_min, u_max)` | `x_min <= x <= x_max`, `u_min <= u <= u_max` |
+| Box bounds | `BoxConstraint<Model>` / `BoxSet<Model>` | `cuda_mpc.Box(x_min, x_max, u_min, u_max)` | `x_min <= x <= x_max`, `u_min <= u <= u_max`; the same for [extra variables](#extra-variables) |
 | Linear inequalities | `LinearInequalitySet<Model, N_ROWS>` | `cuda_mpc.LinearInequality(A, b)` | `A z <= b` |
 | Affine equalities | `AffineEqualitySet<Model, N_ROWS>` | `cuda_mpc.AffineEquality(C, d)` | `C z = d` |
 | Euclidean ball | `L2BallSet<Model, IDX...>` | `cuda_mpc.L2Ball(indices, radius, center)` | `\|\|z[indices] - center\|\|_2 <= radius` |
@@ -382,6 +382,30 @@ In C++ the cost is a template argument of the solver. Both kinds, with their opt
 
 ---
 
+## Extra Variables
+
+Some problems have more to decide than states and inputs. *How much distance* can a drone keep from all obstacles? *How long* does a move take? Each is one number for the whole plan. *How far* is a soft limit exceeded? That is one number per time step. Add such variables with `n_global` (one value for the whole horizon) and `n_aux` (one value per step):
+
+```python
+cart = cuda_mpc.ModelSpec(
+    name="MinTimeCart", nx=2, nu=1, n_global=1,            # glob[0] = T, the time the move takes
+    dynamics_body="dx[0] = glob[0] * x[1]; dx[1] = glob[0] * u[0];")
+
+box = cuda_mpc.Box(u_min=[-1.0], u_max=[1.0], global_min=[0.4], global_max=[10.0])
+# ... solver, cost and reference as usual ...
+T = solver.predicted_global()[0]                           # the time the solver has chosen
+```
+
+- **Use them where you need them.** `glob` may appear in the dynamics, costs and constraints, `aux` in costs and constraints, also together with collision avoidance, nonlinear costs and branches.
+- **Typical uses.** `n_global`: the best worst case, the shortest time, an unknown parameter. `n_aux`: soft constraints.
+- **Solved together with the rest.** The time steps agree on a global variable within the ADMM iterations. A solver without extra variables is as fast as before.
+
+Two drones show them: one [flies between moving obstacles](python/examples/quad_safety_bubble_py.py) with the largest safety bubble that fits along its plan, the other [lands on a moving platform](python/examples/quad_moving_intercept_py.py) in the shortest time.
+
+In C++ the numbers are members of the model, `N_GLOBAL` and `N_AUX`. Short complete programs, all options and tuning advice are in [`docs/extra_vars.md`](docs/extra_vars.md).
+
+---
+
 ## Multi-Branch MPC
 
 Multi-Branch MPC solves the same MPC problem from several starting plans in parallel on the GPU and applies the best result. Each of these parallel solves is called a *branch*.
@@ -428,10 +452,12 @@ Solve time is the CPU wall-clock time of the full synchronous `solver.solve(x, u
 | [`unitree_g1_flip_py`](python/examples/unitree_g1_flip_py.py) | Python | 90 | 34 | `Box + NonlinearEq (heel/toe contact, clearances, uprightness) + AffineEq (friction cone) + 6×Complementarity (contact/stick/slide) + 4×VanishingQuadratic (inelastic/upright)` | 0.683 ms | **1,465 Hz** | Full 6-DOF Unitree G1 humanoid standing backflip (+360°): lands flat on both heel and toe `14 mm` from the target mark at `x = −0.40 m` (pitch error `2.84°`, peak foot height `1.02 m`, min head height `0.21 m`); crouch, launch, tuck and landing are not scheduled, and every solve, the first included, uses the same problem and settings |
 | [`franka_peg_in_hole_py`](python/examples/franka_peg_in_hole_py.py) | Python | 50 | 81 | `Box + 2×OBCA3D (5 Obstacles)` | 1.604 ms | **624 Hz** | 7-DOF Franka FR3 (full rigid-body dynamics, torque control) puts a held 40 mm square peg into a tilted 44 mm square hole: `59.7 mm` deep (target `60 mm`), `0.27 mm` off the axis, clearance `+0.25 mm`; one constant target |
 | [`truck_parking`](examples/truck_parking/) | C++ | 600 | 43 | `Box + 2×OBCA (2 Obstacles)` | 1.684 ms | **594 Hz** | Pulls forward, then reverses into a 3 m bay tilted 15°, truck and trailer clear by `0.201 m` |
+| [`quad_safety_bubble_py`](python/examples/quad_safety_bubble_py.py) | Python | 50 | 7 | `ScalarNonlinearCost (bubble) + Box + LinearIneq (walls) + NonlinearIneq (4 Moving Obstacles) + 2×L2Ball`, 1 global variable | 3.079 ms | **325 Hz** | Drone flies `35 m` between four moving obstacles with the largest safety bubble that fits along its plan: the radius grows from `1.0 m` (the drone itself) to `2.5 m` as the gaps open; never closer than `1.26 m`; no reference path |
 | [`mpcc_racing_py`](python/examples/mpcc_racing_py.py) | Python | 150 | 10 | `NonlinearCost (path) + ScalarNonlinearCost (progress) + Box + NonlinearIneq (track edges)` | 3.427 ms | **292 Hz** | Car with Pacejka tires races a 224 m circuit, looking `7.5 s` ahead, without a given racing line or speed: `1.40` laps in 19 s, `15.9 m/s` on average and `23.0 m/s` at most, up to `10.8°` of slip, using the full allowed track width |
 | [`racing_overtake_homotopy_py`](python/examples/racing_overtake_homotopy_py.py) | Python | 50 | 30 | `Box + OBCA (3 Nearest Cars)`, 4 branches | 3.906 ms | **256 Hz** | Three-lane road with parked, weaving and braking cars: passes 10 of 10 at `11.0 m/s` on average, clearance `+0.369 m`; one branch passes 4 at `7.5 m/s` |
 | [`racing_overtake_curved_homotopy_py`](python/examples/racing_overtake_curved_homotopy_py.py) | Python | 50 | 30 | `Box + LinearIneq + OBCA (3 Nearest Cars)`, 4 branches | 4.460 ms | **224 Hz** | The same traffic on a curved road, in road (Frenet) coordinates: passes 10 of 10 at `11.0 m/s`, clearance `+0.338 m`; one branch passes 4 at `7.5 m/s` |
 | [`swarm`](examples/swarm/) | C++ | 100 | 195 | `Box + SwarmCollision (45 Pairs)` | 4.836 ms | **207 Hz** | 10-agent swap (`goal_err = 0.001 m`, `min_sep = 1.589 m`) |
+| [`quad_moving_intercept_py`](python/examples/quad_moving_intercept_py.py) | Python | 60 | 14 | `ScalarNonlinearCost (time) + Box + SecondOrderCone (tilt) + 2×L2Ball + NonlinearIneq (tower) + NonlinearEq (touchdown)`, 1 global and 1 auxiliary variable | 5.049 ms | **198 Hz** | Drone lands on a platform moving at `4 m/s` in the shortest time, `5.02 s`, past a tower and through a wind gust: `1.1 cm` off at `0.21 m/s`; the landing time and place are not given |
 | [`unitree_g1_walk_py`](python/examples/unitree_g1_walk_py.py) | Python | 60 | 56 | `Box + NonlinearEq (4 heel/toe contacts) + AffineEq (4 friction cones) + 12×Complementarity (contact/stick/slide) + 4×VanishingQuadratic (inelastic) + NonlinearIneq (ankle clearance) + LinearIneq (virtual-leg symmetry)` | 7.047 ms | **142 Hz** | Full 7-link, 9-DOF Unitree G1 humanoid (separate left/right hips, knees, ankles & heel/toe contacts) starts flat-footed from rest and walks `5.98 m` at a relaxed pace (`avg_vx = 0.85 m/s`, max pitch `5.79°`) with alternating heel-to-toe steps (`0.07 m` median swing sole clearance, `13%` of stance on the toe alone); no gait clock, phase schedule, footstep plan, or reference trajectory, and every solve, the first included, uses the same problem and `hold_state` initial guess |
 | [`franka_taskspace_fk_py`](python/examples/franka_taskspace_fk_py.py) | Python | 150 | 45 | `NonlinearCost (tool pose) + Box + 2×OBCA3D (Moving Box)` | 10.363 ms | **97 Hz** | 7-DOF Franka FR3 (full rigid-body dynamics, torque control) draws a figure-8 with its tool tip, without inverse kinematics or a joint reference: `1.3 mm` off the curve while the box is far away; leaves the curve for a box that moves up and down, with `14.1 mm` (forearm) and `12.9 mm` (tool) clearance for a target of `15 mm` |
 | [`franka_pick_and_insert_py`](python/examples/franka_pick_and_insert_py.py) | Python | 75 | 111 | `Box + 2×OBCA3D (6 Obstacles) + NonlinearEq (grasp offset) + AffineEq + 2×VanishingQuadratic (grasp only at the peg, lift only when held) + SecondOrderCone (approach cone)` | 10.638 ms | **94 Hz** | The same arm picks the peg from a stand and inserts it `60.8 mm` deep, `0.25 mm` off the axis, clearance `+1.64 mm`; no grasp schedule or waypoints |
@@ -443,7 +469,7 @@ Solve time is the CPU wall-clock time of the full synchronous `solver.solve(x, u
 
 ```bash
 ./build/examples/example_rocket --config examples/rocket/config.yaml --log-dir logs/rocket   # any of the 8 C++ examples
-python3 python/examples/orbital_docking_py.py --gif media/orbital_docking_py.gif           # any of the 16 Python examples
+python3 python/examples/orbital_docking_py.py --gif media/orbital_docking_py.gif           # any of the 18 Python examples
 python3 tests/run_all_tests.py                                                              # build and run the whole test suite on the GPU
 python3 scripts/generate_gifs.py                                                            # re-render the 8 C++ GIFs into media/
 ```
@@ -469,10 +495,11 @@ include/cuda_mpc/      Header-only library: solver.cuh (MPCSolver), cost.cuh (no
   constraints/         one file per kind: box, linear, ball, cone, nonlinear, complementarity, OBCA, swarm; composite combines them
   kernels/             linearization, trajectory and fused ADMM kernels
 python/cuda_mpc/       Python package: ModelSpec, constraint specs, nonlinear cost specs, cached nvcc compiler
-python/examples/       16 Python examples
+python/examples/       18 Python examples
 examples/              8 C++ examples (main.cu, config.yaml, animate.py) and shared helpers
 docs/constraints.md    Every constraint parameter, per-node values and masks
 docs/nonlinear_cost.md Nonlinear costs: hand positions, race progress, any smooth function
+docs/extra_vars.md     Extra variables: a safety distance, the time a move takes, soft constraints
 docs/multi_branch.md   Multi-Branch MPC: solving from several starting plans at once, and solve_batch
 tests/                 C++ and Python tests; run_all_tests.py runs them all
 scripts/               generate_gifs.py

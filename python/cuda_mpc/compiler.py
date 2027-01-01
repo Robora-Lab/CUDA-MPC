@@ -60,6 +60,7 @@ class SolverOptions:
             previous plan instead of fixing them to u_prev (always on for the inputs the solver adds).
         rho: ADMM penalty of every entry of (x, u), used by set_cost and the Box bounds.
         rho_x, rho_u: the penalty per entry (NX and NU values), instead of rho.
+        rho_global, rho_aux: the same for the extra variables (N_GLOBAL and N_AUX values).
         preconditioning: scaling of (x, u) that ADMM works in: "dynamics" (from the discretized
             dynamics at precond_x, precond_u), "off", or "auto" ("dynamics" if the model sets
             use_preconditioning, otherwise "off"). Results are always unscaled.
@@ -78,6 +79,8 @@ class SolverOptions:
     rho: float = 100.0
     rho_x: Optional[Sequence[float]] = None
     rho_u: Optional[Sequence[float]] = None
+    rho_global: Optional[Sequence[float]] = None
+    rho_aux: Optional[Sequence[float]] = None
     preconditioning: str = "auto"
     precond_x: Optional[Sequence[float]] = None
     precond_u: Optional[Sequence[float]] = None
@@ -237,8 +240,13 @@ class MPCSolver:
         self.num_branches = int(num_branches)
         self.model = model
         self.nx = model.nx
-        self.nu = model.nu
+        self.nu = model.eff_nu
         self.nu_ctrl = model.eff_nu_ctrl
+        self.n_global = model.n_global
+        self.n_aux = model.n_aux
+        self.nu_dyn = model.nu_dyn
+        self.global_offset = model.global_offset
+        self.aux_offset = model.aux_offset
         self.nx_bar = model.nx_bar
         self._constraints = list(constraints)
         self._costs = list(costs) if costs else []
@@ -260,7 +268,8 @@ class MPCSolver:
         self._lib.cmpc_set_options.argtypes = [
             vp, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_float, ctypes.c_float, ctypes.c_float,
             ctypes.c_int, ctypes.c_int, ctypes.c_int, ctypes.c_float, ctypes.c_int,
-            f32p, ctypes.c_int, f32p, ctypes.c_int, f32p, ctypes.c_int, f32p, ctypes.c_int, f32p, ctypes.c_int,
+            f32p, ctypes.c_int, f32p, ctypes.c_int, f32p, ctypes.c_int, f32p, ctypes.c_int,
+            f32p, ctypes.c_int, f32p, ctypes.c_int, f32p, ctypes.c_int,
         ]
         self._lib.cmpc_set_options.restype = ctypes.c_int
         self._lib.cmpc_num_hidden.argtypes = []
@@ -269,6 +278,10 @@ class MPCSolver:
         self._lib.cmpc_set_slack_rho.restype = ctypes.c_int
         self._lib.cmpc_predicted_traj_full.argtypes = [vp, f32p]
         self._lib.cmpc_predicted_traj_full.restype = ctypes.c_int
+        self._lib.cmpc_predicted_global.argtypes = [vp, f32p]
+        self._lib.cmpc_predicted_global.restype = ctypes.c_int
+        self._lib.cmpc_branch_global.argtypes = [vp, ctypes.c_int, f32p]
+        self._lib.cmpc_branch_global.restype = ctypes.c_int
         # Slack/dual inputs the solver appended for constraints that need them (hidden from every array)
         self.n_slack = int(self._lib.cmpc_num_hidden())
 
@@ -276,7 +289,9 @@ class MPCSolver:
             vp, f32p, f32p, f32p, f32p, f32p, f32p, f32p, ctypes.c_float, f32p, ctypes.c_int,
         ]
         self._lib.cmpc_set_cost_and_bounds.restype = ctypes.c_int
-        self._lib.cmpc_set_cost.argtypes = [vp, f32p, f32p, f32p, f32p]
+        self._lib.cmpc_set_cost.argtypes = [
+            vp, f32p, f32p, ctypes.c_int, f32p, f32p, ctypes.c_int, f32p, f32p,
+        ]
         self._lib.cmpc_set_cost.restype = ctypes.c_int
 
         self._lib.cmpc_set_constraint_params.argtypes = [vp, f32p, ctypes.c_int]
@@ -417,15 +432,32 @@ class MPCSolver:
         back to their defaults. A cost from set_cost (with the Box bounds) follows changes of dt, rho
         and scaling."""
         opts = SolverOptions(**kwargs) if opts is None else replace(opts, **kwargs)
-        nx, nu = self.nx, self.nu
+        nx, nu, nc, ng, na = self.nx, self.nu, self.nu_ctrl, self.n_global, self.n_aux
 
         def arr(v, n, what, dim):
             a = _vec(v, n, f"SolverOptions.{what}", dim)
             return (None, 0) if a is None else (np.ascontiguousarray(a), n)
 
-        vecs = [arr(opts.rho_x, nx, "rho_x", "NX"), arr(opts.rho_u, nu, "rho_u", "NU"),
-                arr(opts.precond_x, nx, "precond_x", "NX"), arr(opts.precond_u, nu, "precond_u", "NU"),
-                arr(opts.scaling, self.nx_bar, "scaling", "NX + NU")]
+        def arr_u(v, what, allowed):
+            if v is None:
+                return (None, 0)
+            a = np.asarray(v, dtype=np.float32).reshape(-1)
+            if a.size == 1 and np.isscalar(v):
+                a = np.full(allowed[0], float(a[0]), dtype=np.float32)
+            if a.size not in allowed:
+                exp = " or ".join(str(k) for k in dict.fromkeys(allowed))
+                raise ValueError(f"SolverOptions.{what}: expected {exp} values, got {a.size}")
+            return (np.ascontiguousarray(a), int(a.size))
+
+        vecs = [
+            arr(opts.rho_x, nx, "rho_x", "NX"),
+            arr_u(opts.rho_u, "rho_u", (nc, nu)),
+            arr(opts.rho_global, ng, "rho_global", "N_GLOBAL"),
+            arr(opts.rho_aux, na, "rho_aux", "N_AUX"),
+            arr(opts.precond_x, nx, "precond_x", "NX"),
+            arr_u(opts.precond_u, "precond_u", (nc, self.nu_dyn, nu)),
+            arr(opts.scaling, self.nx_bar, "scaling", "NX + NU"),
+        ]
         flat = []
         for a, n in vecs:
             flat += [ctypes.POINTER(ctypes.c_float)() if a is None else a.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), n]
@@ -442,18 +474,54 @@ class MPCSolver:
     def _ptr(a):
         return ctypes.POINTER(ctypes.c_float)() if a is None else np.ascontiguousarray(a).ctypes.data_as(ctypes.POINTER(ctypes.c_float))
 
-    def set_cost(self, Q: Sequence[float], R: Optional[Sequence[float]] = None,
-                 Q_terminal: Optional[Sequence[float]] = None, Wdu: Optional[Sequence[float]] = None):
-        """Diagonal cost weights: Q (NX values) on the state, R (NU values, default 0) on the inputs,
-        Q_terminal (NX values, default Q) on the last state and Wdu (NU values, default 0) on the input
-        rate u_k - u_{k-1}. Uses SolverOptions.dt, rho and scaling."""
+    def _u_vec(self, v, what: str, fill: Optional[float] = None) -> Optional[np.ndarray]:
+        if v is None:
+            return None if fill is None else np.full(self.nu_ctrl, fill, dtype=np.float32)
+        a = np.asarray(v, dtype=np.float32).reshape(-1)
+        if a.size == 1 and np.isscalar(v):
+            a = np.full(self.nu_ctrl, float(a[0]), dtype=np.float32)
+        if a.size not in (self.nu_ctrl, self.nu):
+            exp = f"NU = {self.nu}" if self.nu_ctrl == self.nu else f"NU_CTRL = {self.nu_ctrl} or NU = {self.nu}"
+            raise ValueError(f"{what}: expected {exp} values, got {a.size}")
+        return np.ascontiguousarray(a)
+
+    def set_cost(
+        self,
+        Q: Sequence[float],
+        R: Optional[Sequence[float]] = None,
+        Q_terminal: Optional[Sequence[float]] = None,
+        Wdu: Optional[Sequence[float]] = None,
+        Q_global: Optional[Sequence[float]] = None,
+        Q_aux: Optional[Sequence[float]] = None,
+    ):
+        """Diagonal cost weights: Q (NX values) on the state, R (NU_CTRL or NU values, default 0) on the
+        inputs, Q_terminal (NX values, default Q) on the last state, Wdu (NU_CTRL or NU values, default 0)
+        on the input rate u_k - u_{k-1}, Q_global on the global variables (N_GLOBAL values,
+        for the whole horizon) and Q_aux on the auxiliary variables (N_AUX values, for every step).
+        Uses SolverOptions.dt, rho and scaling."""
         q = _vec(Q, self.nx, "set_cost: Q", "NX")
-        r = _vec(R, self.nu, "set_cost: R", "NU")
+        r = self._u_vec(R, "set_cost: R")
         qt = _vec(Q_terminal, self.nx, "set_cost: Q_terminal", "NX")
-        w = _vec(Wdu, self.nu, "set_cost: Wdu", "NU")
-        keep = [q, r, qt, w]
-        self._check(self._lib.cmpc_set_cost(self._handle, *(self._ptr(a) for a in keep)))
-        self._front_R = np.zeros(self.nu, np.float32) if r is None else r
+        w = self._u_vec(Wdu, "set_cost: Wdu")
+        qg = _vec(Q_global, self.n_global, "set_cost: Q_global", "N_GLOBAL")
+        qa = _vec(Q_aux, self.n_aux, "set_cost: Q_aux", "N_AUX")
+        self._check(self._lib.cmpc_set_cost(
+            self._handle,
+            self._ptr(q),
+            self._ptr(r), 0 if r is None else int(r.size),
+            self._ptr(qt),
+            self._ptr(w), 0 if w is None else int(w.size),
+            self._ptr(qg),
+            self._ptr(qa),
+        ))
+        front_r = np.zeros(self.nu, np.float32)
+        if r is not None:
+            front_r[:r.size] = r
+        if qg is not None and self.n_global > 0:
+            front_r[self.nu_ctrl:self.nu_ctrl + self.n_global] = qg / float(self.N)
+        if qa is not None and self.n_aux > 0:
+            front_r[self.nu_dyn:self.nu_dyn + self.n_aux] = qa
+        self._front_R = front_r
 
     def set_slack_rho(self, rho: Optional[float]):
         """rho of the slack/dual inputs the solver added (None: the first input's rho, the default)."""
@@ -603,7 +671,9 @@ class MPCSolver:
         ))
 
     def _pack(self, c: ConstraintSpec) -> np.ndarray:
-        return c.pack_params(self.nx_bar, self.nx) if isinstance(c, Box) else c.pack_params(self.nx_bar)
+        if isinstance(c, Box):
+            return c.pack_params(self.nx_bar, self.nx, self.nu_ctrl, self.n_global, self.n_aux)
+        return c.pack_params(self.nx_bar)
 
     def _checked_layout(self, specs, where: str) -> List[np.ndarray]:
         """The packed parameters of specs (one array per constraint, in compiled form), after checking that they are the compiled list's constraints: the
@@ -645,10 +715,15 @@ class MPCSolver:
         if u is None:
             ua = np.full((n, self.nu), fill, dtype=np.float32)
         else:
-            ua = np.asarray(u, dtype=np.float32)
-            if ua.size != n * self.nu:
-                raise ValueError(f"{name}: expected input rows of shape (N+1, NU) = ({n}, {self.nu}), got shape {ua.shape}")
-        return np.ascontiguousarray(np.hstack([xa.reshape(n, self.nx), ua.reshape(n, self.nu)]))
+            ua_raw = np.asarray(u, dtype=np.float32)
+            if ua_raw.size == n * self.nu:
+                ua = ua_raw.reshape(n, self.nu)
+            elif ua_raw.size == n * self.nu_ctrl:
+                ua = np.full((n, self.nu), fill, dtype=np.float32)
+                ua[:, :self.nu_ctrl] = ua_raw.reshape(n, self.nu_ctrl)
+            else:
+                raise ValueError(f"{name}: expected input rows of shape (N+1, NU) = ({n}, {self.nu}), got shape {ua_raw.shape}")
+        return np.ascontiguousarray(np.hstack([xa.reshape(n, self.nx), ua]))
 
     def _rows(self, arr, name: str) -> np.ndarray:
         a = np.asarray(arr, dtype=np.float32)
@@ -712,15 +787,33 @@ class MPCSolver:
         self._check(self._lib.cmpc_clear_stage_constraint_mask(self._handle))
         self._masked = False
 
-    def set_reference(self, x_ref: Sequence[float], u_ref: Optional[Sequence[float]] = None):
-        """Constant reference: x_ref (NX values) and u_ref (NU values, default 0). An x_ref of NX + NU
-        values (with no u_ref) is a whole stage vector."""
+    def set_reference(
+        self,
+        x_ref: Sequence[float],
+        u_ref: Optional[Sequence[float]] = None,
+        global_ref: Optional[Sequence[float]] = None,
+        aux_ref: Optional[Sequence[float]] = None,
+    ):
+        """Constant reference: x_ref (NX values), u_ref (NU_CTRL or NU values, default 0), plus optional
+        global_ref (N_GLOBAL) and aux_ref (N_AUX). An x_ref of NX + NU values (with no other args) is a
+        whole stage vector."""
         x = np.asarray(x_ref, dtype=np.float32).reshape(-1)
-        if u_ref is None and x.size > self.nx:
+        if u_ref is None and global_ref is None and aux_ref is None and x.size > self.nx:
             arr = x
         else:
-            arr = np.concatenate([_vec(x, self.nx, "set_reference: x_ref", "NX"),
-                                  _vec(u_ref, self.nu, "set_reference: u_ref", "NU", 0.0)])
+            arr = np.zeros(self.nx_bar, dtype=np.float32)
+            arr[:self.nx] = _vec(x, self.nx, "set_reference: x_ref", "NX")
+            if u_ref is not None:
+                u = self._u_vec(u_ref, "set_reference: u_ref")
+                arr[self.nx:self.nx + u.size] = u
+            if global_ref is not None:
+                arr[self.global_offset:self.global_offset + self.n_global] = _vec(
+                    global_ref, self.n_global, "set_reference: global_ref", "N_GLOBAL"
+                )
+            if aux_ref is not None:
+                arr[self.aux_offset:self.aux_offset + self.n_aux] = _vec(
+                    aux_ref, self.n_aux, "set_reference: aux_ref", "N_AUX"
+                )
         arr = np.ascontiguousarray(arr)
         self._check(self._lib.cmpc_set_constant_ref(
             self._handle, arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)), len(arr)
@@ -972,21 +1065,45 @@ class MPCSolver:
             self._handle, int(branch), arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         ))
 
-    def set_branch_reference(self, branch: int, x_ref: np.ndarray, u_ref: Optional[np.ndarray] = None):
+    def set_branch_reference(
+        self,
+        branch: int,
+        x_ref: np.ndarray,
+        u_ref: Optional[np.ndarray] = None,
+        global_ref: Optional[Sequence[float]] = None,
+        aux_ref: Optional[Sequence[float]] = None,
+    ):
         """Give a branch a reference of its own (constant or a trajectory) to lead it another way. The
         winner is still picked by the cost against the shared reference."""
         arr_in = np.asarray(x_ref, dtype=np.float32)
         if arr_in.ndim == 1 and arr_in.size in (self.nx, self.nx_bar):
-            if u_ref is None and arr_in.size == self.nx_bar:
+            if u_ref is None and global_ref is None and aux_ref is None and arr_in.size == self.nx_bar:
                 row = arr_in
             else:
-                row = np.concatenate([
-                    _vec(arr_in, self.nx, "set_branch_reference: x_ref", "NX"),
-                    _vec(u_ref, self.nu, "set_branch_reference: u_ref", "NU", 0.0),
-                ])
+                row = np.zeros(self.nx_bar, dtype=np.float32)
+                row[:self.nx] = _vec(arr_in, self.nx, "set_branch_reference: x_ref", "NX")
+                if u_ref is not None:
+                    u = self._u_vec(u_ref, "set_branch_reference: u_ref")
+                    row[self.nx:self.nx + u.size] = u
+                if global_ref is not None:
+                    row[self.global_offset:self.global_offset + self.n_global] = _vec(
+                        global_ref, self.n_global, "set_branch_reference: global_ref", "N_GLOBAL"
+                    )
+                if aux_ref is not None:
+                    row[self.aux_offset:self.aux_offset + self.n_aux] = _vec(
+                        aux_ref, self.n_aux, "set_branch_reference: aux_ref", "N_AUX"
+                    )
             arr = np.ascontiguousarray(np.tile(row, (self.N + 1, 1)), dtype=np.float32)
         else:
             arr = self._stage_rows(x_ref, u_ref, 0.0, "set_branch_reference")
+            if global_ref is not None:
+                arr[:, self.global_offset:self.global_offset + self.n_global] = _vec(
+                    global_ref, self.n_global, "set_branch_reference: global_ref", "N_GLOBAL"
+                )
+            if aux_ref is not None:
+                arr[:, self.aux_offset:self.aux_offset + self.n_aux] = _vec(
+                    aux_ref, self.n_aux, "set_branch_reference: aux_ref", "N_AUX"
+                )
         self._check(self._lib.cmpc_set_branch_ref_traj(
             self._handle, int(branch), arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
         ))
@@ -1070,6 +1187,31 @@ class MPCSolver:
         self._last_stats = stats_list[0]
         return u_out, stats_list
 
+    def predicted_global(self) -> np.ndarray:
+        """The global variables of the last solution, shape (N_GLOBAL,). With branches: of the winner."""
+        out = np.empty(self.n_global, dtype=np.float32)
+        if self.n_global > 0:
+            self._check(self._lib.cmpc_predicted_global(
+                self._handle, out.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            ))
+        return out
+
+    def branch_global(self, branch: int) -> np.ndarray:
+        """The global variables of one branch, shape (N_GLOBAL,)."""
+        out = np.empty(self.n_global, dtype=np.float32)
+        if self.n_global > 0:
+            self._check(self._lib.cmpc_branch_global(
+                self._handle, int(branch), out.ctypes.data_as(ctypes.POINTER(ctypes.c_float))
+            ))
+        return out
+
+    def predicted_aux(self) -> np.ndarray:
+        """The auxiliary variables of the last solution, shape (N, N_AUX): row k belongs to node k + 1."""
+        if self.n_aux == 0:
+            return np.empty((self.N, 0), dtype=np.float32)
+        plan = self.predicted_trajectory()
+        return np.ascontiguousarray(plan[1:, self.aux_offset:self.aux_offset + self.n_aux])
+
     def predicted_trajectory(self, include_slacks: bool = False) -> np.ndarray:
         """The plan of the last solve, shape (N + 1, NX + NU). Row k is the state at time step k followed
         by the input that led to it: states are plan[:, :NX], and the planned inputs u_0 ... u_{N-1} are
@@ -1110,7 +1252,7 @@ def _generate_wrapper_cu(
 
     unpack_body = "\n    ".join(unpack_lines) if unpack_lines else "(void)p; (void)n;"
 
-    # Nonlinear cost policy (zero overhead NoNonlinearCost when costs is empty)
+    # Nonlinear cost policy (NoNonlinearCost when costs is empty)
     n_cost_params = 0
     if len(costs) == 0:
         cost_alias = "cuda_mpc::NoNonlinearCost"
@@ -1251,6 +1393,7 @@ int cmpc_set_options(
     void* h, int sqp_iters, int admm_iters, float dt, float exit_tol, float rel_tol, float sqp_tol,
     int warm_start, int initial_guess, int carry_passive, float rho, int preconditioning,
     const float* rho_x, int n_rho_x, const float* rho_u, int n_rho_u,
+    const float* rho_global, int n_rho_global, const float* rho_aux, int n_rho_aux,
     const float* precond_x, int n_precond_x, const float* precond_u, int n_precond_u,
     const float* scaling, int n_scaling
 ) {{ return cmpc_guard([&] {{
@@ -1266,19 +1409,28 @@ int cmpc_set_options(
     opts.carry_passive_inputs = (carry_passive != 0);
     opts.rho             = rho;
     opts.preconditioning = static_cast<cuda_mpc::Preconditioning>(preconditioning);
-    opts.rho_x     = cmpc_vec(rho_x, n_rho_x);
-    opts.rho_u     = cmpc_vec(rho_u, n_rho_u);
-    opts.precond_x = cmpc_vec(precond_x, n_precond_x);
-    opts.precond_u = cmpc_vec(precond_u, n_precond_u);
-    opts.scaling   = cmpc_vec(scaling, n_scaling);
+    opts.rho_x      = cmpc_vec(rho_x, n_rho_x);
+    opts.rho_u      = cmpc_vec(rho_u, n_rho_u);
+    opts.rho_global = cmpc_vec(rho_global, n_rho_global);
+    opts.rho_aux    = cmpc_vec(rho_aux, n_rho_aux);
+    opts.precond_x  = cmpc_vec(precond_x, n_precond_x);
+    opts.precond_u  = cmpc_vec(precond_u, n_precond_u);
+    opts.scaling    = cmpc_vec(scaling, n_scaling);
     static_cast<PySolver*>(h)->set_options(opts);
 }}); }}
 
-int cmpc_set_cost(void* h, const float* Q, const float* R, const float* QT, const float* Wdu) {{ return cmpc_guard([&] {{
-    constexpr int NX = {model.name}::NX;
-    constexpr int NU = {model.name}::NU;
+int cmpc_set_cost(
+    void* h, const float* Q, const float* R, int n_R, const float* QT,
+    const float* Wdu, int n_Wdu, const float* Q_global, const float* Q_aux
+) {{ return cmpc_guard([&] {{
+    using _Tr = cuda_mpc::ModelTraits<{model.name}>;
     cuda_mpc::Cost c;
-    c.Q = cmpc_vec(Q, NX); c.R = cmpc_vec(R, NU); c.Q_terminal = cmpc_vec(QT, NX); c.Wdu = cmpc_vec(Wdu, NU);
+    c.Q          = cmpc_vec(Q, _Tr::NX);
+    c.R          = cmpc_vec(R, n_R);
+    c.Q_terminal = cmpc_vec(QT, _Tr::NX);
+    c.Wdu        = cmpc_vec(Wdu, n_Wdu);
+    c.Q_global   = cmpc_vec(Q_global, _Tr::N_GLOBAL);
+    c.Q_aux      = cmpc_vec(Q_aux, _Tr::N_AUX);
     static_cast<PySolver*>(h)->set_cost(c);
 }}); }}
 
@@ -1504,6 +1656,16 @@ int cmpc_set_slack_rho(void* h, float rho) {{ return cmpc_guard([&] {{
 
 int cmpc_predicted_traj_full(void* h, float* out) {{ return cmpc_guard([&] {{
     cmpc_traj_full_impl(static_cast<PySolver*>(h), out);
+}}); }}
+
+int cmpc_predicted_global(void* h, float* out) {{ return cmpc_guard([&] {{
+    auto g = static_cast<PySolver*>(h)->predicted_global();
+    if (!g.empty()) std::memcpy(out, g.data(), g.size() * sizeof(float));
+}}); }}
+
+int cmpc_branch_global(void* h, int branch, float* out) {{ return cmpc_guard([&] {{
+    auto g = static_cast<PySolver*>(h)->branch_global(branch);
+    if (!g.empty()) std::memcpy(out, g.data(), g.size() * sizeof(float));
 }}); }}
 
 int cmpc_predicted_traj(void* h, float* out) {{ return cmpc_guard([&] {{

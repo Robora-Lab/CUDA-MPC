@@ -72,39 +72,69 @@ class ConstraintSpec:
 
 @dataclass
 class Box(ConstraintSpec):
-    """Box bounds x_min <= x <= x_max on the state (NX values) and u_min <= u <= u_max on the inputs
-    (NU values). A bound left out is open, and |value| >= 1e4 means unbounded. Like any constraint's
-    parameters they can change at runtime (set_constraint_params) and per node
-    (set_stage_constraint_params). Listed with OBCA or MultiAgentCollision, which enforce the box
-    themselves, it only gives their bounds and adds no projection of its own.
+    """Box bounds x_min <= x <= x_max on the state (NX values), u_min <= u <= u_max on the inputs
+    (NU_CTRL or NU values), and the same for the extra variables: global_min, global_max (N_GLOBAL values)
+    and aux_min, aux_max (N_AUX values).
+    A bound left out is open, and |value| >= 1e4 means unbounded. Like any constraint's parameters they
+    can change at runtime (set_constraint_params) and per node (set_stage_constraint_params). Listed
+    with OBCA or SwarmCollision, which enforce the box themselves, it only gives their bounds and
+    adds no projection of its own.
     """
     x_min: Optional[Sequence[float]] = None
     x_max: Optional[Sequence[float]] = None
     u_min: Optional[Sequence[float]] = None
     u_max: Optional[Sequence[float]] = None
+    global_min: Optional[Sequence[float]] = None
+    global_max: Optional[Sequence[float]] = None
+    aux_min: Optional[Sequence[float]] = None
+    aux_max: Optional[Sequence[float]] = None
 
     def cpp_type(self, model_name: str, nx_bar: int) -> str:
         return f"cuda_mpc::BoxSet<{model_name}>"
 
-    def pack_params(self, nx_bar: int, nx: Optional[int] = None) -> np.ndarray:
-        """(lo, hi) of the stage vector w = (x, u), 2 * nx_bar values; nx splits it into x and u."""
+    def pack_params(
+        self,
+        nx_bar: int,
+        nx: Optional[int] = None,
+        nu_ctrl: Optional[int] = None,
+        n_global: int = 0,
+        n_aux: int = 0,
+    ) -> np.ndarray:
+        """(lo, hi) of the stage vector w = (x, u[, glob][, aux]), 2 * nx_bar values."""
         out = np.empty(2 * nx_bar, dtype=np.float32)
         lo, hi = out[:nx_bar], out[nx_bar:]
         lo[:], hi[:] = -1e7, 1e7
         if nx is None:
-            if any(v is not None for v in (self.x_min, self.x_max, self.u_min, self.u_max)):
+            if any(v is not None for v in (
+                self.x_min, self.x_max, self.u_min, self.u_max,
+                self.global_min, self.global_max, self.aux_min, self.aux_max,
+            )):
                 raise ValueError("Box.pack_params: nx is needed to place the bounds")
             return out
         nu = nx_bar - nx
-        for v, dst, off, n, name in ((self.x_min, lo, 0, nx, "x_min"), (self.x_max, hi, 0, nx, "x_max"),
-                                     (self.u_min, lo, nx, nu, "u_min"), (self.u_max, hi, nx, nu, "u_max")):
+        nc = nu if nu_ctrl is None else int(nu_ctrl)
+        for v, dst, off, n, name, dim in (
+            (self.x_min, lo, 0, nx, "x_min", "NX"),
+            (self.x_max, hi, 0, nx, "x_max", "NX"),
+            (self.global_min, lo, nx + nc, n_global, "global_min", "N_GLOBAL"),
+            (self.global_max, hi, nx + nc, n_global, "global_max", "N_GLOBAL"),
+            (self.aux_min, lo, nx + nc + n_global, n_aux, "aux_min", "N_AUX"),
+            (self.aux_max, hi, nx + nc + n_global, n_aux, "aux_max", "N_AUX"),
+        ):
             if v is None:
                 continue
             a = np.asarray(v, dtype=np.float32).reshape(-1)
             if a.size != n:
-                dim = "NX" if off == 0 else "NU"
                 raise ValueError(f"Box: {name} has {a.size} values, expected {dim} = {n}")
             dst[off:off + n] = a
+        for v, dst, name in ((self.u_min, lo, "u_min"), (self.u_max, hi, "u_max")):
+            if v is None:
+                continue
+            a = np.asarray(v, dtype=np.float32).reshape(-1)
+            if a.size not in (nc, nu):
+                exp = f"NU = {nu}" if nc == nu else f"NU_CTRL = {nc} or NU = {nu}"
+                raise ValueError(f"Box: {name} has {a.size} values, expected {exp}")
+            dst[nx:nx + a.size] = a
         return out
 
     def cpp_unpack_params(self, var_expr: str, ptr_expr: str, offset: int, nx_bar: int) -> tuple:
@@ -568,7 +598,8 @@ class NonlinearInequality(ConstraintSpec):
         rows: number of inequalities M.
         g_body: C++/CUDA statements that set g[0..M-1]. Available names: w (stage vector (x_k, u_{k-1}),
             physical units, NX_BAR entries), x = w (state), u = w + NX (inputs), p (the params array),
-            the constants NX, NU, NX_BAR, and the helper sq(v) = v * v.
+            glob and aux (the extra variables, if the model has them), the constants NX, NU, NX_BAR,
+            GLOBAL_OFFSET, AUX_OFFSET (where glob and aux start in w), and the helper sq(v) = v * v.
         params: runtime parameters p[0..], changeable with set_constraint_params and per node with
             set_stage_constraint_params without recompiling (e.g. obstacle centers, radii).
         jacobian_body: optional C++ statements that set J[r * NX_BAR + c] = dg_r / dw_c (J is
@@ -599,10 +630,13 @@ class NonlinearInequality(ConstraintSpec):
 
     def cpp_preamble(self, model_name: str, nx_bar: int) -> str:
         np_arr = max(1, self.n_params)
-        names = f"""        constexpr int NX = {model_name}::NX, NU = {model_name}::NU, NX_BAR = NX + NU;
-        (void)NX; (void)NU; (void)NX_BAR;
-        const float* x = w; const float* u = w + NX; const float* p = P.p;
-        (void)x; (void)u; (void)p;
+        names = f"""        using _Tr = cuda_mpc::ModelTraits<{model_name}>;
+        constexpr int NX = _Tr::NX, NU = _Tr::NU, NX_BAR = _Tr::NX_BAR;
+        constexpr int NU_CTRL = _Tr::NU_CTRL, N_GLOBAL = _Tr::N_GLOBAL, N_AUX = _Tr::N_AUX;
+        constexpr int GLOBAL_OFFSET = _Tr::GLOBAL_OFFSET, AUX_OFFSET = _Tr::AUX_OFFSET;
+        (void)NX; (void)NU; (void)NX_BAR; (void)NU_CTRL; (void)N_GLOBAL; (void)N_AUX; (void)GLOBAL_OFFSET; (void)AUX_OFFSET;
+        const float* x = w; const float* u = w + NX; const float* glob = w + GLOBAL_OFFSET; const float* aux = w + AUX_OFFSET; const float* p = P.p;
+        (void)x; (void)u; (void)glob; (void)aux; (void)p;
         auto sq = [](float v) {{ return v * v; }}; (void)sq;"""
         jac = ""
         if self.jacobian_body is not None:

@@ -54,7 +54,8 @@ class NonlinearCost(CostSpec):
         rows: number of residual entries M (>= 1).
         r_body: C++/CUDA statements that set r[0..M-1]. Available names: w (physical stage vector
             (x_k, u_{k-1}), NX_BAR entries), x = w (state), u = w + NX (inputs), p (params array),
-            the constants NX, NU, NX_BAR, and helper sq(v) = v * v.
+            glob and aux (the extra variables, if the model has them), the constants NX, NU, NX_BAR,
+            GLOBAL_OFFSET, AUX_OFFSET (where glob and aux start in w), and helper sq(v) = v * v.
         weights: M nonnegative weights (default: all 1.0).
         params: runtime parameters p[0..], changeable without recompiling.
         jacobian_body: optional C++ statements setting J[r * NX_BAR + c] = dr_r / dw_c (J is
@@ -93,10 +94,13 @@ class NonlinearCost(CostSpec):
 
     def cpp_preamble(self, model_name: str, nx_bar: int) -> str:
         np_arr = max(1, self.n_params)
-        names = f"""        constexpr int NX = {model_name}::NX, NU = {model_name}::NU, NX_BAR = NX + NU;
-        (void)NX; (void)NU; (void)NX_BAR;
-        const float* x = w; const float* u = w + NX; const float* p = P.p;
-        (void)x; (void)u; (void)p;
+        names = f"""        using _Tr = cuda_mpc::ModelTraits<{model_name}>;
+        constexpr int NX = _Tr::NX, NU = _Tr::NU, NX_BAR = _Tr::NX_BAR;
+        constexpr int NU_CTRL = _Tr::NU_CTRL, N_GLOBAL = _Tr::N_GLOBAL, N_AUX = _Tr::N_AUX;
+        constexpr int GLOBAL_OFFSET = _Tr::GLOBAL_OFFSET, AUX_OFFSET = _Tr::AUX_OFFSET;
+        (void)NX; (void)NU; (void)NX_BAR; (void)NU_CTRL; (void)N_GLOBAL; (void)N_AUX; (void)GLOBAL_OFFSET; (void)AUX_OFFSET;
+        const float* x = w; const float* u = w + NX; const float* glob = w + GLOBAL_OFFSET; const float* aux = w + AUX_OFFSET; const float* p = P.p;
+        (void)x; (void)u; (void)glob; (void)aux; (void)p;
         auto sq = [](float v) {{ return v * v; }}; (void)sq;"""
         jac = ""
         if self.jacobian_body is not None:
@@ -145,7 +149,8 @@ class ScalarNonlinearCost(CostSpec):
 
     Args:
         eval_body: C++/CUDA statements that assign the scalar ``cost`` (float, initialized to 0.0f).
-            Available names: w, x = w, u = w + NX, p = P.p, NX, NU, NX_BAR, sq(v).
+            Available names: w, x = w, u = w + NX, p = P.p, NX, NU, NX_BAR, sq(v), and the extra
+            variables glob and aux, which start at w[GLOBAL_OFFSET] and w[AUX_OFFSET].
         grad_body: optional C++ statements setting g[0..NX_BAR-1] (pre-zeroed); else central FD.
         hessian_body: optional C++ statements setting symmetric PSD H[r * NX_BAR + c] (pre-zeroed);
             without it only the slope is used, and reg.
@@ -177,10 +182,13 @@ class ScalarNonlinearCost(CostSpec):
 
     def cpp_preamble(self, model_name: str, nx_bar: int) -> str:
         np_arr = max(1, self.n_params)
-        names = f"""        constexpr int NX = {model_name}::NX, NU = {model_name}::NU, NX_BAR = NX + NU;
-        (void)NX; (void)NU; (void)NX_BAR;
-        const float* x = w; const float* u = w + NX; const float* p = P.p;
-        (void)x; (void)u; (void)p;
+        names = f"""        using _Tr = cuda_mpc::ModelTraits<{model_name}>;
+        constexpr int NX = _Tr::NX, NU = _Tr::NU, NX_BAR = _Tr::NX_BAR;
+        constexpr int NU_CTRL = _Tr::NU_CTRL, N_GLOBAL = _Tr::N_GLOBAL, N_AUX = _Tr::N_AUX;
+        constexpr int GLOBAL_OFFSET = _Tr::GLOBAL_OFFSET, AUX_OFFSET = _Tr::AUX_OFFSET;
+        (void)NX; (void)NU; (void)NX_BAR; (void)NU_CTRL; (void)N_GLOBAL; (void)N_AUX; (void)GLOBAL_OFFSET; (void)AUX_OFFSET;
+        const float* x = w; const float* u = w + NX; const float* glob = w + GLOBAL_OFFSET; const float* aux = w + AUX_OFFSET; const float* p = P.p;
+        (void)x; (void)u; (void)glob; (void)aux; (void)p;
         auto sq = [](float v) {{ return v * v; }}; (void)sq;"""
         grad = ""
         if self.grad_body is not None:

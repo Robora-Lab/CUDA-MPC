@@ -21,6 +21,8 @@ Examples
     orbital_docking           spacecraft: rendezvous and docking
     parallel_parking          car: park between two cars
     quad_flip_circle          quadrotor: fast vertical circle, upside down at the top
+    quad_moving_intercept     quadrotor: land on a moving platform in the shortest time
+    quad_safety_bubble        quadrotor: fly between moving obstacles with the largest safety bubble
     racing_overtake_curved_homotopy  car: overtake on a curved road, with one and with four branches
     racing_overtake_homotopy  car: overtake in dense traffic, with one and with four branches
     reverse_parking_rotated   car: reverse into a bay between two rotated cars

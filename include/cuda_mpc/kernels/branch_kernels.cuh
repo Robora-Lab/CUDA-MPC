@@ -19,7 +19,7 @@ namespace cuda_mpc {
 
 // Warm start of all K branches (blockIdx.y = branch), like prep_step_kernel: starts[b] says where branch b starts.
 // Also opens the outer-SQP grace window (see detail::SqpGrace).
-template <int NX, int NU_FIXED, int NX_BAR, int COPIES, int PAIRS>
+template <int NX, int NU_FIXED, int NX_BAR, int COPIES, int PAIRS, int N_GLOBAL = 0>
 __global__ void prep_branches_kernel(
     int N,
     const int* __restrict__ starts,        // BranchSeed or detail::BRANCH_GIVEN_PLAN, one per branch
@@ -33,7 +33,8 @@ __global__ void prep_branches_kernel(
     const float* __restrict__ src_W,    float* __restrict__ dst_W,
     const float* __restrict__ src_S,    float* __restrict__ dst_S,
     const float* __restrict__ seed_traj,
-    int* __restrict__ sqp_done
+    int* __restrict__ sqp_done,
+    const float* __restrict__ src_Psi = nullptr, float* __restrict__ dst_Psi = nullptr
 ) {
     const int K      = gridDim.y;
     const int branch = blockIdx.y;
@@ -65,13 +66,16 @@ __global__ void prep_branches_kernel(
     const size_t n_admm = (size_t)5 * N * NX_BAR;
     const size_t n_W    = (size_t)2 * COPIES * N * NX_BAR;
     const size_t n_S    = (size_t)2 * N * PAIRS;
-    prep_warm_start<NX, NU_FIXED, NX_BAR, COPIES, PAIRS>(
+    const size_t n_Psi  = (size_t)N * N_GLOBAL;
+    prep_warm_start<NX, NU_FIXED, NX_BAR, COPIES, PAIRS, N_GLOBAL>(
         tid, gridDim.x * blockDim.x, N, traj_mode, keeps_admm ? admm_mode : detail::AdmmPrepMode::Zero,
         x0u0 + (size_t)branch * x0u0_stride,
         traj     + src * n_traj, dst_traj + branch * n_traj,
         src_admm + src * n_admm, dst_admm + branch * n_admm,
         src_W    + src * n_W,    dst_W    + branch * n_W,
-        src_S    + src * n_S,    dst_S    + branch * n_S
+        src_S    + src * n_S,    dst_S    + branch * n_S,
+        (N_GLOBAL > 0) ? (src_Psi + src * n_Psi) : nullptr,
+        (N_GLOBAL > 0) ? (dst_Psi + branch * n_Psi) : nullptr
     );
 }
 
@@ -120,10 +124,13 @@ __global__ void score_branches_kernel(
     const unsigned* __restrict__ stage_cost_mask = nullptr
 ) {
     using Traits = ModelTraits<Model>;
-    constexpr int NX      = Traits::NX;
-    constexpr int NU      = Traits::NU;
-    constexpr int NU_CTRL = Traits::NU_CTRL;
-    constexpr int NX_BAR  = Traits::NX_BAR;
+    constexpr int NX       = Traits::NX;
+    constexpr int NU       = Traits::NU;
+    constexpr int NU_CTRL  = Traits::NU_CTRL;
+    constexpr int N_GLOBAL = Traits::N_GLOBAL;
+    constexpr int N_AUX    = Traits::N_AUX;
+    constexpr int NX_USER  = NX + NU_CTRL + N_GLOBAL + N_AUX;
+    constexpr int NX_BAR   = Traits::NX_BAR;
 
     const int branch = blockIdx.y;
     const float* const traj = all_traj + (size_t)branch * (N + 1) * NX_BAR;
@@ -145,9 +152,14 @@ __global__ void score_branches_kernel(
             w[i] = row[i] * sv->EInvVec[i];
             if (i < NX) x[i] = prev[i] * sv->EInvVec[i];
             else        u[i - NX] = w[i];
-            if (i >= NX + NU_CTRL) continue; // slacks and duals: no cost, checked through their constraints
+            if (i >= NX_USER) continue; // hidden constraint duals: no cost, checked through their constraints
 
             box_viol = fmaxf(box_viol, fabsf(row[i] - clamp_to_bounds(sv, node, i, row[i])) * sv->EInvVec[i]);
+            if constexpr (N_GLOBAL > 0) {
+                if (i >= Traits::GLOBAL_OFFSET && i < Traits::GLOBAL_OFFSET + N_GLOBAL) {
+                    cons_viol = fmaxf(cons_viol, fabsf(row[i] - traj[NX_BAR + i]) * sv->EInvVec[i]);
+                }
+            }
             const float e = row[i] - r[i];
             cost += 0.5f * q[i] * e * e;
             if (i >= NX) {

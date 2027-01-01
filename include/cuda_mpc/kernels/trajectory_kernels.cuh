@@ -15,8 +15,8 @@
 namespace cuda_mpc {
 
 // Warm start of one trajectory and its ADMM state, from one ping-pong bank into the other: the work of
-// thread tid out of stride, in one coalesced pass over [traj | V, Z, Theta, Beta, Lambda | W, Phi | S, Mu]
-template <int NX, int NU_FIXED, int NX_BAR, int COPIES, int PAIRS>
+// thread tid out of stride, in one coalesced pass over [traj | V, Z, Theta, Beta, Lambda | W, Phi | S, Mu | Psi]
+template <int NX, int NU_FIXED, int NX_BAR, int COPIES, int PAIRS, int N_GLOBAL = 0>
 __device__ __forceinline__ void prep_warm_start(
     int tid, int stride, int N,
     detail::TrajPrepMode traj_mode,
@@ -25,14 +25,16 @@ __device__ __forceinline__ void prep_warm_start(
     const float* __restrict__ src_traj, float* __restrict__ dst_traj,
     const float* __restrict__ src_admm, float* __restrict__ dst_admm,
     const float* __restrict__ src_W,    float* __restrict__ dst_W,
-    const float* __restrict__ src_S,    float* __restrict__ dst_S
+    const float* __restrict__ src_S,    float* __restrict__ dst_S,
+    const float* __restrict__ src_Psi = nullptr, float* __restrict__ dst_Psi = nullptr
 ) {
     const int n_traj = (N + 1) * NX_BAR;
     const int n_st   = N * NX_BAR;
     const int n_admm = 5 * n_st;
     const int n_W    = (COPIES > 0) ? (2 * COPIES * n_st) : 0;
     const int n_S    = (COPIES > 0 && PAIRS > 0) ? (2 * N * PAIRS) : 0;
-    const int total  = n_traj + n_admm + n_W + n_S;
+    const int n_Psi  = (N_GLOBAL > 0) ? (N * N_GLOBAL) : 0;
+    const int total  = n_traj + n_admm + n_W + n_S + n_Psi;
     const bool zero_admm = (admm_mode == detail::AdmmPrepMode::Zero);
 
     for (int idx = tid; idx < total; idx += stride) {
@@ -60,27 +62,43 @@ __device__ __forceinline__ void prep_warm_start(
                     const int src_e = (e < n_st - NX_BAR) ? (e + NX_BAR) : e;
                     dst_admm[rem] = src_admm[a * n_st + src_e];
                 }
-            } else if constexpr (COPIES > 0) {
+            } else {
                 const int remW = rem - n_admm;
-                if (remW < n_W) {
-                    if (zero_admm) {
-                        dst_W[remW] = 0.0f;
-                    } else {
-                        const int g = remW / n_st;
-                        const int e = remW - g * n_st;
-                        const int src_e = (e < n_st - NX_BAR) ? (e + NX_BAR) : e;
-                        dst_W[remW] = src_W[g * n_st + src_e];
+                if constexpr (COPIES > 0) {
+                    if (remW < n_W) {
+                        if (zero_admm) {
+                            dst_W[remW] = 0.0f;
+                        } else {
+                            const int g = remW / n_st;
+                            const int e = remW - g * n_st;
+                            const int src_e = (e < n_st - NX_BAR) ? (e + NX_BAR) : e;
+                            dst_W[remW] = src_W[g * n_st + src_e];
+                        }
+                        continue;
                     }
-                } else if constexpr (PAIRS > 0) {
-                    const int remS = remW - n_W;
+                    if constexpr (PAIRS > 0) {
+                        const int remS = remW - n_W;
+                        if (N_GLOBAL == 0 || remS < n_S) {
+                            if (zero_admm) {
+                                dst_S[remS] = 0.0f;
+                            } else {
+                                const int n_p = N * PAIRS;
+                                const int g = remS / n_p;
+                                const int e = remS - g * n_p;
+                                const int src_e = (e < n_p - PAIRS) ? (e + PAIRS) : e;
+                                dst_S[remS] = src_S[g * n_p + src_e];
+                            }
+                            continue;
+                        }
+                    }
+                }
+                if constexpr (N_GLOBAL > 0) {
+                    const int remPsi = remW - n_W - n_S;
                     if (zero_admm) {
-                        dst_S[remS] = 0.0f;
+                        dst_Psi[remPsi] = 0.0f;
                     } else {
-                        const int n_p = N * PAIRS;
-                        const int g = remS / n_p;
-                        const int e = remS - g * n_p;
-                        const int src_e = (e < n_p - PAIRS) ? (e + PAIRS) : e;
-                        dst_S[remS] = src_S[g * n_p + src_e];
+                        const int src_e = (remPsi < n_Psi - N_GLOBAL) ? (remPsi + N_GLOBAL) : remPsi;
+                        dst_Psi[remPsi] = src_Psi[src_e];
                     }
                 }
             }
@@ -90,7 +108,7 @@ __device__ __forceinline__ void prep_warm_start(
 
 // Single-pass ping-pong warm-start preparation kernel (replaces separate trajectory shift +
 // gather/scatter/copy kernels with one coalesced parallel pass across all SMs, zero barriers).
-template <int NX, int NU_FIXED, int NX_BAR, int COPIES, int PAIRS>
+template <int NX, int NU_FIXED, int NX_BAR, int COPIES, int PAIRS, int N_GLOBAL = 0>
 __global__ void prep_step_kernel(
     int N,
     detail::TrajPrepMode traj_mode,
@@ -99,11 +117,12 @@ __global__ void prep_step_kernel(
     const float* __restrict__ src_traj, float* __restrict__ dst_traj,
     const float* __restrict__ src_admm, float* __restrict__ dst_admm,
     const float* __restrict__ src_W,    float* __restrict__ dst_W,
-    const float* __restrict__ src_S,    float* __restrict__ dst_S
+    const float* __restrict__ src_S,    float* __restrict__ dst_S,
+    const float* __restrict__ src_Psi = nullptr, float* __restrict__ dst_Psi = nullptr
 ) {
-    prep_warm_start<NX, NU_FIXED, NX_BAR, COPIES, PAIRS>(
+    prep_warm_start<NX, NU_FIXED, NX_BAR, COPIES, PAIRS, N_GLOBAL>(
         blockIdx.x * blockDim.x + threadIdx.x, gridDim.x * blockDim.x, N, traj_mode, admm_mode, x0u0,
-        src_traj, dst_traj, src_admm, dst_admm, src_W, dst_W, src_S, dst_S);
+        src_traj, dst_traj, src_admm, dst_admm, src_W, dst_W, src_S, dst_S, src_Psi, dst_Psi);
 }
 
 // PerNode = true honours per-node bounds / constraint parameters; false is the uniform default.

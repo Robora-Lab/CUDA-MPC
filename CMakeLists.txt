@@ -99,6 +99,7 @@ if(CUDA_MPC_BUILD_TESTS)
         test_sqp_early_exit
         test_multi_branch
         test_nonlinear_cost
+        test_extra_vars
     )
     foreach(T ${CUDA_MPC_TESTS})
         cuda_mpc_add_executable(${T} tests/${T}.cu "${CMAKE_BINARY_DIR}/tests")
@@ -121,10 +122,12 @@ if(CUDA_MPC_BUILD_TESTS)
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_multi_branch_python.py)
         add_test(NAME python_nonlinear_cost
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nonlinear_cost_python.py)
+        add_test(NAME python_extra_vars
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_extra_vars_python.py)
         add_test(NAME python_max_horizon
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_max_horizon.py)
         foreach(PYEX rocket_landing_py orbital_docking_py parallel_parking_py reverse_parking_rotated_py u_parking_homotopy_py racing_overtake_homotopy_py racing_overtake_curved_homotopy_py mpcc_racing_py drift_parking_py
-                quad_flip_circle_py unitree_g1_walk_py
+                quad_flip_circle_py quad_moving_intercept_py quad_safety_bubble_py unitree_g1_walk_py
                 unitree_g1_box_push_py franka_peg_in_hole_py franka_pick_and_insert_py franka_taskspace_fk_py)
             add_test(NAME python_example_${PYEX}
                      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/python/examples/${PYEX}.py)

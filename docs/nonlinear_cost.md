@@ -44,9 +44,10 @@ The body is C++ code that runs on the GPU. It can use:
 | Name | Meaning |
 | --- | --- |
 | `x`, `u` | state and input. At node `k` they are `x_k` and `u_{k-1}`, the pair that constraints see as well |
-| `w` | both in one array: `w[i]` is `x[i]`, `w[NX + i]` is `u[i]` |
+| `glob`, `aux` | global and auxiliary variables, if the model has them ([Extra variables](extra_vars.md)) |
+| `w` | all of them in one array: `w[i]` is `x[i]`, `w[NX + i]` is `u[i]`, `w[GLOBAL_OFFSET + g]` is `glob[g]`, `w[AUX_OFFSET + a]` is `aux[a]` |
 | `p` | your parameters |
-| `NX`, `NU`, `NX_BAR` | sizes, with `NX_BAR = NX + NU` |
+| `NX`, `NU`, `NX_BAR` | sizes, with `NX_BAR = NX + NU` (plus `NU_CTRL`, `N_GLOBAL`, `N_AUX`, `GLOBAL_OFFSET`, `AUX_OFFSET`) |
 | `sq(v)` | `v * v` |
 
 In C++, a residual is a struct and the cost is a template argument of the solver:

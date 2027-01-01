@@ -49,12 +49,19 @@ Constraints
     SwitchComplementarity   switch between two modes
     VanishingQuadratic      a limit that applies only where a variable is positive
     Here w = (x, u) is the state followed by the input: entry i is x[i], entry nx + i is u[i].
+    Extra variables follow: entry model.global_idx(i) is glob[i], entry model.aux_idx(i) is aux[i].
 
 Nonlinear costs
     NonlinearCost           a sum of squares of your own functions, e.g. the hand's distance to a point
     ScalarNonlinearCost     any smooth function, e.g. a reward for progress or a learned value function
     Pass them as compile_solver(..., costs=[...]); they are added to set_cost. set_cost_params changes targets and
     weights between solves, cost.at_nodes([N]) applies a cost to the last node only.
+
+Extra variables
+    ModelSpec(..., n_global=1)   one value for the whole horizon, glob[0], e.g. the time a move takes
+    ModelSpec(..., n_aux=1)      one value per time step, aux[0], e.g. the slack of a soft constraint
+    Bounds: Box(global_min, global_max, aux_min, aux_max). Weights: set_cost(Q_global=..., Q_aux=...).
+    Results: solver.predicted_global() and solver.predicted_aux(). See docs/extra_vars.md.
 
 Multi-Branch MPC
     compile_solver(..., num_branches=K) solves the problem from K starting plans at once and returns the best

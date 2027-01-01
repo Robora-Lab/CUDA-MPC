@@ -40,16 +40,29 @@ namespace cuda_mpc {
 // the same solver, plus automatic placement of constraint slacks/duals when the constraints ask for it.
 namespace detail {
 // SolverOptions' per-entry vectors are empty or have the model's sizes
-inline void check_option_sizes(const SolverOptions& o, int nx, int nu) {
+inline void check_option_sizes(const SolverOptions& o, int nx, int nu, int nu_ctrl = -1, int n_global = 0, int n_aux = 0) {
+    if (nu_ctrl < 0) nu_ctrl = nu;
     auto check = [](const std::vector<float>& v, int n, const char* what, const char* dim) {
         if (!v.empty() && (int)v.size() != n)
             throw std::invalid_argument(std::string("[cuda_mpc] SolverOptions::") + what + " has " + std::to_string(v.size()) +
                                         " values, expected " + dim + " = " + std::to_string(n));
     };
     check(o.rho_x, nx, "rho_x", "NX");
-    check(o.rho_u, nu, "rho_u", "NU");
+    if (!o.rho_u.empty() && (int)o.rho_u.size() != nu && (int)o.rho_u.size() != nu_ctrl) {
+        throw std::invalid_argument(std::string("[cuda_mpc] SolverOptions::rho_u has ") + std::to_string(o.rho_u.size()) +
+                                    " values, expected " +
+                                    (nu_ctrl == nu ? ("NU = " + std::to_string(nu))
+                                                   : ("NU_CTRL = " + std::to_string(nu_ctrl) + " or NU = " + std::to_string(nu))));
+    }
+    check(o.rho_global, n_global, "rho_global", "N_GLOBAL");
+    check(o.rho_aux, n_aux, "rho_aux", "N_AUX");
     check(o.precond_x, nx, "precond_x", "NX");
-    check(o.precond_u, nu, "precond_u", "NU");
+    const int nu_dyn = nu_ctrl + n_global;
+    if (!o.precond_u.empty() && (int)o.precond_u.size() != nu && (int)o.precond_u.size() != nu_ctrl && (int)o.precond_u.size() != nu_dyn) {
+        throw std::invalid_argument(std::string("[cuda_mpc] SolverOptions::precond_u has ") + std::to_string(o.precond_u.size()) +
+                                    " values, expected NU = " + std::to_string(nu) +
+                                    (nu_ctrl == nu ? "" : (" (or NU_CTRL = " + std::to_string(nu_ctrl) + ")")));
+    }
     check(o.scaling, nx + nu, "scaling", "NX + NU");
     for (float e : o.scaling)
         if (!(e > 0.0f)) throw std::invalid_argument("[cuda_mpc] SolverOptions::scaling must be > 0");
@@ -72,9 +85,15 @@ public:
     static constexpr int  NX            = Traits::NX;
     static constexpr int  NU            = Traits::NU;
     static constexpr int  NU_CTRL       = Traits::NU_CTRL;
+    static constexpr int  N_GLOBAL      = Traits::N_GLOBAL;
+    static constexpr int  N_AUX         = Traits::N_AUX;
+    static constexpr int  NU_DYN        = Traits::NU_DYN;
+    static constexpr int  GLOBAL_OFFSET = Traits::GLOBAL_OFFSET;
+    static constexpr int  AUX_OFFSET    = Traits::AUX_OFFSET;
     static constexpr int  NX_BAR        = Traits::NX_BAR;
     static constexpr bool HAS_NL_COST   = CostPolicy::HAS_NONLINEAR;
     static constexpr int  QNL_WIDTH     = HAS_NL_COST ? CostPolicy::WIDTH : 0;
+    static constexpr int  SZ_HI_EFF     = HessianLayout<Model, QNL_WIDTH>::SZ_HI;
 
     explicit MPCSolverCore(int horizon_N, int num_branches = 1) : N_(horizon_N), K_(num_branches) {
         if (N_ < 1) {
@@ -133,12 +152,22 @@ private:
         CUDA_MPC_CHECK(cudaMalloc(&d_B_,   a_mult      * mat_stages * Traits::SZ_B   * sizeof(float)));
         CUDA_MPC_CHECK(cudaMalloc(&d_Et_,  a_mult      * mat_stages * Traits::SZ_E   * sizeof(float)));
         CUDA_MPC_CHECK(cudaMalloc(&d_ATr_, (size_t)K_  * mat_stages * Traits::SZ_ATR * sizeof(float)));
-        CUDA_MPC_CHECK(cudaMalloc(&d_Hi_,  (size_t)K_  * hi_stages  * Traits::SZ_HI  * sizeof(float)));
+        CUDA_MPC_CHECK(cudaMalloc(&d_Hi_,  (size_t)K_  * hi_stages  * SZ_HI_EFF      * sizeof(float)));
         CUDA_MPC_CHECK(cudaMalloc(&d_JB_,  (size_t)K_  * mat_stages * Traits::SZ_JB  * sizeof(float)));
         if constexpr (HAS_NL_COST) {
             CUDA_MPC_CHECK(cudaMalloc(&d_q_nl_, (size_t)K_ * N_ * QNL_WIDTH * sizeof(float)));
             CUDA_MPC_CHECK(cudaMemset(d_q_nl_, 0, (size_t)K_ * N_ * QNL_WIDTH * sizeof(float)));
             if constexpr (Traits::IS_LTI) lti_hi_per_stage_ = true;
+        }
+        if constexpr (N_GLOBAL > 0) {
+            const size_t psi_sz = (size_t)K_ * N_ * N_GLOBAL * sizeof(float);
+            share_sz_ = max_exch_blocks * N_GLOBAL * sizeof(unsigned long long);
+            for (int b = 0; b < 2; ++b) {
+                CUDA_MPC_CHECK(cudaMalloc(&d_Psi_[b], psi_sz));
+                CUDA_MPC_CHECK(cudaMemset(d_Psi_[b], 0, psi_sz));
+            }
+            CUDA_MPC_CHECK(cudaMalloc(&d_glob_share_, (size_t)K_ * share_sz_));
+            CUDA_MPC_CHECK(cudaMemset(d_glob_share_, 0, (size_t)K_ * share_sz_));
         }
 
         CUDA_MPC_CHECK(cudaMalloc(&d_exch_X_,   (size_t)K_ * exch_sz_));
@@ -242,6 +271,7 @@ private:
             &d_A_, &d_B_, &d_Et_, &d_Hi_, &d_ATr_, &d_JB_, &d_q_nl_,
             &d_block_residuals_,
             &d_W_[0], &d_W_[1], &d_S_[0], &d_S_[1], &d_cons_,
+            &d_Psi_[0], &d_Psi_[1],
             &d_stage_xmin_, &d_stage_xmax_, &d_stage_q_,
             &d_branch_rho_scales_, &d_branch_seed_traj_, &d_branch_ref_
         };
@@ -251,6 +281,7 @@ private:
         }
         if (d_exch_X_)          { cudaFree(d_exch_X_);          d_exch_X_          = nullptr; }
         if (d_exch_ZVL_)        { cudaFree(d_exch_ZVL_);        d_exch_ZVL_        = nullptr; }
+        if (d_glob_share_)      { cudaFree(d_glob_share_);      d_glob_share_      = nullptr; }
         if (d_sv_)              { cudaFree(d_sv_);              d_sv_              = nullptr; }
         if (d_stage_cp_)        { cudaFree(d_stage_cp_);        d_stage_cp_        = nullptr; }
         if (d_stage_mask_)      { cudaFree(d_stage_mask_);      d_stage_mask_      = nullptr; }
@@ -347,7 +378,7 @@ public:
     const std::vector<unsigned>& stage_cost_mask() const { return stage_cost_mask_; }
 
     void set_options(const SolverOptions& opts) {
-        detail::check_option_sizes(opts, NX, NU);
+        detail::check_option_sizes(opts, NX, NU, NU_CTRL, N_GLOBAL, N_AUX);
         if (opts.sqp_iterations != opts_.sqp_iterations ||
             opts.admm_iterations != opts_.admm_iterations ||
             opts.dt != opts_.dt ||
@@ -361,6 +392,7 @@ public:
         }
         const bool cost_inputs_changed =
             opts.dt != opts_.dt || opts.rho != opts_.rho || opts.rho_x != opts_.rho_x || opts.rho_u != opts_.rho_u ||
+            opts.rho_global != opts_.rho_global || opts.rho_aux != opts_.rho_aux ||
             opts.preconditioning != opts_.preconditioning || opts.precond_x != opts_.precond_x ||
             opts.precond_u != opts_.precond_u || opts.scaling != opts_.scaling;
         opts_ = opts;
@@ -428,7 +460,14 @@ private:
 
     void apply_cost_from_options() {
         const std::vector<float> rx = opts_.rho_x.empty() ? std::vector<float>(NX, opts_.rho) : opts_.rho_x;
-        const std::vector<float> ru = opts_.rho_u.empty() ? std::vector<float>(NU, opts_.rho) : opts_.rho_u;
+        std::vector<float> ru(NU, opts_.rho);
+        for (int i = 0; i < (int)opts_.rho_u.size() && i < NU; ++i) ru[i] = opts_.rho_u[i];
+        if constexpr (N_GLOBAL > 0) {
+            for (int g = 0; g < (int)opts_.rho_global.size() && g < N_GLOBAL; ++g) ru[NU_CTRL + g] = opts_.rho_global[g];
+        }
+        if constexpr (N_AUX > 0) {
+            for (int a = 0; a < (int)opts_.rho_aux.size() && a < N_AUX; ++a) ru[NU_DYN + a] = opts_.rho_aux[a];
+        }
         upload_cost(options_scaling(), rx, ru);
     }
 
@@ -543,6 +582,9 @@ private:
             CUDA_MPC_CHECK(cudaMemsetAsync(cur_W(), 0, (size_t)K_ * 2 * Constraint::COPIES * N_ * NX_BAR * sizeof(float), stream_));
             CUDA_MPC_CHECK(cudaMemsetAsync(cur_S(), 0, (size_t)K_ * std::max(2 * N_ * Constraint::PAIRS, 1) * sizeof(float), stream_));
         }
+        if constexpr (N_GLOBAL > 0) {
+            CUDA_MPC_CHECK(cudaMemsetAsync(d_Psi_[cur_bank_], 0, (size_t)K_ * N_ * N_GLOBAL * sizeof(float), stream_));
+        }
     }
 
     // Zero one branch's ADMM state in the active bank (asynchronously)
@@ -554,6 +596,10 @@ private:
             CUDA_MPC_CHECK(cudaMemsetAsync(cur_W() + b * n_W, 0, n_W * sizeof(float), stream_));
             if (n_S > 0) CUDA_MPC_CHECK(cudaMemsetAsync(cur_S() + b * n_S, 0, n_S * sizeof(float), stream_));
         }
+        if constexpr (N_GLOBAL > 0) {
+            const size_t n_Psi = (size_t)N_ * N_GLOBAL;
+            CUDA_MPC_CHECK(cudaMemsetAsync(d_Psi_[cur_bank_] + (size_t)b * n_Psi, 0, n_Psi * sizeof(float), stream_));
+        }
     }
 
     // Back to the cold state of a new solver (asynchronously): zero ADMM state and plan on bank 0,
@@ -562,6 +608,7 @@ private:
         cur_bank_ = 0;
         clear_admm_state();
         CUDA_MPC_CHECK(cudaMemsetAsync(d_Output_, 0, (size_t)K_ * Traits::OUT_TOTAL * sizeof(float), stream_));
+        if (h_Output_) std::memset(h_Output_, 0, (size_t)K_ * Traits::OUT_TOTAL * sizeof(float));
         if (d_Output_best_) CUDA_MPC_CHECK(cudaMemsetAsync(d_Output_best_, 0, Traits::OUT_TOTAL * sizeof(float), stream_));
         if (d_best_branch_) CUDA_MPC_CHECK(cudaMemsetAsync(d_best_branch_, 0, sizeof(int), stream_));
         if (h_best_branch_) *h_best_branch_ = 0;
@@ -631,7 +678,7 @@ public:
             if (!lti_hi_per_stage_ && N_ > 2) {
                 // Grow the LTI Hessian buffer from the shared stage/terminal pair to one factor per stage
                 float* grown = nullptr;
-                CUDA_MPC_CHECK(cudaMalloc(&grown, (size_t)K_ * N_ * Traits::SZ_HI * sizeof(float)));
+                CUDA_MPC_CHECK(cudaMalloc(&grown, (size_t)K_ * N_ * SZ_HI_EFF * sizeof(float)));
                 destroy_graph();
                 cudaFree(d_Hi_);
                 d_Hi_ = grown;
@@ -917,6 +964,9 @@ public:
         cold_state();
         CUDA_MPC_CHECK(cudaMemsetAsync(d_exch_X_,          0xFF, (size_t)K_ * exch_sz_,     stream_));
         CUDA_MPC_CHECK(cudaMemsetAsync(d_exch_ZVL_,        0xFF, (size_t)K_ * 3 * exch_sz_, stream_));
+        if constexpr (N_GLOBAL > 0) {
+            CUDA_MPC_CHECK(cudaMemsetAsync(d_glob_share_, 0, (size_t)K_ * share_sz_, stream_));
+        }
         CUDA_MPC_CHECK(cudaMemsetAsync(d_block_residuals_, 0xFF, (size_t)K_ * res_bytes_,   stream_));
         CUDA_MPC_CHECK(cudaMemsetAsync(d_converged_,       0,    (size_t)K_ * sizeof(int),  stream_));
         CUDA_MPC_CHECK(cudaMemsetAsync(d_sqp_done_,        0,    (size_t)(K_ + detail::SqpGrace::SIZE) * sizeof(int), stream_));
@@ -1121,6 +1171,11 @@ private:
             u[i] = out[i] * E_inv_vec_[NX + i];
             finite = finite && is_finite(u[i]);
         }
+        if constexpr (N_GLOBAL > 0) {
+            for (int g = 0; g < N_GLOBAL; ++g) {
+                finite = finite && is_finite(out[NU_CTRL + g]);
+            }
+        }
         if (!finite) {
             st.status = SolveStatus::NonFinite;
             for (int i = 0; i < NU_CTRL; ++i) u[i] = (i < n_u) ? u_prev[i] : 0.0f;
@@ -1177,9 +1232,37 @@ public:
         return h_X_traj_;
     }
 
-    // The same as a view: plan(k, i), plan.state(k), plan.input(k), rows(), cols(), to_vector()
-    TrajectoryView trajectory() { return TrajectoryView{predicted_trajectory(), N_ + 1, NX_BAR, NX}; }
-    TrajectoryView branch_trajectory_view(int branch) { return TrajectoryView{branch_trajectory(branch), N_ + 1, NX_BAR, NX}; }
+    // The same as a view: plan(k, i), plan.state(k), plan.input(k), plan.global(), plan.aux(k), rows(), cols(), to_vector()
+    TrajectoryView trajectory() { return TrajectoryView{predicted_trajectory(), N_ + 1, NX_BAR, NX, NU_CTRL, N_GLOBAL, N_AUX}; }
+    TrajectoryView branch_trajectory_view(int branch) { return TrajectoryView{branch_trajectory(branch), N_ + 1, NX_BAR, NX, NU_CTRL, N_GLOBAL, N_AUX}; }
+
+    // The global variables of the last solution (of the winning branch), from the solve output already on the host
+    std::vector<float> predicted_global() const {
+        std::vector<float> res(N_GLOBAL, 0.0f);
+        if constexpr (N_GLOBAL > 0) {
+            for (int g = 0; g < N_GLOBAL; ++g) {
+                res[g] = h_Output_[NU_CTRL + g] * E_inv_vec_[GLOBAL_OFFSET + g];
+            }
+        }
+        return res;
+    }
+
+    // Optimal horizon-wide global decision variables of branch b (length N_GLOBAL, unscaled).
+    std::vector<float> branch_global(int branch) {
+        check_branch_index(branch, "branch_global");
+        if constexpr (!MULTI) {
+            return predicted_global();
+        } else {
+            if (!graphs_for_batch_ && branch == stats_.best_branch) return predicted_global();
+            std::vector<float> res(N_GLOBAL, 0.0f);
+            if constexpr (N_GLOBAL > 0) {
+                const float* tr = branch_trajectory(branch);
+                const float* row1 = tr + (size_t)NX_BAR;
+                for (int g = 0; g < N_GLOBAL; ++g) res[g] = row1[GLOBAL_OFFSET + g];
+            }
+            return res;
+        }
+    }
 
     const std::vector<BranchMetrics>& branch_metrics() const { return branch_metrics_host_; }
 
@@ -1317,7 +1400,8 @@ private:
         constexpr int PAIRS  = Constraint::PAIRS;
         const size_t n_total = (size_t)(N_ + 1) * NX_BAR
                              + (size_t)5 * N_ * NX_BAR
-                             + (COPIES > 0 ? ((size_t)2 * COPIES * N_ * NX_BAR + (size_t)2 * N_ * PAIRS) : 0);
+                             + (COPIES > 0 ? ((size_t)2 * COPIES * N_ * NX_BAR + (size_t)2 * N_ * PAIRS) : 0)
+                             + (N_GLOBAL > 0 ? (size_t)N_ * N_GLOBAL : 0);
         return (int)((n_total + 255) / 256);
     }
 
@@ -1326,14 +1410,15 @@ private:
     void launch_prep_branches(int src_b, int dst_b, detail::AdmmPrepMode admm_mode) {
         const bool batch = graphs_for_batch_;
         const int  grace = (batch || opts_.warm_start == WarmStart::Off) ? -1 : branch_sel_.sqp_grace;
-        prep_branches_kernel<NX, NU_FIXED, NX_BAR, Constraint::COPIES, Constraint::PAIRS><<<dim3(prep_blocks(), K_), 256, 0, stream_>>>(
+        prep_branches_kernel<NX, NU_FIXED, NX_BAR, Constraint::COPIES, Constraint::PAIRS, N_GLOBAL><<<dim3(prep_blocks(), K_), 256, 0, stream_>>>(
             N_, d_branch_starts_, d_best_branch_, d_branch_metrics_, grace, admm_mode,
             d_x0u0_, batch ? NX + NU : 0,
             d_X_traj_[src_b], d_X_traj_[dst_b],
             d_admm_bank_[src_b], d_admm_bank_[dst_b],
             d_W_[src_b], d_W_[dst_b],
             d_S_[src_b], d_S_[dst_b],
-            d_branch_seed_traj_, d_sqp_done_
+            d_branch_seed_traj_, d_sqp_done_,
+            d_Psi_[src_b], d_Psi_[dst_b]
         );
         CUDA_MPC_CHECK(cudaGetLastError());
     }
@@ -1368,22 +1453,24 @@ private:
         constexpr int COPIES = Constraint::COPIES;
         constexpr int PAIRS  = Constraint::PAIRS;
         const int blocks = prep_blocks();
-        constexpr int NU_FIXED = (Traits::N_DUAL > 0 && !Traits::IS_LTI) ? NU_CTRL : NU;
-        if (Traits::IS_LTI && Traits::N_DUAL > 0 && opts_.carry_passive_inputs) {
-            prep_step_kernel<NX, NU_CTRL, NX_BAR, COPIES, PAIRS><<<blocks, 256, 0, stream_>>>(
+        constexpr int NU_FIXED = (N_GLOBAL > 0 || N_AUX > 0 || (Traits::N_DUAL > 0 && !Traits::IS_LTI)) ? NU_CTRL : NU;
+        if (Traits::IS_LTI && Traits::N_DUAL > 0 && NU_FIXED != NU_CTRL && opts_.carry_passive_inputs) {
+            prep_step_kernel<NX, NU_CTRL, NX_BAR, COPIES, PAIRS, N_GLOBAL><<<blocks, 256, 0, stream_>>>(
                 N_, traj_mode, admm_mode, d_x0u0_,
                 d_X_traj_[src_b], d_X_traj_[dst_b],
                 d_admm_bank_[src_b], d_admm_bank_[dst_b],
                 d_W_[src_b], d_W_[dst_b],
-                d_S_[src_b], d_S_[dst_b]
+                d_S_[src_b], d_S_[dst_b],
+                d_Psi_[src_b], d_Psi_[dst_b]
             );
         } else {
-            prep_step_kernel<NX, NU_FIXED, NX_BAR, COPIES, PAIRS><<<blocks, 256, 0, stream_>>>(
+            prep_step_kernel<NX, NU_FIXED, NX_BAR, COPIES, PAIRS, N_GLOBAL><<<blocks, 256, 0, stream_>>>(
                 N_, traj_mode, admm_mode, d_x0u0_,
                 d_X_traj_[src_b], d_X_traj_[dst_b],
                 d_admm_bank_[src_b], d_admm_bank_[dst_b],
                 d_W_[src_b], d_W_[dst_b],
-                d_S_[src_b], d_S_[dst_b]
+                d_S_[src_b], d_S_[dst_b],
+                d_Psi_[src_b], d_Psi_[dst_b]
             );
         }
         CUDA_MPC_CHECK(cudaGetLastError());
@@ -1416,7 +1503,7 @@ private:
                 const int block_threads = cand * NX_BAR;
                 if (block_threads > max_tpb || block_threads <= 0) continue;
 
-                const size_t smem = admm_shared_mem_bytes<Model, Constraint>(cand, cache, per_node);
+                const size_t smem = admm_shared_mem_bytes<Model, Constraint, QNL_WIDTH>(cand, cache, per_node);
                 if (smem > (size_t)max_dyn_smem) continue;
 
                 int max_active_per_sm = 0;
@@ -1524,7 +1611,7 @@ private:
         // Load-balance stages evenly across the required blocks: B = ceil(N / M_max), M = ceil(N / B)
         out_blocks = (N_ + nl - 1) / nl;
         out_nl     = (N_ + out_blocks - 1) / out_blocks;
-        out_smem   = admm_shared_mem_bytes<Model, Constraint>(out_nl, out_cache, per_node);
+        out_smem   = admm_shared_mem_bytes<Model, Constraint, QNL_WIDTH>(out_nl, out_cache, per_node);
     }
 
     // Capture a single graph into (out_graph, out_exec) and bind newly recorded ParamNodes to out_exec
@@ -1583,7 +1670,7 @@ private:
             ? detail::AdmmPrepMode::Shift : detail::AdmmPrepMode::Zero;
         const bool   batch      = graphs_for_batch_;
         const size_t x0u0_bytes = (size_t)(batch ? K_ : 1) * (NX + NU) * sizeof(float);
-        constexpr int NU_FIXED  = (Traits::N_DUAL > 0 && !Traits::IS_LTI) ? NU_CTRL : NU;
+        constexpr int NU_FIXED  = (N_GLOBAL > 0 || N_AUX > 0 || (Traits::N_DUAL > 0 && !Traits::IS_LTI)) ? NU_CTRL : NU;
 
         try {
             for (int src_b = 0; src_b < 2; ++src_b) {
@@ -1591,7 +1678,7 @@ private:
                 capture_and_instantiate(full_graph_[src_b], full_instance_[src_b], [&]() {
                     CUDA_MPC_CHECK(cudaMemcpyAsync(d_x0u0_, h_x0u0_, x0u0_bytes, cudaMemcpyHostToDevice, stream_));
                     if constexpr (!MULTI) launch_prep_step(src_b, dst_b, traj_mode, admm_mode);
-                    else if (Traits::IS_LTI && Traits::N_DUAL > 0 && opts_.carry_passive_inputs)
+                    else if (Traits::IS_LTI && Traits::N_DUAL > 0 && NU_FIXED != NU_CTRL && opts_.carry_passive_inputs)
                         launch_prep_branches<NU_CTRL>(src_b, dst_b, admm_mode);
                     else launch_prep_branches<NU_FIXED>(src_b, dst_b, admm_mode);
 
@@ -1678,6 +1765,7 @@ private:
         float* d_Lam   = d_admm_bank_[bank] + 4 * n_st;
         float* d_W     = d_W_[bank];
         float* d_S     = d_S_[bank];
+        float* d_Psi   = d_Psi_[bank];
 
         const bool use_sqp_exit = (opts_.sqp_tol > 0.0f);
         const float* ref_ptr    = (MULTI && branch_ref_active_ && d_branch_ref_) ? d_branch_ref_ : d_Ref_;
@@ -1781,7 +1869,9 @@ private:
                 (void*)&sqp_t,
                 (void*)&sqp_done,
                 (void*)&ref_stride,
-                (void*)&d_q_nl_
+                (void*)&d_q_nl_,
+                (void*)&d_Psi,
+                (void*)&d_glob_share_
             };
 
             CUDA_MPC_CHECK(cudaLaunchCooperativeKernel(
@@ -1960,10 +2050,12 @@ private:
     float *d_A_ = nullptr, *d_B_ = nullptr, *d_Et_ = nullptr;
     float *d_Hi_ = nullptr, *d_ATr_ = nullptr, *d_JB_ = nullptr, *d_q_nl_ = nullptr;
     unsigned *d_exch_X_ = nullptr, *d_exch_ZVL_ = nullptr;
+    float *d_Psi_[2] = {nullptr, nullptr};
+    unsigned long long *d_glob_share_ = nullptr;
     float *d_block_residuals_ = nullptr;
     int   *d_converged_ = nullptr;
     int   *d_sqp_done_  = nullptr;
-    size_t exch_sz_ = 0, res_bytes_ = 0;
+    size_t exch_sz_ = 0, share_sz_ = 0, res_bytes_ = 0;
 
     float *d_W_[2] = {nullptr, nullptr}, *d_S_[2] = {nullptr, nullptr}, *d_cons_ = nullptr;
 
@@ -2107,41 +2199,64 @@ bool box_bounds(const typename C::Params& p, float* lo, float* hi, int W) {
     else { (void)p; return false; }
 }
 
-template <typename Derived, int NX, int NU>
+template <typename Derived, int NX, int NU, int NU_CTRL = NU, int N_GLOBAL = 0, int N_AUX = 0>
 class SolverFrontend {
 public:
     void set_cost(const Cost& c) {
-        check(c.Q, NX, "Cost::Q", "NX"); check(c.R, NU, "Cost::R", "NU");
-        check(c.Q_terminal, NX, "Cost::Q_terminal", "NX"); check(c.Wdu, NU, "Cost::Wdu", "NU");
+        check(c.Q, NX, "Cost::Q", "NX");
+        check_u(c.R, "Cost::R");
+        check(c.Q_terminal, NX, "Cost::Q_terminal", "NX");
+        check_u(c.Wdu, "Cost::Wdu");
+        check(c.Q_global, N_GLOBAL, "Cost::Q_global", "N_GLOBAL");
+        check(c.Q_aux, N_AUX, "Cost::Q_aux", "N_AUX");
         cost_ = c; has_cost_ = true; manual_ = false;
         apply();
     }
 
-    // Constant reference: x_ref (NX values) and u_ref (NU values, default 0). An x_ref of NX + NU
-    // values (with no u_ref) is a whole stage vector, as for set_constant_reference.
-    void set_reference(const std::vector<float>& x_ref, const std::vector<float>& u_ref = {}) {
-        if (u_ref.empty() && x_ref.size() > (size_t)NX) { self().set_constant_reference(x_ref); return; }
-        check(x_ref, NX, "set_reference: x_ref", "NX"); check(u_ref, NU, "set_reference: u_ref", "NU");
-        self().set_constant_reference(stage(x_ref, u_ref, 0.0f, 0.0f));
+    // Constant reference: x_ref (NX values), u_ref (NU_CTRL or NU values, default 0), plus optional
+    // global_ref (N_GLOBAL) and aux_ref (N_AUX). An x_ref of NX + NU values (with no other args) is
+    // a whole stage vector, as for set_constant_reference.
+    void set_reference(const std::vector<float>& x_ref, const std::vector<float>& u_ref = {},
+                       const std::vector<float>& global_ref = {}, const std::vector<float>& aux_ref = {}) {
+        if (u_ref.empty() && global_ref.empty() && aux_ref.empty() && x_ref.size() > (size_t)NX) {
+            self().set_constant_reference(x_ref);
+            return;
+        }
+        check(x_ref, NX, "set_reference: x_ref", "NX");
+        check_u(u_ref, "set_reference: u_ref");
+        check(global_ref, N_GLOBAL, "set_reference: global_ref", "N_GLOBAL");
+        check(aux_ref, N_AUX, "set_reference: aux_ref", "N_AUX");
+        std::vector<float> z = stage(x_ref, u_ref, 0.0f, 0.0f);
+        for (int g = 0; g < (int)global_ref.size(); ++g) z[NX + NU_CTRL + g] = global_ref[g];
+        for (int a = 0; a < (int)aux_ref.size(); ++a)    z[NX + NU_CTRL + N_GLOBAL + a] = aux_ref[a];
+        self().set_constant_reference(z);
     }
 
-    // Per-node reference: x_ref of (N+1) * NX values and u_ref of (N+1) * NU (default 0), row k =
-    // horizon node k (whose input is u_{k-1}). (N+1) * (NX + NU) values with no u_ref: stage vectors.
+    // Per-node reference: x_ref of (N+1) * NX values and u_ref of (N+1) * NU (or (N+1) * NU_CTRL,
+    // default 0), row k = horizon node k (whose input is u_{k-1}). (N+1) * (NX + NU) values with no
+    // u_ref: stage vectors.
     void set_reference_trajectory(const std::vector<float>& x_ref, const std::vector<float>& u_ref = {}) {
         if (!state_rows(x_ref, u_ref)) { self().front_ref_traj(x_ref); return; }
         self().front_ref_traj(rows(x_ref, u_ref, 0.0f, 0.0f, "set_reference_trajectory"));
     }
 
-    // Per-node weights: Q of (N+1) * NX values and R of (N+1) * NU (default: set_cost's R at every
-    // node); row 0 is ignored, row N is terminal. Stage-vector rows of (N+1) * (NX + NU) with no R.
+    // Per-node weights: Q of (N+1) * NX values and R of (N+1) * NU (or (N+1) * NU_CTRL; default:
+    // set_cost's R/Q_global/Q_aux at every node); row 0 is ignored, row N is terminal. Stage-vector
+    // rows of (N+1) * (NX + NU) with no R.
     void set_stage_cost(const std::vector<float>& Q, const std::vector<float>& R = {}) {
         if (!state_rows(Q, R)) { self().front_stage_cost(Q); return; }
         std::vector<float> Rn = R;
         if (Rn.empty()) {
             const size_t n = (size_t)self().horizon() + 1;
+            const float inv_N = 1.0f / (float)self().horizon();
             Rn.assign(n * NU, 0.0f);
-            if (has_cost_) for (size_t k = 0; k < n; ++k)
+            if (has_cost_) for (size_t k = 0; k < n; ++k) {
                 for (int i = 0; i < NU && i < (int)cost_.R.size(); ++i) Rn[k * NU + i] = cost_.R[i];
+                for (int g = 0; g < N_GLOBAL && g < (int)cost_.Q_global.size(); ++g)
+                    Rn[k * NU + NU_CTRL + g] = cost_.Q_global[g] * inv_N;
+                for (int a = 0; a < N_AUX && a < (int)cost_.Q_aux.size(); ++a)
+                    Rn[k * NU + NU_CTRL + N_GLOBAL + a] = cost_.Q_aux[a];
+            }
         }
         self().front_stage_cost(rows(Q, Rn, 0.0f, 0.0f, "set_stage_cost"));
     }
@@ -2209,6 +2324,15 @@ private:
                                         " values, expected " + dim + " = " + std::to_string(n));
     }
 
+    static void check_u(const std::vector<float>& v, const char* what) {
+        const int sz = (int)v.size();
+        if (!v.empty() && sz != NU && sz != NU_CTRL)
+            throw std::invalid_argument(std::string("[cuda_mpc] ") + what + " has " + std::to_string(sz) +
+                                        " values, expected " +
+                                        (NU_CTRL == NU ? ("NU = " + std::to_string(NU))
+                                                       : ("NU_CTRL = " + std::to_string(NU_CTRL) + " or NU = " + std::to_string(NU))));
+    }
+
     static std::vector<float> stage(const std::vector<float>& x, const std::vector<float>& u, float fx, float fu) {
         std::vector<float> z(W);
         for (int i = 0; i < NX; ++i) z[i] = i < (int)x.size() ? x[i] : fx;
@@ -2216,7 +2340,7 @@ private:
         return z;
     }
 
-    // True for the state/input form: x of (N+1) * NX values (an input array, if any, of (N+1) * NU)
+    // True for the state/input form: x of (N+1) * NX values (an input array, if any, of (N+1) * NU or (N+1) * NU_CTRL)
     bool state_rows(const std::vector<float>& x, const std::vector<float>& u) {
         const size_t n = (size_t)self().horizon() + 1;
         return x.size() == n * NX || !u.empty();
@@ -2224,14 +2348,15 @@ private:
 
     std::vector<float> rows(const std::vector<float>& x, const std::vector<float>& u, float fx, float fu, const char* who) {
         const size_t n = (size_t)self().horizon() + 1;
-        if (x.size() != n * NX || (!u.empty() && u.size() != n * NU))
+        const int u_cols = u.empty() ? 0 : (u.size() == n * NU ? NU : (u.size() == n * NU_CTRL ? NU_CTRL : -1));
+        if (x.size() != n * NX || u_cols < 0)
             throw std::invalid_argument(std::string("[cuda_mpc] ") + who + ": expected (N+1) * NX = " + std::to_string(n * NX) +
                                         " state values and (N+1) * NU = " + std::to_string(n * NU) + " input values, got " +
                                         std::to_string(x.size()) + " and " + std::to_string(u.size()));
-        std::vector<float> z(n * W);
+        std::vector<float> z(n * W, fu);
         for (size_t k = 0; k < n; ++k) {
             for (int i = 0; i < NX; ++i) z[k * W + i] = x[k * NX + i];
-            for (int i = 0; i < NU; ++i) z[k * W + NX + i] = u.empty() ? fu : u[k * NU + i];
+            for (int i = 0; i < u_cols; ++i) z[k * W + NX + i] = u[k * u_cols + i];
         }
         (void)fx;
         return z;
@@ -2244,6 +2369,19 @@ private:
         std::vector<float> Q(W, 0.0f), QT(W, 0.0f), lo(W, -1e7f), hi(W, 1e7f), wdu(NU, 0.0f);
         put(Q, 0, cost_.Q);  put(Q, NX, cost_.R);
         put(QT, 0, cost_.Q_terminal.empty() ? cost_.Q : cost_.Q_terminal); put(QT, NX, cost_.R);
+        if constexpr (N_GLOBAL > 0) {
+            const float inv_N = 1.0f / (float)self().horizon();
+            for (int g = 0; g < (int)cost_.Q_global.size() && g < N_GLOBAL; ++g) {
+                Q[NX + NU_CTRL + g]  = cost_.Q_global[g] * inv_N;
+                QT[NX + NU_CTRL + g] = cost_.Q_global[g] * inv_N;
+            }
+        }
+        if constexpr (N_AUX > 0) {
+            for (int a = 0; a < (int)cost_.Q_aux.size() && a < N_AUX; ++a) {
+                Q[NX + NU_CTRL + N_GLOBAL + a]  = cost_.Q_aux[a];
+                QT[NX + NU_CTRL + N_GLOBAL + a] = cost_.Q_aux[a];
+            }
+        }
         lo.assign(box_lo_.begin(), box_lo_.end()); hi.assign(box_hi_.begin(), box_hi_.end());
         put(wdu, 0, cost_.Wdu);
         self().set_stage_vector_cost(Q, QT, lo, hi, wdu);
@@ -2273,10 +2411,14 @@ template <typename Model, typename Constraint = BoxConstraint<Model>, bool MULTI
           bool LIFT = (detail::aux_of<Constraint>::value > 0)>
 class MPCSolver : public MPCSolverCore<Model, detail::device_t<Constraint>, MULTI, CostPolicy>,
                   public detail::SolverFrontend<MPCSolver<Model, Constraint, MULTI, CostPolicy, LIFT>,
-                                                ModelTraits<Model>::NX, ModelTraits<Model>::NU> {
+                                                ModelTraits<Model>::NX, ModelTraits<Model>::NU,
+                                                ModelTraits<Model>::NU_CTRL, ModelTraits<Model>::N_GLOBAL,
+                                                ModelTraits<Model>::N_AUX> {
     using Core  = MPCSolverCore<Model, detail::device_t<Constraint>, MULTI, CostPolicy>;
     using Dev   = detail::device_form<Constraint>;
-    using Front = detail::SolverFrontend<MPCSolver, ModelTraits<Model>::NX, ModelTraits<Model>::NU>;
+    using Front = detail::SolverFrontend<MPCSolver, ModelTraits<Model>::NX, ModelTraits<Model>::NU,
+                                         ModelTraits<Model>::NU_CTRL, ModelTraits<Model>::N_GLOBAL,
+                                         ModelTraits<Model>::N_AUX>;
     friend Front;
 
 public:
@@ -2347,8 +2489,12 @@ private:
 template <typename Model, typename Constraint, bool MULTI, typename CostPolicy>
 class MPCSolver<Model, Constraint, MULTI, CostPolicy, true>
     : public detail::SolverFrontend<MPCSolver<Model, Constraint, MULTI, CostPolicy, true>,
-                                    ModelTraits<Model>::NX, ModelTraits<Model>::NU> {
-    using Front = detail::SolverFrontend<MPCSolver, ModelTraits<Model>::NX, ModelTraits<Model>::NU>;
+                                    ModelTraits<Model>::NX, ModelTraits<Model>::NU,
+                                    ModelTraits<Model>::NU_CTRL, ModelTraits<Model>::N_GLOBAL,
+                                    ModelTraits<Model>::N_AUX> {
+    using Front = detail::SolverFrontend<MPCSolver, ModelTraits<Model>::NX, ModelTraits<Model>::NU,
+                                         ModelTraits<Model>::NU_CTRL, ModelTraits<Model>::N_GLOBAL,
+                                         ModelTraits<Model>::N_AUX>;
     friend Front;
 
 public:
@@ -2357,10 +2503,15 @@ public:
     using ConstraintParams = typename Constraint::Params;
     using CostParams       = typename CostPolicy::Params;
 
-    static constexpr int NX      = Traits::NX;
-    static constexpr int NU      = Traits::NU;
-    static constexpr int NU_CTRL = Traits::NU_CTRL;
-    static constexpr int NX_BAR  = Traits::NX_BAR;
+    static constexpr int NX            = Traits::NX;
+    static constexpr int NU            = Traits::NU;
+    static constexpr int NU_CTRL       = Traits::NU_CTRL;
+    static constexpr int N_GLOBAL      = Traits::N_GLOBAL;
+    static constexpr int N_AUX         = Traits::N_AUX;
+    static constexpr int NU_DYN        = Traits::NU_DYN;
+    static constexpr int GLOBAL_OFFSET = Traits::GLOBAL_OFFSET;
+    static constexpr int AUX_OFFSET    = Traits::AUX_OFFSET;
+    static constexpr int NX_BAR        = Traits::NX_BAR;
 
     static constexpr int NUM_HIDDEN = detail::aux_of<Constraint>::value;
     using LiftedModel      = WithPassiveInputs<Model, NUM_HIDDEN>;
@@ -2401,7 +2552,7 @@ public:
 
     // Options with the model's sizes; see lift_options for the hidden entries
     void set_options(const SolverOptions& opts) {
-        detail::check_option_sizes(opts, NX, NU);
+        detail::check_option_sizes(opts, NX, NU, NU_CTRL, N_GLOBAL, N_AUX);
         opts_ = opts;
         core_.set_options(lift_options(opts_));
     }
@@ -2550,10 +2701,13 @@ public:
     const float* predicted_trajectory_full() { return core_.predicted_trajectory(); }
     const float* branch_trajectory_full(int branch) { return core_.branch_trajectory(branch); }
     const float* all_branch_trajectories_full() { return core_.all_branch_trajectories(); }
-    // Views of the two: plan(k, i), plan.state(k), plan.input(k), rows(), cols(), to_vector()
-    TrajectoryView trajectory() { return TrajectoryView{predicted_trajectory(), core_.horizon() + 1, NX_BAR, NX}; }
+    // Views of the two: plan(k, i), plan.state(k), plan.input(k), plan.global(), plan.aux(k), rows(), cols(), to_vector()
+    TrajectoryView trajectory() { return TrajectoryView{predicted_trajectory(), core_.horizon() + 1, NX_BAR, NX, NU_CTRL, N_GLOBAL, N_AUX}; }
     TrajectoryView trajectory_full() { return core_.trajectory(); }
-    TrajectoryView branch_trajectory_view(int branch) { return TrajectoryView{branch_trajectory(branch), core_.horizon() + 1, NX_BAR, NX}; }
+    TrajectoryView branch_trajectory_view(int branch) { return TrajectoryView{branch_trajectory(branch), core_.horizon() + 1, NX_BAR, NX, NU_CTRL, N_GLOBAL, N_AUX}; }
+
+    std::vector<float> predicted_global() const { return core_.predicted_global(); }
+    std::vector<float> branch_global(int branch) { return core_.branch_global(branch); }
 
     int horizon() const { return core_.horizon(); }
 
@@ -2590,11 +2744,16 @@ private:
     // preconditioning point 0
     SolverOptions lift_options(SolverOptions o) const {
         if (Traits::IS_LTI) o.carry_passive_inputs = true;
-        if (!o.rho_u.empty() || slack_rho_ > 0.0f) {
+        if (!o.rho_u.empty() || !o.rho_global.empty() || !o.rho_aux.empty() || slack_rho_ > 0.0f) {
             const float base = o.rho_u.empty() ? o.rho : o.rho_u[0];
-            std::vector<float> ru = o.rho_u.empty() ? std::vector<float>(NU, o.rho) : o.rho_u;
-            ru.resize(FULL_NU, slack_rho_ > 0.0f ? slack_rho_ : base);
-            o.rho_u = ru;
+            std::vector<float> ru(FULL_NU, o.rho);
+            for (int i = 0; i < (int)o.rho_u.size() && i < NU; ++i) ru[i] = o.rho_u[i];
+            for (int g = 0; g < (int)o.rho_global.size() && g < N_GLOBAL; ++g) ru[NU_CTRL + g] = o.rho_global[g];
+            for (int a = 0; a < (int)o.rho_aux.size() && a < N_AUX; ++a) ru[NU_DYN + a] = o.rho_aux[a];
+            for (int k = 0; k < NUM_HIDDEN; ++k) ru[NU + k] = (slack_rho_ > 0.0f) ? slack_rho_ : base;
+            o.rho_u = std::move(ru);
+            o.rho_global.clear();
+            o.rho_aux.clear();
         }
         if (!o.scaling.empty()) o.scaling.resize(FULL_NX_BAR, 1.0f);
         if (!o.precond_u.empty()) o.precond_u.resize(FULL_NU, 0.0f);

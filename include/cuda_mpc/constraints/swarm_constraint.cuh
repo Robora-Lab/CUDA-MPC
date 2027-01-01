@@ -44,19 +44,21 @@ struct MultiAgentCollisionConstraint {
     static constexpr int N_PAIRS  = N_AGENTS * (N_AGENTS - 1) / 2;
     static constexpr int NX       = 4 * N_AGENTS;
     static constexpr int NU_CTRL  = 2 * N_AGENTS;
-    static constexpr int SW_DUAL0 = (DUAL0 >= 0) ? DUAL0 : NX + NU_CTRL;
+    static constexpr int NX_USER  = NX + NU_CTRL + Traits::N_GLOBAL + Traits::N_AUX;
+    static constexpr int SW_DUAL0 = (DUAL0 >= 0) ? DUAL0 : NX_USER;
     static constexpr int SW_END   = SW_DUAL0 + 3 * N_PAIRS; // one past the last pair dual
     static constexpr int NX_BAR   = Traits::NX_BAR;
     static constexpr int NU       = Traits::NU;
 
     static_assert(Traits::NX == NX, "MultiAgentCollisionConstraint requires NX == 4 * N_AGENTS");
-    static_assert(DUAL0 >= 0 ? (SW_DUAL0 >= NX + NU_CTRL && SW_END <= NX_BAR)
-                             : (Traits::NU == NU_CTRL || Traits::NU == NU_CTRL + 3 * N_PAIRS),
-                  "MultiAgentCollisionConstraint requires NU == 2*N_AGENTS (the solver adds the pair duals) "
-                  "or NU == 2*N_AGENTS + 3*N_PAIRS");
+    static_assert(Traits::NU_CTRL == NU_CTRL, "MultiAgentCollisionConstraint requires NU_CTRL == 2 * N_AGENTS");
+    static_assert(DUAL0 >= 0 ? (SW_DUAL0 >= NX_USER && SW_END <= NX_BAR)
+                             : (Traits::N_PASSIVE_MANUAL == 0 || Traits::N_PASSIVE_MANUAL == 3 * N_PAIRS),
+                  "MultiAgentCollisionConstraint requires no manual passive inputs (the solver adds the pair duals) "
+                  "or exactly 3 * N_PAIRS of them");
 
     // Pair duals placed by the solver when the model has none
-    static constexpr int AUX = (DUAL0 < 0 && Traits::NU == NU_CTRL) ? 3 * N_PAIRS : 0;
+    static constexpr int AUX = (DUAL0 < 0 && Traits::N_PASSIVE_MANUAL == 0) ? 3 * N_PAIRS : 0;
     template <typename LM, int OFF, int>
     using Rebind = MultiAgentCollisionConstraint<LM, N_AGENTS, HILDRETH_SWEEPS, (AUX > 0) ? OFF : SW_DUAL0>;
     __host__ static void aux_bounds(int k, float* lo, float* hi) {

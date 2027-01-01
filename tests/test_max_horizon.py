@@ -37,6 +37,8 @@ LIMITS = {
     "parallel_parking": (1, 34, 28),
     "pendulum": (1, 384, 384),
     "quad_flip_circle": (1, 60, 50),
+    "quad_moving_intercept": (1, 73, 32),
+    "quad_safety_bubble": (1, 135, 70),
     "reverse_parking_rotated": (1, 46, 43),
     "rocket_landing": (1, 113, 92),
     "u_parking_homotopy": (4, 8, 6),

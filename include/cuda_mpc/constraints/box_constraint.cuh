@@ -19,7 +19,10 @@ namespace cuda_mpc {
 // ============================================
 // Simple elementwise bounds XMin[i] <= z[i] <= XMax[i], from its BoxParams.
 // With COPIES = 0, the ADMM kernel compiles away all consensus buffers and logic.
-template <typename Model, typename P = BoxParams<ModelTraits<Model>::NX, ModelTraits<Model>::NU>>
+template <typename Model,
+          typename P = BoxParams<ModelTraits<Model>::NX, ModelTraits<Model>::NU,
+                                 ModelTraits<Model>::NU_CTRL, ModelTraits<Model>::N_GLOBAL,
+                                 ModelTraits<Model>::N_AUX>>
 struct BoxConstraint {
     using Traits = ModelTraits<Model>;
     using Params = P; // the bounds (host only)
@@ -74,7 +77,10 @@ struct BoxConstraint {
 // Elementwise box bounds: XMin[i] <= z[i] <= XMax[i]
 // The bounds are its BoxParams (host only). Next to a constraint that enforces the box itself
 // (OBCA, swarm) it is merged into that one's box, not projected a second time.
-template <typename Model, typename P = BoxParams<ModelTraits<Model>::NX, ModelTraits<Model>::NU>>
+template <typename Model,
+          typename P = BoxParams<ModelTraits<Model>::NX, ModelTraits<Model>::NU,
+                                 ModelTraits<Model>::NU_CTRL, ModelTraits<Model>::N_GLOBAL,
+                                 ModelTraits<Model>::N_AUX>>
 struct BoxSet {
     using Traits = ModelTraits<Model>;
     using Params = P;

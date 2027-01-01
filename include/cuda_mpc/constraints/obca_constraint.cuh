@@ -54,21 +54,22 @@ struct OBCAConstraint {
     using Traits = ModelTraits<Model>;
     static constexpr int NX      = Traits::NX;
     static constexpr int NU_CTRL = Traits::NU_CTRL;
+    static constexpr int NX_USER = NX + NU_CTRL + Traits::N_GLOBAL + Traits::N_AUX;
     static constexpr int NX_BAR  = Traits::NX_BAR;
     static constexpr int NU      = Traits::NU;
-    static constexpr int D0      = (DUAL0 >= 0) ? DUAL0 : NX + NU_CTRL;
+    static constexpr int D0      = (DUAL0 >= 0) ? DUAL0 : NX_USER;
 
     static_assert(N_OBS >= 1, "OBCAConstraint requires N_OBS >= 1");
     static_assert(IX >= 0 && IX < NX && IY >= 0 && IY < NX && ITHETA >= 0 && ITHETA < NX,
                   "OBCAConstraint: the pose indices IX, IY, ITHETA must be states (0 .. NX - 1)");
     static_assert(IX != IY && IX != ITHETA && IY != ITHETA, "OBCAConstraint: IX, IY and ITHETA must differ");
-    static_assert(DUAL0 >= 0 ? (D0 >= NX + NU_CTRL && D0 + 8 * N_OBS <= NX_BAR)
-                             : (Traits::N_DUAL == 0 || Traits::N_DUAL == 8 * N_OBS),
-                  "OBCAConstraint: give the model no passive inputs (the solver adds the 8 * N_OBS duals) "
-                  "or exactly NU - NU_CTRL = 8 * N_OBS of them");
+    static_assert(DUAL0 >= 0 ? (D0 >= NX_USER && D0 + 8 * N_OBS <= NX_BAR)
+                             : (Traits::N_PASSIVE_MANUAL == 0 || Traits::N_PASSIVE_MANUAL == 8 * N_OBS),
+                  "OBCAConstraint: give the model no manual passive inputs (the solver adds the 8 * N_OBS duals) "
+                  "or exactly 8 * N_OBS of them");
 
     // Duals placed by the solver when the model has none
-    static constexpr int AUX = (DUAL0 < 0 && Traits::N_DUAL == 0) ? 8 * N_OBS : 0;
+    static constexpr int AUX = (DUAL0 < 0 && Traits::N_PASSIVE_MANUAL == 0) ? 8 * N_OBS : 0;
     template <typename LM, int OFF, int> using Rebind = OBCAConstraint<LM, N_OBS, IX, IY, ITHETA, (AUX > 0) ? OFF : D0>;
     __host__ static void aux_bounds(int, float* lo, float*) { *lo = 0.0f; } // lambda, mu >= 0
 
@@ -648,19 +649,20 @@ struct OBCA3DConstraint {
     using Traits = ModelTraits<Model>;
     static constexpr int NX      = Traits::NX;
     static constexpr int NU_CTRL = Traits::NU_CTRL;
+    static constexpr int NX_USER = NX + NU_CTRL + Traits::N_GLOBAL + Traits::N_AUX;
     static constexpr int NX_BAR  = Traits::NX_BAR;
     static constexpr int NU      = Traits::NU;
     static constexpr int N_DUAL  = 12;             // per obstacle
-    static constexpr int D0      = (DUAL0 >= 0) ? DUAL0 : NX + NU_CTRL;
+    static constexpr int D0      = (DUAL0 >= 0) ? DUAL0 : NX_USER;
 
     static_assert(N_OBS >= 1, "OBCA3DConstraint requires N_OBS >= 1");
-    static_assert(DUAL0 >= 0 ? (D0 >= NX + NU_CTRL && D0 + N_DUAL * N_OBS <= NX_BAR)
-                             : (Traits::N_DUAL == 0 || Traits::N_DUAL == N_DUAL * N_OBS),
-                  "OBCA3DConstraint: give the model no passive inputs (the solver adds the 12 * N_OBS duals) "
-                  "or exactly NU - NU_CTRL = 12 * N_OBS of them");
+    static_assert(DUAL0 >= 0 ? (D0 >= NX_USER && D0 + N_DUAL * N_OBS <= NX_BAR)
+                             : (Traits::N_PASSIVE_MANUAL == 0 || Traits::N_PASSIVE_MANUAL == N_DUAL * N_OBS),
+                  "OBCA3DConstraint: give the model no manual passive inputs (the solver adds the 12 * N_OBS duals) "
+                  "or exactly 12 * N_OBS of them");
 
     // Duals placed by the solver when the model has none
-    static constexpr int AUX = (DUAL0 < 0 && Traits::N_DUAL == 0) ? N_DUAL * N_OBS : 0;
+    static constexpr int AUX = (DUAL0 < 0 && Traits::N_PASSIVE_MANUAL == 0) ? N_DUAL * N_OBS : 0;
     template <typename LM, int OFF, int> using Rebind = OBCA3DConstraint<LM, N_OBS, Pose, (AUX > 0) ? OFF : D0>;
     __host__ static void aux_bounds(int, float* lo, float*) { *lo = 0.0f; } // lambda, mu >= 0
 

@@ -140,7 +140,15 @@ namespace detail {
     template <typename T, bool = has_params<T>::value> struct params_type { using type = EmptyParams; };
     template <typename T> struct params_type<T, true> { using type = typename T::Params; };
 
-    template <typename T, typename = void> struct nu_ctrl_of { static constexpr int value = T::NU; };
+    template <typename T, typename = void> struct n_global_of { static constexpr int value = 0; };
+    template <typename T> struct n_global_of<T, std::void_t<decltype(T::N_GLOBAL)>> { static constexpr int value = T::N_GLOBAL; };
+
+    template <typename T, typename = void> struct n_aux_of { static constexpr int value = 0; };
+    template <typename T> struct n_aux_of<T, std::void_t<decltype(T::N_AUX)>> { static constexpr int value = T::N_AUX; };
+
+    template <typename T, typename = void> struct nu_ctrl_of {
+        static constexpr int value = T::NU - n_global_of<T>::value - n_aux_of<T>::value;
+    };
     template <typename T> struct nu_ctrl_of<T, std::void_t<decltype(T::NU_CTRL)>> { static constexpr int value = T::NU_CTRL; };
 
     template <typename T, typename = void> struct is_lti_of : std::false_type {};
@@ -159,7 +167,7 @@ namespace detail {
     template <typename T> struct big_layout_of<T, std::void_t<decltype(T::BIG_LAYOUT)>> { static constexpr bool value = T::BIG_LAYOUT; };
 
     template <typename T, typename = void> struct block_diag_of {
-        static constexpr bool value = (nu_ctrl_of<T>::value < T::NU) && !is_lti_of<T>::value;
+        static constexpr bool value = (nu_ctrl_of<T>::value + n_global_of<T>::value < T::NU) && !is_lti_of<T>::value;
     };
     template <typename T> struct block_diag_of<T, std::void_t<decltype(T::BLOCK_DIAGONAL_DUALS)>> {
         static constexpr bool value = T::BLOCK_DIAGONAL_DUALS;
@@ -190,12 +198,18 @@ template <typename Model>
 struct ModelTraits {
     using Params = typename detail::params_type<Model>::type;
 
-    static constexpr int NX      = Model::NX;
-    static constexpr int NU      = Model::NU;
-    static constexpr int NU_CTRL = detail::nu_ctrl_of<Model>::value;
-    static constexpr int N_DUAL  = NU - NU_CTRL;
-    static constexpr int NX_PHYS = NX + NU_CTRL;
-    static constexpr int NX_BAR  = NX + NU;
+    static constexpr int NX            = Model::NX;
+    static constexpr int NU            = Model::NU;
+    static constexpr int NU_CTRL       = detail::nu_ctrl_of<Model>::value;
+    static constexpr int N_GLOBAL      = detail::n_global_of<Model>::value;
+    static constexpr int N_AUX         = detail::n_aux_of<Model>::value;
+    static constexpr int NU_DYN        = NU_CTRL + N_GLOBAL; // controls + horizon-wide globals that may enter dynamics
+    static constexpr int N_DUAL        = NU - NU_DYN;        // user per-stage aux + any passive constraint duals
+    static constexpr int N_PASSIVE_MANUAL = NU - (NU_CTRL + N_GLOBAL + N_AUX); // manual passive duals beyond user glob/aux
+    static constexpr int NX_PHYS       = NX + NU_DYN;
+    static constexpr int NX_BAR        = NX + NU;
+    static constexpr int GLOBAL_OFFSET = NX + NU_CTRL;       // offset of glob[0] in stage vector w
+    static constexpr int AUX_OFFSET    = NX + NU_DYN;        // offset of aux[0] in stage vector w
 
     static constexpr bool IS_LTI               = detail::is_lti_of<Model>::value;
     static constexpr bool EXACT_RK4_JACOBIAN   = detail::exact_rk4_of<Model>::value;
@@ -211,18 +225,20 @@ struct ModelTraits {
     static constexpr bool USE_WARP_LIN         = !IS_LTI && (NX_BAR > 8 || BLOCK_DIAGONAL_DUALS || BIG_LAYOUT);
 
     // Jacobian input-column stride expected from Model::jacobian (Ju is NX x NU_JAC)
-    static constexpr int NU_JAC = BLOCK_DIAGONAL_DUALS ? NU_CTRL : NU;
+    static constexpr int NU_JAC = BLOCK_DIAGONAL_DUALS ? NU_DYN : NU;
 
-    static_assert(NX >= 1 && NU >= 1 && NU_CTRL >= 1 && NU_CTRL <= NU, "Model requires NX >= 1 and 1 <= NU_CTRL <= NU");
+    static_assert(N_GLOBAL >= 0 && N_AUX >= 0, "Model requires N_GLOBAL >= 0 and N_AUX >= 0");
+    static_assert(NX >= 1 && NU >= 1 && NU_CTRL >= 1 && NU_CTRL + N_GLOBAL + N_AUX <= NU,
+                  "Model requires NX >= 1, NU_CTRL >= 1, and NU_CTRL + N_GLOBAL + N_AUX <= NU");
     static_assert(NX_BAR <= 1024, "NX + NU must not exceed 1024 (one ADMM thread per augmented variable)");
     static_assert(!(IS_LTI && BLOCK_DIAGONAL_DUALS), "BLOCK_DIAGONAL_DUALS is not supported by the IS_LTI host precompute");
 
     // Compact vs full matrix element counts per stage
     static constexpr int SZ_A   = BLOCK_DIAGONAL_DUALS ? (NX * NX_PHYS)                    : (NX_BAR * NX_BAR);
-    static constexpr int SZ_B   = BLOCK_DIAGONAL_DUALS ? (NX * NU_CTRL)                    : (NX_BAR * NU);
+    static constexpr int SZ_B   = BLOCK_DIAGONAL_DUALS ? (NX * NU_DYN)                     : (NX_BAR * NU);
     static constexpr int SZ_ATR = BLOCK_DIAGONAL_DUALS ? (NX_PHYS * NX)                    : (NX_BAR * NX_BAR);
     static constexpr int SZ_HI  = BLOCK_DIAGONAL_DUALS ? (NX_PHYS * NX_PHYS + N_DUAL)      : (NX_BAR * NX_BAR);
-    static constexpr int SZ_JB  = BLOCK_DIAGONAL_DUALS ? (NU_CTRL * NX_PHYS + N_DUAL)      : (NU * NX_BAR);
+    static constexpr int SZ_JB  = BLOCK_DIAGONAL_DUALS ? (NU_DYN * NX_PHYS + N_DUAL)       : (NU * NX_BAR);
     static constexpr int SZ_E   = BLOCK_DIAGONAL_DUALS ? NX                                : NX_BAR;
 
     // Output buffer layout:
@@ -231,6 +247,21 @@ struct ModelTraits {
     static constexpr int OUT_SQP_STEP     = 2 * NU + 5;
     static constexpr int OUT_SQP_OFFSET   = 2 * NU + 6;
     static constexpr int OUT_TOTAL        = OUT_SQP_OFFSET + 4 * MAX_SQP_STATS;
+};
+
+// Effective per-stage Hessian inverse layout: matches ModelTraits<Model>::SZ_HI unless a
+// BLOCK_DIAGONAL_DUALS model with N_AUX > 0 also attaches a nonlinear cost whose width covers aux,
+// in which case the dense H block expands to CostWidth while A, B, ATr, JB stay compact at NX_PHYS.
+template <typename Model, int CostWidth = 0>
+struct HessianLayout {
+    using Traits = ModelTraits<Model>;
+    static constexpr int NB_H = Traits::BLOCK_DIAGONAL_DUALS
+        ? ((CostWidth > Traits::NX_PHYS) ? CostWidth : Traits::NX_PHYS)
+        : Traits::NX_BAR;
+    static constexpr int N_DIAG_H = Traits::NX_BAR - NB_H;
+    static constexpr int SZ_HI    = Traits::BLOCK_DIAGONAL_DUALS
+        ? (NB_H * NB_H + N_DIAG_H)
+        : (Traits::NX_BAR * Traits::NX_BAR);
 };
 
 // ============================================
@@ -579,39 +610,44 @@ struct SolverOptions {
     WarmStart    warm_start    = WarmStart::Full;
     InitialGuess initial_guess = InitialGuess::Zero;
 
-    // ADMM penalty of every stage entry; rho_x (NX values) and rho_u (NU values) set it per entry.
+    // ADMM penalty of every stage entry; rho_x (NX values), rho_u (NU_CTRL or NU values),
+    // rho_global (N_GLOBAL values), and rho_aux (N_AUX values) set it per entry.
     // Used by set_cost and the box bounds (set_cost_and_bounds takes its own rho_x, rho_u).
     float rho = 100.0f;
     std::vector<float> rho_x, rho_u;
+    std::vector<float> rho_global, rho_aux;
 
     // Scaling of the stage vector, used by set_cost and the box bounds. An explicit scaling (NX + NU
-    // values) replaces the preconditioner. precond_x (NX) / precond_u (NU): the point Dynamics is
-    // computed at (default 0).
+    // values) replaces the preconditioner. precond_x (NX) / precond_u (NU_CTRL, NU_DYN, or NU): the
+    // point Dynamics is computed at (default 0).
     Preconditioning    preconditioning = Preconditioning::Auto;
     std::vector<float> precond_x, precond_u;
     std::vector<float> scaling;
 
     // IS_LTI models with passive inputs (NU_CTRL < NU): keep node 0's passive inputs from the shifted
     // previous plan instead of fixing them to u_prev, as nonlinear models always do. Off by default
-    // (always on for the inputs MPCSolver adds itself).
+    // (always on for N_GLOBAL > 0, N_AUX > 0, and hidden inputs MPCSolver adds itself).
     bool carry_passive_inputs = false;
 };
 
 // Stage cost of set_cost: sum over the horizon of (x - x_ref)^T diag(Q) (x - x_ref)
-// + (u - u_ref)^T diag(R) (u - u_ref) + du^T diag(Wdu) du, with Q_terminal on the last state.
+// + (u - u_ref)^T diag(R) (u - u_ref) + du^T diag(Wdu) du, with Q_terminal on the last state,
+// plus optional Q_global (horizon-total weight spread as Q_global / N per stage) and Q_aux (per stage).
 struct Cost {
     std::vector<float> Q;          // NX state weights
-    std::vector<float> R;          // NU input weights
+    std::vector<float> R;          // NU_CTRL (or NU) input weights
     std::vector<float> Q_terminal; // NX terminal state weights (default: Q)
-    std::vector<float> Wdu;        // NU input-rate weights, du = u_k - u_{k-1} (default: 0)
+    std::vector<float> Wdu;        // NU_CTRL (or NU) input-rate weights, du = u_k - u_{k-1} (default: 0)
+    std::vector<float> Q_global;   // N_GLOBAL horizon-total weights on global variables (default: 0)
+    std::vector<float> Q_aux;      // N_AUX per-stage weights on auxiliary variables (default: 0)
 };
 
-// Predicted horizon returned by trajectory(): N + 1 rows (node k = (x_k, u_{k-1})) of cols()
+// Predicted horizon returned by trajectory(): N + 1 rows (node k = (x_k, u_{k-1}, glob, aux)) of cols()
 // values, unscaled; also converts to const float* (the row-major data, as predicted_trajectory()).
 // Valid until the next call that downloads the trajectory again.
 struct TrajectoryView {
     const float* ptr = nullptr;
-    int n_rows = 0, n_cols = 0, nx = 0;
+    int n_rows = 0, n_cols = 0, nx = 0, nu_ctrl = 0, n_global = 0, n_aux = 0;
 
     operator const float*() const { return ptr; }
     const float* data() const { return ptr; }
@@ -619,19 +655,22 @@ struct TrajectoryView {
     int cols() const { return n_cols; }               // values per node
     const float* row(int k) const { return ptr + (size_t)k * n_cols; }
     const float* state(int k) const { return row(k); }       // x_k (NX values)
-    const float* input(int k) const { return row(k) + nx; }  // u_{k-1} (NU values)
+    const float* input(int k) const { return row(k) + nx; }  // u_{k-1} (NU values; controls are first nu_ctrl)
+    const float* global() const { return row(n_rows > 1 ? 1 : 0) + nx + nu_ctrl; } // global vars (N_GLOBAL values)
+    const float* aux(int k) const { return row(k) + nx + nu_ctrl + n_global; }     // aux_{k-1} (N_AUX values)
     float operator()(int k, int i) const { return ptr[(size_t)k * n_cols + i]; }
     std::vector<float> to_vector() const { return std::vector<float>(ptr, ptr + (size_t)n_rows * n_cols); }
 };
 
 // Parameters of a box constraint (BoxConstraint, BoxSet): x_min <= x <= x_max on the state (NX
-// values) and u_min <= u <= u_max on the inputs (NU values). Every bound is open until set, and
-// |value| >= 1e4 means unbounded. Only the host reads them: the solver turns them into the stage
-// bounds the kernels use, so they cost nothing on the device.
-template <int NX, int NU>
+// values), u_min <= u <= u_max on the inputs (NU_CTRL or NU values), and optional bounds on global
+// (N_GLOBAL) and auxiliary (N_AUX) variables. Every bound is open until set, and |value| >= 1e4
+// means unbounded. Only the host reads them: the solver turns them into the stage bounds the
+// kernels use, so they cost nothing on the device.
+template <int NX, int NU, int NU_CTRL = NU, int N_GLOBAL = 0, int N_AUX = 0>
 struct BoxParams {
-    float lo[NX + NU]; // (x_min, u_min)
-    float hi[NX + NU]; // (x_max, u_max)
+    float lo[NX + NU]; // (x_min, u_min[, global_min][, aux_min])
+    float hi[NX + NU]; // (x_max, u_max[, global_max][, aux_max])
 
     __host__ __device__ BoxParams() {
         for (int i = 0; i < NX + NU; ++i) { lo[i] = -1e7f; hi[i] = 1e7f; }
@@ -639,8 +678,12 @@ struct BoxParams {
 
     void set_x_min(const std::vector<float>& v) { put(v, 0, NX, lo, "x_min", "NX"); }
     void set_x_max(const std::vector<float>& v) { put(v, 0, NX, hi, "x_max", "NX"); }
-    void set_u_min(const std::vector<float>& v) { put(v, NX, NU, lo, "u_min", "NU"); }
-    void set_u_max(const std::vector<float>& v) { put(v, NX, NU, hi, "u_max", "NU"); }
+    void set_u_min(const std::vector<float>& v) { put_u(v, lo, "u_min"); }
+    void set_u_max(const std::vector<float>& v) { put_u(v, hi, "u_max"); }
+    void set_global_min(const std::vector<float>& v) { put(v, NX + NU_CTRL, N_GLOBAL, lo, "global_min", "N_GLOBAL"); }
+    void set_global_max(const std::vector<float>& v) { put(v, NX + NU_CTRL, N_GLOBAL, hi, "global_max", "N_GLOBAL"); }
+    void set_aux_min(const std::vector<float>& v) { put(v, NX + NU_CTRL + N_GLOBAL, N_AUX, lo, "aux_min", "N_AUX"); }
+    void set_aux_max(const std::vector<float>& v) { put(v, NX + NU_CTRL + N_GLOBAL, N_AUX, hi, "aux_max", "N_AUX"); }
 
 private:
     static void put(const std::vector<float>& v, int off, int n, float* dst, const char* what, const char* dim) {
@@ -648,6 +691,16 @@ private:
             throw std::invalid_argument(std::string("[cuda_mpc] BoxParams::set_") + what + ": " + std::to_string(v.size()) +
                                         " values, expected " + dim + " = " + std::to_string(n));
         for (int i = 0; i < n; ++i) dst[off + i] = v[i];
+    }
+    static void put_u(const std::vector<float>& v, float* dst, const char* what) {
+        const int sz = (int)v.size();
+        if (sz != NU && sz != NU_CTRL) {
+            throw std::invalid_argument(std::string("[cuda_mpc] BoxParams::set_") + what + ": " + std::to_string(sz) +
+                                        " values, expected " +
+                                        (NU_CTRL == NU ? ("NU = " + std::to_string(NU))
+                                                       : ("NU_CTRL = " + std::to_string(NU_CTRL) + " or NU = " + std::to_string(NU))));
+        }
+        for (int i = 0; i < sz; ++i) dst[NX + i] = v[i];
     }
 };
 
@@ -889,9 +942,11 @@ template <typename Base, int K>
 struct WithPassiveInputs {
     using BT     = ModelTraits<Base>;
     using Params = typename BT::Params;
-    static constexpr int  NX      = BT::NX;
-    static constexpr int  NU_CTRL = BT::NU_CTRL;
-    static constexpr int  NU      = BT::NU + K;
+    static constexpr int  NX       = BT::NX;
+    static constexpr int  NU_CTRL  = BT::NU_CTRL;
+    static constexpr int  N_GLOBAL = BT::N_GLOBAL;
+    static constexpr int  N_AUX    = BT::N_AUX;
+    static constexpr int  NU       = BT::NU + K;
     static constexpr bool IS_LTI               = BT::IS_LTI;
     static constexpr bool EXACT_RK4_JACOBIAN   = BT::EXACT_RK4_JACOBIAN;
     static constexpr bool USE_PRECONDITIONING  = BT::USE_PRECONDITIONING;
@@ -900,8 +955,9 @@ struct WithPassiveInputs {
     static constexpr bool BIG_LAYOUT     = detail::big_layout_set<Base>::value ? BT::BIG_LAYOUT : (NX + NU) > 64;
     static constexpr bool USE_SMEM_CACHE = detail::smem_cache_set<Base>::value ? BT::USE_SMEM_CACHE : !BIG_LAYOUT;
 
+    static constexpr int NU_DYN_THIS = NU_CTRL + N_GLOBAL;
     static constexpr int NU_JAC_BASE = BT::NU_JAC;
-    static constexpr int NU_JAC_THIS = (NU_CTRL < NU && !IS_LTI) ? NU_CTRL : NU;
+    static constexpr int NU_JAC_THIS = (NU_DYN_THIS < NU && !IS_LTI) ? NU_DYN_THIS : NU;
     static constexpr bool FINITE_DIFF_JACOBIAN = BT::FINITE_DIFF_JACOBIAN && (NU_JAC_BASE == NU_JAC_THIS);
 
     __host__ __device__ static void dynamics(const float* x, const float* u, float* dx, const Params& p) {

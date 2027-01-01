@@ -24,11 +24,16 @@ class ModelSpec:
 
     Args:
         name: a C++ identifier.
-        nx, nu: numbers of states and inputs.
-        dynamics_body: C++ statements that set dx[0..nx-1] from x, u and the parameters p.
-        jacobian_body: C++ statements that set the nonzero derivatives: Jx[r * NX + c] of dx[r] by x[c], and
-            Ju[r * NU_CTRL + c] of dx[r] by u[c]. Default: finite differences.
-        nu_ctrl: inputs that act on the dynamics, if the last nu - nu_ctrl do not (e.g. slacks). Default: nu.
+        nx, nu: numbers of states and control inputs.
+        dynamics_body: C++ statements that set dx[0..nx-1] from x, u, glob (if n_global > 0) and the parameters p.
+        jacobian_body: C++ statements that set the nonzero derivatives: Jx[r * NX + c] of dx[r] by x[c],
+            Ju[r * NU_JAC + c] by u[c] and Ju[r * NU_JAC + NU_CTRL + i] by glob[i]. Default: finite differences.
+        nu_ctrl: control inputs that act on the dynamics, if the last nu - nu_ctrl do not (e.g. manual slacks).
+            Default: nu.
+        n_global: number of variables with one value for the whole horizon, e.g. the time a move takes: glob[0],
+            glob[1], ... in the dynamics, costs and constraints. Default: 0.
+        n_aux: number of extra variables with one value per time step, e.g. the slack of a soft constraint:
+            aux[0], aux[1], ... in costs and constraints, not in the dynamics. Default: 0.
         params_struct: C++ members of the parameters p, with their values.
         exact_rk4_jacobian: derivatives of the full RK4 step instead of a cheaper approximation; more
             accurate for fast or stiff dynamics.
@@ -44,6 +49,8 @@ class ModelSpec:
     dynamics_body: str
     jacobian_body: Optional[str] = None
     nu_ctrl: Optional[int] = None
+    n_global: int = 0
+    n_aux: int = 0
     params_struct: str = ""
     exact_rk4_jacobian: bool = False
     use_preconditioning: bool = False
@@ -54,20 +61,83 @@ class ModelSpec:
     project_state_body: str = ""
     project_jacobian_body: str = ""
 
+    def __post_init__(self):
+        self.nx = int(self.nx)
+        self.nu = int(self.nu)
+        self.n_global = int(self.n_global)
+        self.n_aux = int(self.n_aux)
+        if self.n_global < 0 or self.n_aux < 0:
+            raise ValueError(f"ModelSpec: n_global ({self.n_global}) and n_aux ({self.n_aux}) must be >= 0")
+        if self.nu_ctrl is not None:
+            self.nu_ctrl = int(self.nu_ctrl)
+            if self.nu_ctrl < 1:
+                raise ValueError(f"ModelSpec: nu_ctrl must be >= 1, got {self.nu_ctrl}")
+            if self.n_global > 0 or self.n_aux > 0:
+                if self.nu != self.nu_ctrl and self.nu < self.nu_ctrl + self.n_global + self.n_aux:
+                    raise ValueError(
+                        f"ModelSpec: nu ({self.nu}) must equal nu_ctrl ({self.nu_ctrl}) or be >= "
+                        f"nu_ctrl + n_global + n_aux ({self.nu_ctrl + self.n_global + self.n_aux})"
+                    )
+            elif self.nu < self.nu_ctrl:
+                raise ValueError(f"ModelSpec: nu ({self.nu}) must be >= nu_ctrl ({self.nu_ctrl})")
+
     @property
     def eff_nu_ctrl(self) -> int:
         return self.nu if self.nu_ctrl is None else self.nu_ctrl
 
     @property
+    def eff_nu(self) -> int:
+        """Total C++ input-side stage dimension: controls + global + aux (+ any manual passive inputs)."""
+        if self.nu_ctrl is None:
+            return self.nu + self.n_global + self.n_aux
+        return max(self.nu, self.nu_ctrl + self.n_global + self.n_aux)
+
+    @property
+    def nu_dyn(self) -> int:
+        return self.eff_nu_ctrl + self.n_global
+
+    @property
+    def global_offset(self) -> int:
+        return self.nx + self.eff_nu_ctrl
+
+    @property
+    def aux_offset(self) -> int:
+        return self.nx + self.eff_nu_ctrl + self.n_global
+
+    @property
     def nx_bar(self) -> int:
-        return self.nx + self.nu
+        return self.nx + self.eff_nu
+
+    def global_idx(self, g: int = 0) -> int:
+        """Position of glob[g] in the stage vector w = (x, u, glob, aux), e.g. for the matrix of a LinearInequality."""
+        g = int(g)
+        if not (0 <= g < self.n_global):
+            raise IndexError(f"ModelSpec.global_idx({g}): n_global = {self.n_global}")
+        return self.global_offset + g
+
+    def aux_idx(self, a: int = 0) -> int:
+        """Position of aux[a] in the stage vector w = (x, u, glob, aux), e.g. for the matrix of a LinearInequality."""
+        a = int(a)
+        if not (0 <= a < self.n_aux):
+            raise IndexError(f"ModelSpec.aux_idx({a}): n_aux = {self.n_aux}")
+        return self.aux_offset + a
 
     def emit_cpp_struct(self) -> str:
         p_body = self.params_struct.strip() if self.params_struct.strip() else "int _unused = 0;"
+        eff_nu = self.eff_nu
+        eff_nu_ctrl = self.eff_nu_ctrl
+        nu_dyn = self.nu_dyn
+        nu_jac = nu_dyn if (nu_dyn < eff_nu and not self.is_lti) else eff_nu
         flags = [
-            f"static constexpr int  NX      = {self.nx};",
-            f"static constexpr int  NU_CTRL = {self.eff_nu_ctrl};",
-            f"static constexpr int  NU      = {self.nu};",
+            f"static constexpr int  NX       = {self.nx};",
+            f"static constexpr int  NU_CTRL  = {eff_nu_ctrl};",
+            f"static constexpr int  N_GLOBAL = {self.n_global};",
+            f"static constexpr int  N_AUX    = {self.n_aux};",
+            f"static constexpr int  NU_DYN   = {nu_dyn};",
+            f"static constexpr int  NU       = {eff_nu};",
+            f"static constexpr int  NU_JAC   = {nu_jac};",
+            f"static constexpr int  GLOBAL_OFFSET = {self.global_offset};",
+            f"static constexpr int  AUX_OFFSET    = {self.aux_offset};",
             f"static constexpr bool EXACT_RK4_JACOBIAN   = {'true' if self.exact_rk4_jacobian else 'false'};",
             f"static constexpr bool USE_PRECONDITIONING  = {'true' if self.use_preconditioning else 'false'};",
             f"static constexpr bool HAS_STATE_PROJECTION = {'true' if self.has_state_projection else 'false'};",
@@ -89,7 +159,8 @@ class ModelSpec:
     }}"""
         jac_impl = (
             f"""        for (int i = 0; i < NX * NX; ++i) Jx[i] = 0.0f;
-        for (int i = 0; i < NX * NU_CTRL; ++i) Ju[i] = 0.0f;
+        for (int i = 0; i < NX * NU_JAC; ++i) Ju[i] = 0.0f;
+        const float* glob = u + NU_CTRL; (void)glob;
 {self.jacobian_body}"""
             if self.jacobian_body is not None
             else f"        cuda_mpc::finite_diff_jacobian<{self.name}>(x, u, Jx, Ju, p);"
@@ -101,6 +172,7 @@ struct {self.name} {{
 {proj_code}
     __host__ __device__ static void dynamics(const float* x, const float* u, float* dx, const Params& p) {{
         (void)p; (void)u;
+        const float* glob = u + NU_CTRL; (void)glob;
 {self.dynamics_body}
     }}
     __host__ __device__ static void jacobian(const float* x, const float* u, float* Jx, float* Ju, const Params& p) {{
