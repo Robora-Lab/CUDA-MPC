@@ -1,6 +1,6 @@
 # Extra optimization variables
 
-MPC optimizes a state `x` and an input `u` for every time step. You can add extra optimization variables, which the solver chooses together with them: how far to stay away from obstacles, how long a move takes, or how much a limit may be exceeded.
+You can add extra optimization variables on top of the state `x` and the input `u`. The solver optimizes them together with `x` and `u`, and what they stand for is up to you. Some examples are a safety distance, the time a move takes, or the slack of a soft limit.
 
 ![A drone flies between moving obstacles with the largest safety bubble](../media/quad_safety_bubble_py.gif)
 

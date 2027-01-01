@@ -384,20 +384,22 @@ In C++ the cost is a template argument of the solver. Both kinds, with their opt
 
 ## Extra Optimization Variables
 
-MPC optimizes a state and an input for every time step. You can add extra optimization variables, which the solver chooses together with them: how far to stay away from obstacles, how long a move takes, or how much a limit may be exceeded.
+You can add extra optimization variables on top of the state `x` and the input `u`. The solver optimizes them together with `x` and `u`, and what they stand for is up to you. Some examples are a safety distance, the time a move takes, or the slack of a soft limit.
+
+There are two kinds:
 
 | | One value for the whole plan | One value per time step |
 | --- | --- | --- |
 | Number of them | `n_global` | `n_aux` |
 | Name in your code | `glob[0]`, `glob[1]`, ... | `aux[0]`, `aux[1]`, ... |
 | May appear in | dynamics, cost, constraints | cost, constraints |
-| Typical use | largest safety distance, shortest time, an unknown parameter | soft limits |
+| Examples | safety distance, final time, an unknown parameter | slack of a soft limit |
 
-For example, a cart should stay below 0.3 m, but it is already at 0.6 m. With an excess `s` that costs extra, the limit becomes soft, and the cart returns to it as fast as the price demands:
+This example uses one as the slack `s` of a soft limit. A cart should stay below 0.3 m but starts at 0.6 m, so the limit may be exceeded by `s`, at a cost:
 
 ```python
 cart = cuda_mpc.ModelSpec(
-    name="SoftCart", nx=2, nu=1, n_aux=1,                  # aux[0] = s, the excess
+    name="SoftCart", nx=2, nu=1, n_aux=1,                  # aux[0] = s, the slack
     dynamics_body="dx[0] = x[1]; dx[1] = u[0];")
 
 constraints = [
@@ -406,15 +408,14 @@ constraints = [
 ]
 solver = cuda_mpc.compile_solver(cart, N=30, constraints=constraints)
 solver.set_options(dt=0.05, sqp_iterations=3, admm_iterations=500, rho=50.0)
-solver.set_cost(Q=[2.0, 0.5], R=[0.1], Q_aux=[200.0])      # Q_aux: the price of the excess
+solver.set_cost(Q=[2.0, 0.5], R=[0.1], Q_aux=[200.0])      # Q_aux: cost of the slack
 
 u, stats = solver.solve([0.6, 0.0], u_prev=[0.0])
 s = solver.predicted_aux()                                 # 0.3 at first, 0 once the cart is back
 ```
 
-- **An input or an extra optimization variable?** What changes at every step *and* moves the system is an input.
 - **Solved together with the rest.** The time steps agree on a global variable within the ADMM iterations. A solver without extra optimization variables is compiled without this code.
-- **Two examples.** A drone [flies between moving obstacles](python/examples/quad_safety_bubble_py.py) with the largest safety bubble that fits along its plan, and another [lands on a moving platform](python/examples/quad_moving_intercept_py.py) in the shortest time.
+- **More examples.** A drone [flies between moving obstacles](python/examples/quad_safety_bubble_py.py) with the largest safety bubble that fits along its plan, and another [lands on a moving platform](python/examples/quad_moving_intercept_py.py) in the shortest time.
 
 In C++ the numbers are members of the model, `N_GLOBAL` and `N_AUX`. Complete programs in Python and C++, for a soft limit, the shortest time and the largest distance, are in [`docs/extra_vars.md`](docs/extra_vars.md).
 
