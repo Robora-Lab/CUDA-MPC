@@ -14,7 +14,7 @@
 ![Zero Dependencies](https://img.shields.io/badge/Dependencies-Zero-brightgreen)
 [![Docs](https://img.shields.io/badge/Docs-website-4568FF)](https://robora-lab.github.io/CUDA-MPC/)
 [![PyPI](https://img.shields.io/pypi/v/cuda-mpc?logo=pypi&logoColor=white)](https://pypi.org/project/cuda-mpc/)
-[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Robora-Lab/CUDA-MPC/blob/main/notebooks/cuda_mpc_colab.ipynb)
+[![Open In Colab](https://colab.research.google.com/assets/colab-badge.svg)](https://colab.research.google.com/github/Robora-Lab/CUDA-MPC/blob/main/notebooks/cuda_mpc_examples_colab.ipynb)
 [![arXiv](https://img.shields.io/badge/arXiv-2608.03051-b31b1b?logo=arxiv&logoColor=white)](https://arxiv.org/abs/2608.03051)
 [![License](https://img.shields.io/badge/License-MIT-yellow)](LICENSE)
 
