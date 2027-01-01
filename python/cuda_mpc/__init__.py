@@ -40,8 +40,8 @@ Constraints
     L2Ball                  norm limit, e.g. a maximum speed or thrust
     SecondOrderCone         friction cone, glideslope, thrust tilt
     AffineSecondOrderCone   any other second-order cone
-    NonlinearInequality     g(w) <= 0, from your own C++ code
-    NonlinearEquality       g(w) = 0, from your own C++ code
+    NonlinearInequality     g(w) <= 0, from your own function
+    NonlinearEquality       g(w) = 0, from your own function
     OBCA                    2D collision avoidance between polygons, e.g. a car
     OBCA3D                  3D collision avoidance between boxes, e.g. a drone or a gripper
     SwarmCollision          agents keep apart from each other
@@ -71,6 +71,15 @@ Extra optimization variables
     ModelSpec(..., n_aux=1)      one value per time step, aux[0], e.g. the slack of a soft constraint
     Bounds: Box(global_min, global_max, aux_min, aux_max). Weights: set_cost(Q_global=..., Q_aux=...).
     Results: solver.predicted_global() and solver.predicted_aux(). See docs/extra_vars.md.
+
+Python functions instead of C++ code
+    def dynamics(x, u, p): return [x[1], u[0] / p.m]    with params_struct="float m = 1.0f;"
+    ModelSpec(..., dynamics_body=dynamics). The same for g_body, r_body and eval_body of nonlinear constraints and
+    costs. Use np.sin, np.where, ... The function becomes C++ with exact derivatives: docs/python_functions.md.
+
+States and inputs on the GPU
+    solver.solve_device(x, out=u)                       PyTorch, CuPy, JAX, Warp arrays, without copies to the CPU
+    solver.solve_batch_device(xs, us, out=us)           K problems. See docs/gpu_arrays.md.
 
 Multi-Branch MPC
     compile_solver(..., num_branches=K) solves the problem from K starting plans at once and returns the best

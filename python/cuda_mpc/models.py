@@ -9,7 +9,9 @@
 
 import re
 from dataclasses import dataclass
-from typing import List, Optional, Sequence, Union
+from typing import Callable, List, Optional, Sequence, Union
+
+from .functions import dynamics_code
 
 
 @dataclass
@@ -23,12 +25,21 @@ class ModelSpec:
             dynamics_body="dx[0] = x[1]; dx[1] = -(p.g / p.l) * sinf(x[0]) + u[0];",
         )
 
+    or as a Python function, which is turned into that C++ with its exact derivatives when the solver is compiled
+    (np.sin, np.where, @, ... work; see docs/python_functions.md):
+
+        def dynamics(x, u, p):
+            angle, rate = x
+            return [rate, -(p.g / p.l) * np.sin(angle) + u[0]]
+
     Args:
         name: a C++ identifier.
         nx, nu: numbers of states and control inputs.
         dynamics_body: C++ statements that set dx[0..nx-1] from x, u, glob (if n_global > 0) and the parameters p.
+            Or a Python function of any of (x, u, glob, p) that returns dx.
         jacobian_body: C++ statements that set the nonzero derivatives: Jx[r * NX + c] of dx[r] by x[c],
-            Ju[r * NU_JAC + c] by u[c] and Ju[r * NU_JAC + NU_CTRL + i] by glob[i]. Default: finite differences.
+            Ju[r * NU_JAC + c] by u[c] and Ju[r * NU_JAC + NU_CTRL + i] by glob[i]. Default: finite differences for C++ code,
+            the exact derivatives for a Python function.
         nu_ctrl: control inputs that act on the dynamics, if the last nu - nu_ctrl do not (e.g. manual slacks).
             Default: nu.
         n_global: number of variables with one value for the whole horizon, e.g. the time a move takes: glob[0],
@@ -50,7 +61,7 @@ class ModelSpec:
     name: str
     nx: int
     nu: int
-    dynamics_body: str
+    dynamics_body: Union[str, Callable]
     jacobian_body: Optional[str] = None
     nu_ctrl: Optional[int] = None
     n_global: int = 0
@@ -97,6 +108,15 @@ class ModelSpec:
         names = [name for name, _ in self._named_entries()]
         if len(set(names)) != len(names):
             raise ValueError(f"ModelSpec: names must be unique, got {names}")
+        if callable(self.dynamics_body):
+            self._code()  # reports mistakes in the function here
+
+    def _code(self) -> tuple:
+        """The C++ code of the dynamics and, unless they are left to finite differences, of their derivatives"""
+        if not callable(self.dynamics_body):
+            return self.dynamics_body, self.jacobian_body
+        dx, jac = dynamics_code(self.dynamics_body, self.nx, self.eff_nu_ctrl, self.n_global, self.params_struct, tuple(self.param_names()))
+        return dx, jac if self.jacobian_body is None else self.jacobian_body
 
     @property
     def eff_nu_ctrl(self) -> int:
@@ -179,6 +199,7 @@ class ModelSpec:
         eff_nu = self.eff_nu
         eff_nu_ctrl = self.eff_nu_ctrl
         nu_dyn = self.nu_dyn
+        dynamics_body, jacobian_body = self._code()
         nu_jac = nu_dyn if (nu_dyn < eff_nu and not self.is_lti) else eff_nu
         flags = [
             f"static constexpr int  NX       = {self.nx};",
@@ -196,7 +217,7 @@ class ModelSpec:
             f"static constexpr bool IS_LTI               = {'true' if self.is_lti else 'false'};",
             f"static constexpr bool BIG_LAYOUT           = {'true' if self.big_layout else 'false'};",
             f"static constexpr bool USE_SMEM_CACHE       = {'true' if self.use_smem_cache else 'false'};",
-            f"static constexpr bool FINITE_DIFF_JACOBIAN = {'true' if self.jacobian_body is None else 'false'};",
+            f"static constexpr bool FINITE_DIFF_JACOBIAN = {'true' if jacobian_body is None else 'false'};",
         ]
         proj_code = ""
         if self.has_state_projection:
@@ -213,8 +234,8 @@ class ModelSpec:
             f"""        for (int i = 0; i < NX * NX; ++i) Jx[i] = 0.0f;
         for (int i = 0; i < NX * NU_JAC; ++i) Ju[i] = 0.0f;
         const float* glob = u + NU_CTRL; (void)glob;
-{self.jacobian_body}"""
-            if self.jacobian_body is not None
+{jacobian_body}"""
+            if jacobian_body is not None
             else f"        cuda_mpc::finite_diff_jacobian<{self.name}>(x, u, Jx, Ju, p);"
         )
         return f"""
@@ -225,7 +246,7 @@ struct {self.name} {{
     __host__ __device__ static void dynamics(const float* x, const float* u, float* dx, const Params& p) {{
         (void)p; (void)u;
         const float* glob = u + NU_CTRL; (void)glob;
-{self.dynamics_body}
+{dynamics_body}
     }}
     __host__ __device__ static void jacobian(const float* x, const float* u, float* Jx, float* Ju, const Params& p) {{
         (void)p; (void)x; (void)u;

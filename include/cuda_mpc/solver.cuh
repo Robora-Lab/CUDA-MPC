@@ -292,6 +292,9 @@ private:
         if (d_branch_starts_)  { cudaFree(d_branch_starts_);  d_branch_starts_  = nullptr; }
         if (d_best_branch_)    { cudaFree(d_best_branch_);    d_best_branch_    = nullptr; }
         if (d_branch_metrics_) { cudaFree(d_branch_metrics_); d_branch_metrics_ = nullptr; }
+        if (d_usual_starts_)   { cudaFree(d_usual_starts_);   d_usual_starts_   = nullptr; }
+        if (d_u_last_)         { cudaFree(d_u_last_);         d_u_last_         = nullptr; }
+        if (caller_event_)     { cudaEventDestroy(caller_event_); caller_event_ = nullptr; }
         float** host_bufs[] = { &h_Output_, &h_X_traj_, &h_x0u0_ };
         for (float** p : host_bufs) {
             if (*p) cudaFreeHost(*p);
@@ -939,6 +942,7 @@ public:
             return u_all;
         }
 
+        if (on_device_) wait();
         const auto t0 = std::chrono::high_resolution_clock::now();
         prepare_problem_data();
         for (int b = 0; b < K_; ++b) {
@@ -960,6 +964,7 @@ public:
     }
 
     void reset() {
+        on_device_ = false;
         cold_state();
         CUDA_MPC_CHECK(cudaMemsetAsync(d_exch_X_,          0xFF, (size_t)K_ * exch_sz_,     stream_));
         CUDA_MPC_CHECK(cudaMemsetAsync(d_exch_ZVL_,        0xFF, (size_t)K_ * 3 * exch_sz_, stream_));
@@ -986,6 +991,7 @@ public:
 
     // The same, if the input the last solve returned was applied as it is (zeros after reset() and at first)
     std::vector<float> solve(const std::vector<float>& x_curr) {
+        if (on_device_) wait();
         return solve(x_curr, std::vector<float>(u_last_, u_last_ + NU_CTRL));
     }
 
@@ -996,12 +1002,117 @@ public:
         u_out.assign(u_last_, u_last_ + NU_CTRL);
     }
 
+    // ---- Solves in GPU memory ----
+    // solve with the state (NX), the last input (NU_CTRL, or null: what the last solve returned) and the result
+    // (NU_CTRL) in the caller's GPU memory. Nothing passes through the CPU and it does not wait: the solve is ordered
+    // after the work already in stream, and later work in stream after the solve. d_u_out may be d_u_prev.
+    // wait() gives the statistics; without it, a result that is not finite still gives d_u_prev and a cold next solve.
+    void solve_device(const float* d_x, const float* d_u_prev, float* d_u_out, cudaStream_t stream = nullptr) {
+        launch_on_device(d_x, d_u_prev, d_u_out, stream, false);
+    }
+
+    // solve_batch in GPU memory: K * NX states, K * NU_CTRL last inputs and K * NU_CTRL results
+    void solve_batch_device(const float* d_x, const float* d_u_prev, float* d_u_out, cudaStream_t stream = nullptr) {
+        if (!d_u_prev) throw std::invalid_argument("[cuda_mpc] solve_batch_device(): d_u_prev is null");
+        launch_on_device(d_x, d_u_prev, d_u_out, stream, MULTI);
+    }
+
+    // Wait for the last solve_device or solve_batch_device. Returns its statistics, one entry per problem (solve_ms is
+    // 0: the solve is not timed); last_stats() and branch_metrics() then refer to it as well.
+    std::vector<SolveStats> wait() {
+        if (!on_device_) return {stats_};
+        on_device_ = false;
+        const bool batch = MULTI && graphs_for_batch_;
+        const int  n     = batch ? K_ : 1;
+        CUDA_MPC_CHECK(cudaMemcpyAsync(h_Output_, (MULTI && !batch) ? d_Output_best_ : d_Output_,
+                                       (size_t)n * Traits::OUT_TOTAL * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+        if (!batch) CUDA_MPC_CHECK(cudaMemcpyAsync(u_last_, d_u_last_, NU_CTRL * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+        if (MULTI && !batch) {
+            CUDA_MPC_CHECK(cudaMemcpyAsync(h_best_branch_, d_best_branch_, sizeof(int), cudaMemcpyDeviceToHost, stream_));
+            CUDA_MPC_CHECK(cudaMemcpyAsync(h_branch_metrics_, d_branch_metrics_, (size_t)K_ * sizeof(BranchMetrics),
+                                           cudaMemcpyDeviceToHost, stream_));
+        }
+        CUDA_MPC_CHECK(cudaStreamSynchronize(stream_));
+        if (MULTI && !batch) keep_branch_metrics();
+
+        std::vector<SolveStats> stats((size_t)n);
+        std::vector<float> u(NU_CTRL);
+        for (int b = 0; b < n; ++b) {
+            if (!read_output(h_Output_ + (size_t)b * Traits::OUT_TOTAL, 0.0, (MULTI && !batch) ? *h_best_branch_ : b,
+                             nullptr, 0, u.data(), stats[b])) {
+                if (batch) branch_start_[b] = BranchStart::Cold;
+                else       cold_state();
+            }
+        }
+        stats_ = stats[0];
+        return stats;
+    }
+
 private:
+    void launch_on_device(const float* d_x, const float* d_u_prev, float* d_u_out, cudaStream_t stream, bool batch) {
+        if (!d_x || !d_u_out) throw std::invalid_argument("[cuda_mpc] solve on the GPU: d_x and d_u_out must not be null");
+        if (batch != graphs_for_batch_) {
+            if (on_device_) wait();
+            destroy_graph();
+            graphs_for_batch_ = batch;
+        }
+        prepare_problem_data();
+        allocate_device_io();
+        if (!device_graphs_created_) capture_device_graphs();
+
+        // Everything runs on stream_, after the uploads of the set_... functions, and is tied to the caller's stream
+        // by events only
+        CUDA_MPC_CHECK(cudaEventRecord(caller_event_, stream));
+        CUDA_MPC_CHECK(cudaStreamWaitEvent(stream_, caller_event_, 0));
+
+        if (!MULTI) branch_start_[0] = plan_given_ ? BranchStart::Given : BranchStart::Previous;
+        upload_starts(batch);
+        std::vector<int> usual((size_t)K_); // the starts of the next solve, which device_output_kernel sets
+        for (int b = 0; b < K_; ++b) usual[b] = branch_start(b, batch);
+        if (usual != usual_starts_uploaded_) {
+            CUDA_MPC_CHECK(cudaMemcpyAsync(d_usual_starts_, usual.data(), (size_t)K_ * sizeof(int), cudaMemcpyHostToDevice, stream_));
+            usual_starts_uploaded_ = usual;
+        }
+        if (!d_u_prev) {
+            if (!on_device_) CUDA_MPC_CHECK(cudaMemcpyAsync(d_u_last_, u_last_, NU_CTRL * sizeof(float), cudaMemcpyHostToDevice, stream_));
+            d_u_prev = d_u_last_;
+        }
+
+        const int n = batch ? K_ : 1, cold = (int)cold_seed();
+        device_input_kernel<NX, NU, NU_CTRL><<<(n * (NX + NU) + 255) / 256, 256, 0, stream_>>>(n, d_sv_, d_x, d_u_prev, d_x0u0_);
+        CUDA_MPC_CHECK(cudaGetLastError());
+        CUDA_MPC_CHECK(cudaGraphLaunch(device_instance_[cur_bank_], stream_));
+        device_output_kernel<NX, NU, NU_CTRL, N_GLOBAL, Traits::OUT_TOTAL><<<(K_ + 63) / 64, 64, 0, stream_>>>(
+            K_, n, d_sv_, (MULTI && !batch) ? d_Output_best_ : d_Output_, (MULTI && !batch) ? d_branch_metrics_ : nullptr,
+            d_usual_starts_, cold, d_branch_starts_, d_best_branch_, d_u_prev, d_u_out, batch ? nullptr : d_u_last_);
+        CUDA_MPC_CHECK(cudaGetLastError());
+        cur_bank_ = 1 - cur_bank_;
+        solved_   = true;
+        on_device_ = true;
+        branch_starts_uploaded_ = usual;
+
+        CUDA_MPC_CHECK(cudaEventRecord(caller_event_, stream_));
+        CUDA_MPC_CHECK(cudaStreamWaitEvent(stream, caller_event_, 0));
+    }
+
+    void allocate_device_io() {
+        if (d_usual_starts_) return;
+        if (!caller_event_)    CUDA_MPC_CHECK(cudaEventCreateWithFlags(&caller_event_, cudaEventDisableTiming));
+        if (!d_branch_starts_) CUDA_MPC_CHECK(cudaMalloc(&d_branch_starts_, (size_t)K_ * sizeof(int)));
+        if (!d_best_branch_) {
+            CUDA_MPC_CHECK(cudaMalloc(&d_best_branch_, sizeof(int)));
+            CUDA_MPC_CHECK(cudaMemset(d_best_branch_, 0, sizeof(int)));
+        }
+        if (!d_u_last_) CUDA_MPC_CHECK(cudaMalloc(&d_u_last_, NU_CTRL * sizeof(float)));
+        CUDA_MPC_CHECK(cudaMalloc(&d_usual_starts_, (size_t)K_ * sizeof(int)));
+    }
+
     void solve_into(const std::vector<float>& x_curr, const std::vector<float>& u_prev, float* u_opt) {
         if ((int)x_curr.size() < NX) {
             throw std::invalid_argument("[cuda_mpc] solve(): x_curr has " + std::to_string(x_curr.size()) +
                                         " entries, model needs NX = " + std::to_string(NX));
         }
+        if (on_device_) wait();
         const auto t0 = std::chrono::high_resolution_clock::now();
 
         prepare_problem_data();
@@ -1010,10 +1121,7 @@ private:
         if constexpr (MULTI) {
             run_branches(false);
             const double solve_ms = ms_since(t0);
-            branch_metrics_host_.assign(h_branch_metrics_, h_branch_metrics_ + K_);
-            for (int b = 0; b < K_; ++b) {
-                if (!is_finite(h_branch_metrics_[b].cost)) branch_start_[b] = BranchStart::Cold; // it diverged
-            }
+            keep_branch_metrics();
             if (!read_output(h_Output_, solve_ms, *h_best_branch_, u_prev.data(), (int)u_prev.size(), u_opt, stats_)) cold_state();
             return;
         }
@@ -1099,18 +1207,41 @@ private:
     // What the next solve finds in a branch: the plan of the last one, nothing usable, or a plan the user gave
     enum class BranchStart { Previous, Cold, Given };
 
+    // The start of a branch that has no plan to continue
+    BranchSeed cold_seed() const {
+        return opts_.initial_guess == InitialGuess::HoldState ? BranchSeed::HoldState : BranchSeed::Zero;
+    }
+
     // Where branch b starts the next solve (BranchSeed value or detail::BRANCH_GIVEN_PLAN)
     int branch_start(int b, bool batch) const {
-        const BranchSeed seed = batch ? BranchSeed::ShiftOwn : branch_configs_[b].seed;
+        const BranchSeed seed = !MULTI ? BranchSeed::ShiftBest : batch ? BranchSeed::ShiftOwn : branch_configs_[b].seed;
         if (seed == BranchSeed::SeedTrajectory) return (int)seed;
         if (branch_start_[b] == BranchStart::Given) return detail::BRANCH_GIVEN_PLAN;
         const bool shifts = seed == BranchSeed::ShiftBest || seed == BranchSeed::ShiftOwn;
         // The best plan is never a diverged one, so only the first solve finds none to shift
         const bool cold = first_solve_ || (branch_start_[b] == BranchStart::Cold && seed == BranchSeed::ShiftOwn);
-        if (shifts && (cold || opts_.warm_start == WarmStart::Off)) {
-            return (int)(opts_.initial_guess == InitialGuess::HoldState ? BranchSeed::HoldState : BranchSeed::Zero);
-        }
+        if (shifts && (cold || opts_.warm_start == WarmStart::Off)) return (int)cold_seed();
         return (int)seed;
+    }
+
+    // Tell the GPU where every branch starts this solve
+    void upload_starts(bool batch) {
+        std::vector<int> starts((size_t)K_);
+        for (int b = 0; b < K_; ++b) starts[b] = branch_start(b, batch);
+        if (starts != branch_starts_uploaded_) {
+            CUDA_MPC_CHECK(cudaMemcpyAsync(d_branch_starts_, starts.data(), (size_t)K_ * sizeof(int), cudaMemcpyHostToDevice, stream_));
+            branch_starts_uploaded_ = starts;
+        }
+        std::fill(branch_start_.begin(), branch_start_.end(), BranchStart::Previous);
+        first_solve_ = false;
+        plan_given_  = false;
+    }
+
+    void keep_branch_metrics() {
+        branch_metrics_host_.assign(h_branch_metrics_, h_branch_metrics_ + K_);
+        for (int b = 0; b < K_; ++b) {
+            if (!is_finite(h_branch_metrics_[b].cost)) branch_start_[b] = BranchStart::Cold; // it diverged
+        }
     }
 
     // One solve of all K > 1 branches from h_x0u0_ into the host outputs: solve() with batch = false (one
@@ -1122,16 +1253,7 @@ private:
         }
         if (!full_graphs_created_) capture_full_graphs();
 
-        std::vector<int> starts((size_t)K_);
-        for (int b = 0; b < K_; ++b) starts[b] = branch_start(b, batch);
-        if (starts != branch_starts_uploaded_) {
-            CUDA_MPC_CHECK(cudaMemcpyAsync(d_branch_starts_, starts.data(), (size_t)K_ * sizeof(int), cudaMemcpyHostToDevice, stream_));
-            branch_starts_uploaded_ = starts;
-        }
-        std::fill(branch_start_.begin(), branch_start_.end(), BranchStart::Previous);
-        first_solve_ = false;
-        plan_given_  = false;
-
+        upload_starts(batch);
         CUDA_MPC_CHECK(cudaGraphLaunch(full_instance_[cur_bank_], stream_));
         cur_bank_ = 1 - cur_bank_;
         solved_   = true;
@@ -1205,6 +1327,7 @@ public:
 
     // Predicted horizon of the winning branch, (N+1) x NX_BAR, unscaled (row-major)
     const float* predicted_trajectory() {
+        if (on_device_) wait();
         return branch_trajectory(stats_.best_branch);
     }
 
@@ -1359,7 +1482,7 @@ private:
         return deps[0];
     }
 
-    // Remember the node just captured on stream_ as taking parameters of kind at argument arg
+    // Remember a node just captured on stream_ as taking parameters of kind at argument arg
     template <typename... A>
     void note_param_node(void (*kfn)(A...), ParamKind kind, int arg) {
         if (arg < 0) throw std::runtime_error("[cuda_mpc] could not record a parameter node of the solver graph");
@@ -1396,11 +1519,14 @@ private:
         for (int b = 0; b < 2; ++b) {
             if (full_instance_[b]) { cudaGraphExecDestroy(full_instance_[b]); full_instance_[b] = nullptr; }
             if (full_graph_[b])    { cudaGraphDestroy(full_graph_[b]);        full_graph_[b]    = nullptr; }
+            if (device_instance_[b]) { cudaGraphExecDestroy(device_instance_[b]); device_instance_[b] = nullptr; }
+            if (device_graph_[b])    { cudaGraphDestroy(device_graph_[b]);        device_graph_[b]    = nullptr; }
             if (sqp_instance_[b])  { cudaGraphExecDestroy(sqp_instance_[b]);  sqp_instance_[b]  = nullptr; }
             if (sqp_graph_[b])     { cudaGraphDestroy(sqp_graph_[b]);         sqp_graph_[b]     = nullptr; }
             sqp_graphs_created_[b] = false;
         }
         full_graphs_created_ = false;
+        device_graphs_created_ = false;
     }
 
     // Blocks of a warm-start preparation pass of one trajectory (256 threads each)
@@ -1418,7 +1544,7 @@ private:
     template <int NU_FIXED>
     void launch_prep_branches(int src_b, int dst_b, detail::AdmmPrepMode admm_mode) {
         const bool batch = graphs_for_batch_;
-        const int  grace = (batch || opts_.warm_start == WarmStart::Off) ? -1 : branch_sel_.sqp_grace;
+        const int  grace = (!MULTI || batch || opts_.warm_start == WarmStart::Off) ? -1 : branch_sel_.sqp_grace;
         prep_branches_kernel<NX, NU_FIXED, NX_BAR, Constraint::COPIES, Constraint::PAIRS, N_GLOBAL><<<dim3(prep_blocks(), K_), 256, 0, stream_>>>(
             N_, d_branch_starts_, d_best_branch_, d_branch_metrics_, grace, admm_mode,
             d_x0u0_, batch ? NX + NU : 0,
@@ -1430,6 +1556,13 @@ private:
             d_Psi_[src_b], d_Psi_[dst_b]
         );
         CUDA_MPC_CHECK(cudaGetLastError());
+    }
+
+    void launch_prep_all_branches(int src_b, int dst_b, detail::AdmmPrepMode admm_mode) {
+        constexpr int NU_FIXED = (N_GLOBAL > 0 || N_AUX > 0 || (Traits::N_DUAL > 0 && !Traits::IS_LTI)) ? NU_CTRL : NU;
+        if (Traits::IS_LTI && Traits::N_DUAL > 0 && NU_FIXED != NU_CTRL && opts_.carry_passive_inputs)
+            launch_prep_branches<NU_CTRL>(src_b, dst_b, admm_mode);
+        else launch_prep_branches<NU_FIXED>(src_b, dst_b, admm_mode);
     }
 
     // Score all branches, one block each, then pick the winner
@@ -1679,7 +1812,6 @@ private:
             ? detail::AdmmPrepMode::Shift : detail::AdmmPrepMode::Zero;
         const bool   batch      = graphs_for_batch_;
         const size_t x0u0_bytes = (size_t)(batch ? K_ : 1) * (NX + NU) * sizeof(float);
-        constexpr int NU_FIXED  = (N_GLOBAL > 0 || N_AUX > 0 || (Traits::N_DUAL > 0 && !Traits::IS_LTI)) ? NU_CTRL : NU;
 
         try {
             for (int src_b = 0; src_b < 2; ++src_b) {
@@ -1687,9 +1819,7 @@ private:
                 capture_and_instantiate(full_graph_[src_b], full_instance_[src_b], [&]() {
                     CUDA_MPC_CHECK(cudaMemcpyAsync(d_x0u0_, h_x0u0_, x0u0_bytes, cudaMemcpyHostToDevice, stream_));
                     if constexpr (!MULTI) launch_prep_step(src_b, dst_b, traj_mode, admm_mode);
-                    else if (Traits::IS_LTI && Traits::N_DUAL > 0 && NU_FIXED != NU_CTRL && opts_.carry_passive_inputs)
-                        launch_prep_branches<NU_CTRL>(src_b, dst_b, admm_mode);
-                    else launch_prep_branches<NU_FIXED>(src_b, dst_b, admm_mode);
+                    else launch_prep_all_branches(src_b, dst_b, admm_mode);
 
                     record_sqp_iterations(cfg.kfn, cfg.smem, cfg.threads_per_block, dst_b);
 
@@ -1712,6 +1842,26 @@ private:
             throw;
         }
         full_graphs_created_ = true;
+    }
+
+    // The two graphs of solve_device and solve_batch_device: those of capture_full_graphs without the copies from and to
+    // the CPU. Where the branches start is read on the GPU, also with one branch.
+    void capture_device_graphs() {
+        const AdmmLaunchConfig cfg = prepare_admm_launch();
+        const auto admm_mode = (opts_.warm_start == WarmStart::Full) ? detail::AdmmPrepMode::Shift : detail::AdmmPrepMode::Zero;
+        try {
+            for (int src_b = 0; src_b < 2; ++src_b) {
+                capture_and_instantiate(device_graph_[src_b], device_instance_[src_b], [&]() {
+                    launch_prep_all_branches(src_b, 1 - src_b, admm_mode);
+                    record_sqp_iterations(cfg.kfn, cfg.smem, cfg.threads_per_block, 1 - src_b);
+                    if constexpr (MULTI) { if (!graphs_for_batch_) launch_branch_selection(1 - src_b); }
+                });
+            }
+        } catch (...) {
+            destroy_graph();
+            throw;
+        }
+        device_graphs_created_ = true;
     }
 
     // Lazily capture an SQP-only graph for bank b (K = 1; used only on HoldState step 0 or set_initial_trajectory)
@@ -2088,6 +2238,16 @@ private:
     std::vector<bool>          branch_ref_custom_;
     bool                       branch_ref_active_ = false;
     std::vector<BranchMetrics> branch_metrics_host_;
+
+    // solve_device and solve_batch_device (allocated at the first one)
+    cudaGraph_t      device_graph_[2]    = {nullptr, nullptr};
+    cudaGraphExec_t  device_instance_[2] = {nullptr, nullptr};
+    bool             device_graphs_created_ = false;
+    bool             on_device_      = false;   // the last solve was one of them, and wait() has not been called yet
+    cudaEvent_t      caller_event_   = nullptr;
+    int*             d_usual_starts_ = nullptr; // where each branch starts the next solve unless it diverges
+    std::vector<int> usual_starts_uploaded_;
+    float*           d_u_last_       = nullptr; // the last result of solve_device
 
     std::vector<float> ref_traj_, ref_unscaled_;
     std::vector<float> E_vec_, E_inv_vec_;
@@ -2711,10 +2871,20 @@ public:
         core_.solve(x_curr, u_prev, u_out);
     }
 
+    // solve and solve_batch in the caller's GPU memory, without waiting (see MPCSolverCore::solve_device)
+    void solve_device(const float* d_x, const float* d_u_prev, float* d_u_out, cudaStream_t stream = nullptr) {
+        core_.solve_device(d_x, d_u_prev, d_u_out, stream);
+    }
+    void solve_batch_device(const float* d_x, const float* d_u_prev, float* d_u_out, cudaStream_t stream = nullptr) {
+        core_.solve_batch_device(d_x, d_u_prev, d_u_out, stream);
+    }
+    std::vector<SolveStats> wait() { return core_.wait(); }
+
     const SolveStats& last_stats() const { return core_.last_stats(); }
 
     // Predicted horizon of the winning branch, (N+1) x NX_BAR, unscaled (the hidden entries left out)
     const float* predicted_trajectory() {
+        core_.wait();
         return branch_trajectory(core_.last_stats().best_branch);
     }
     // Predicted horizon of branch b (0..K-1), (N+1) x NX_BAR, unscaled (the hidden entries left out)

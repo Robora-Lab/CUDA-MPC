@@ -10,9 +10,11 @@ approximated by a quadratic one once per SQP iteration; the ADMM iterations stay
 """
 
 from dataclasses import dataclass
-from typing import List, Optional, Sequence
+from typing import Callable, List, Optional, Sequence, Union
 import hashlib
 import numpy as np
+
+from .functions import StageFunction
 
 
 class CostSpec:
@@ -43,7 +45,7 @@ class CostSpec:
 
 
 @dataclass
-class NonlinearCost(CostSpec):
+class NonlinearCost(StageFunction, CostSpec):
     """A sum of squares, for what should become zero (a position error, the distance to a path):
         L = 0.5 * sum_i weights[i] * r_i(x, u)^2
 
@@ -56,14 +58,16 @@ class NonlinearCost(CostSpec):
             (x_k, u_{k-1}), NX_BAR entries), x = w (state), u = w + NX (inputs), p (params array),
             glob and aux (the extra optimization variables, if the model has them), the constants NX, NU, NX_BAR,
             GLOBAL_OFFSET, AUX_OFFSET (where glob and aux start in w), and helper sq(v) = v * v.
+            Or a Python function of any of (x, u, glob, aux, w, p) that returns the M values.
         weights: M nonnegative weights (default: all 1.0).
         params: runtime parameters p[0..], changeable without recompiling.
         jacobian_body: optional C++ statements setting J[r * NX_BAR + c] = dr_r / dw_c (J is
-            pre-zeroed; same names as r_body). Without it, central finite differences are used.
+            pre-zeroed; same names as r_body). Without it, central finite differences are used, or the exact
+            derivatives if r_body is a Python function.
         n_params: size of the params array (default len(params)).
     """
     rows: int
-    r_body: str
+    r_body: Union[str, Callable]
     weights: Optional[Sequence[float]] = None
     params: Sequence[float] = ()
     jacobian_body: Optional[str] = None
@@ -88,11 +92,15 @@ class NonlinearCost(CostSpec):
             raise ValueError(f"NonlinearCost: n_params = {npar} < len(params) = {len(self.params)}")
         self.n_params = npar
 
+    _CODE = ("r_body", "jacobian_body", "r[{r}]", "J[{r} * NX_BAR + {c}]")
+
     def _struct_name(self, model_name: str) -> str:
-        key = f"{model_name}|{self.rows}|{self.n_params}|{self.r_body}|{self.jacobian_body}"
+        r_body, jacobian_body = self.code
+        key = f"{model_name}|{self.rows}|{self.n_params}|{r_body}|{jacobian_body}"
         return "NLCost_" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
 
     def cpp_preamble(self, model_name: str, nx_bar: int) -> str:
+        r_body, jacobian_body = self.code
         np_arr = max(1, self.n_params)
         names = f"""        using _Tr = cuda_mpc::ModelTraits<{model_name}>;
         constexpr int NX = _Tr::NX, NU = _Tr::NU, NX_BAR = _Tr::NX_BAR;
@@ -103,11 +111,11 @@ class NonlinearCost(CostSpec):
         (void)x; (void)u; (void)glob; (void)aux; (void)p;
         auto sq = [](float v) {{ return v * v; }}; (void)sq;"""
         jac = ""
-        if self.jacobian_body is not None:
+        if jacobian_body is not None:
             jac = f"""
     __host__ __device__ static void jacobian(const float* w, const Params& P, float* J) {{
 {names}
-{self.jacobian_body}
+{jacobian_body}
     }}"""
         return f"""
 struct {self._struct_name(model_name)} {{
@@ -119,7 +127,7 @@ struct {self._struct_name(model_name)} {{
     __host__ __device__ static float weight(int row, const Params& P) {{ return P.w[row]; }}
     __host__ __device__ static void residual(const float* w, const Params& P, float* r) {{
 {names}
-{self.r_body}
+{r_body}
     }}{jac}
 }};
 """
@@ -143,7 +151,7 @@ struct {self._struct_name(model_name)} {{
 
 
 @dataclass
-class ScalarNonlinearCost(CostSpec):
+class ScalarNonlinearCost(StageFunction, CostSpec):
     """Any smooth function L(x, u) as a cost, e.g. a reward (negative cost), a barrier or a learned value function.
     Where a sum of squares fits, NonlinearCost converges more reliably.
 
@@ -151,7 +159,9 @@ class ScalarNonlinearCost(CostSpec):
         eval_body: C++/CUDA statements that assign the scalar ``cost`` (float, initialized to 0.0f).
             Available names: w, x = w, u = w + NX, p = P.p, NX, NU, NX_BAR, sq(v), and the extra
             variables glob and aux, which start at w[GLOBAL_OFFSET] and w[AUX_OFFSET].
-        grad_body: optional C++ statements setting g[0..NX_BAR-1] (pre-zeroed); else central FD.
+            Or a Python function of any of (x, u, glob, aux, w, p) that returns the cost.
+        grad_body: optional C++ statements setting g[0..NX_BAR-1] (pre-zeroed); else central FD, or the
+            exact slope if eval_body is a Python function.
         hessian_body: optional C++ statements setting symmetric PSD H[r * NX_BAR + c] (pre-zeroed);
             without it only the slope is used, and reg.
         reg: holds each SQP iteration near the previous plan (default 0.0). Raise it when the plan jumps back and
@@ -159,7 +169,7 @@ class ScalarNonlinearCost(CostSpec):
         params: runtime parameters p[0..], changeable via set_cost_params / set_stage_cost_params.
         n_params: size of the params array (default len(params)).
     """
-    eval_body: str
+    eval_body: Union[str, Callable]
     grad_body: Optional[str] = None
     hessian_body: Optional[str] = None
     reg: float = 0.0
@@ -176,11 +186,15 @@ class ScalarNonlinearCost(CostSpec):
             raise ValueError(f"ScalarNonlinearCost: n_params = {npar} < len(params) = {len(self.params)}")
         self.n_params = npar
 
+    _CODE = ("eval_body", "grad_body", "cost", "g[{c}]")
+
     def _struct_name(self, model_name: str) -> str:
-        key = f"{model_name}|{self.n_params}|{self.eval_body}|{self.grad_body}|{self.hessian_body}"
+        eval_body, grad_body = self.code
+        key = f"{model_name}|{self.n_params}|{eval_body}|{grad_body}|{self.hessian_body}"
         return "NLScalarCost_" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
 
     def cpp_preamble(self, model_name: str, nx_bar: int) -> str:
+        eval_body, grad_body = self.code
         np_arr = max(1, self.n_params)
         names = f"""        using _Tr = cuda_mpc::ModelTraits<{model_name}>;
         constexpr int NX = _Tr::NX, NU = _Tr::NU, NX_BAR = _Tr::NX_BAR;
@@ -191,11 +205,11 @@ class ScalarNonlinearCost(CostSpec):
         (void)x; (void)u; (void)glob; (void)aux; (void)p;
         auto sq = [](float v) {{ return v * v; }}; (void)sq;"""
         grad = ""
-        if self.grad_body is not None:
+        if grad_body is not None:
             grad = f"""
     __host__ __device__ static void gradient(const float* w, const Params& P, float* g) {{
 {names}
-{self.grad_body}
+{grad_body}
     }}"""
         hess = ""
         if self.hessian_body is not None:
@@ -214,7 +228,7 @@ struct {self._struct_name(model_name)} {{
     __host__ __device__ static float eval(const float* w, const Params& P) {{
 {names}
         float cost = 0.0f;
-{self.eval_body}
+{eval_body}
         return cost;
     }}{grad}{hess}
 }};

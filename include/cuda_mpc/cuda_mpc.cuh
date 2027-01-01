@@ -27,5 +27,6 @@
 #include "kernels/linearization_kernels.cuh"
 #include "kernels/admm_kernels.cuh"
 #include "kernels/branch_kernels.cuh"
+#include "kernels/device_io_kernels.cuh"
 #include "solver.cuh"
 

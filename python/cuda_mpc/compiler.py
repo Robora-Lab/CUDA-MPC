@@ -27,6 +27,7 @@ import numpy as np
 
 from .constraints import Box, ConstraintSpec
 from .costs import CostSpec
+from .functions import StageFunction
 from .models import ModelSpec
 
 _PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
@@ -161,6 +162,26 @@ def _stats_dict(st: "_CSolveStats", cpu_ms: float) -> Dict[str, float]:
     }
 
 
+def _gpu_array(a, shape: tuple, name: str, written: bool = False) -> Tuple[int, int]:
+    """(address, stream) of a dense float32 GPU array of this shape, or with as many values if the shape has one entry."""
+    info = getattr(a, "__cuda_array_interface__", None)
+    if info is None:
+        raise TypeError(f"{name} must be a GPU array (with __cuda_array_interface__, e.g. a PyTorch tensor on a CUDA "
+                        f"device), got {type(a).__name__}; solve and solve_batch take arrays in CPU memory")
+    got, strides = tuple(info["shape"]), info.get("strides")
+    if info["typestr"] != "<f4":
+        raise TypeError(f"{name} must be float32, got type {info['typestr']}")
+    if got != shape and not (len(shape) == 1 and int(np.prod(got)) == shape[0]):
+        raise ValueError(f"{name}: expected shape {shape}, got {got}")
+    dense = tuple(4 * int(np.prod(got[i + 1:])) for i in range(len(got)))
+    if strides is not None and any(n > 1 and s != d for n, s, d in zip(got, strides, dense)):
+        raise ValueError(f"{name} must be contiguous (rows one after the other), got strides {tuple(strides)}")
+    ptr, read_only = info["data"]
+    if written and read_only:
+        raise ValueError(f"{name} is read-only")
+    return ptr, max(info.get("stream") or 0, 0)  # -1: there is no work to wait for
+
+
 def _choice(table, v, what):
     if v not in table:
         raise ValueError(f"SolverOptions.{what}: expected one of {', '.join(map(repr, table))}, got {v!r}")
@@ -227,21 +248,30 @@ class Plan(NamedTuple):
     aux: np.ndarray
 
 
+def _read_functions(specs: list, model: ModelSpec) -> list:
+    """specs, after the Python functions in them have been written as C++"""
+    for s in specs:
+        if isinstance(s, StageFunction):
+            s.read_function(model)
+    return specs
+
+
 class _Terms:
     """The constraints or nonlinear costs of a solver, by position or name, as they were last set."""
 
-    def __init__(self, what: str, specs, names: Optional[Sequence[str]]):
+    def __init__(self, what: str, specs, names: Optional[Sequence[str]], model: ModelSpec):
+        self.model = model
         self.what, self.specs, self.names = what, list(specs), list(names) if names else None
         self.chunks: List[np.ndarray] = []  # the packed parameters of each
 
     def in_order(self, specs, where: str) -> list:
         """A dict of specs as the list in compiled order; a list stays as it is."""
         if isinstance(specs, (list, tuple)) or not isinstance(specs, Mapping):
-            return list(specs)
+            return _read_functions(list(specs), self.model)
         if self.names is None or set(specs) != set(self.names):
             raise ValueError(f"{where}: expected the {self.what}s "
                              f"{self.names if self.names else 'as a list, as given to compile_solver'}, got {list(specs)}")
-        return [specs[n] for n in self.names]
+        return _read_functions([specs[n] for n in self.names], self.model)
 
     def changed(self, name: Union[str, int], values: dict) -> tuple:
         """(position, the spec there with some of its arguments changed)"""
@@ -255,7 +285,7 @@ class _Terms:
         for arg in values:
             if arg not in known:
                 raise ValueError(f"update_{self.what}: {type(spec).__name__} has no argument {arg!r}, only {known}")
-        return i, replace(spec, **values).at_nodes(spec.nodes)
+        return i, _read_functions([replace(spec, **values).at_nodes(spec.nodes)], self.model)[0]
 
 
 _STATUS = ("converged", "iteration_limit", "non_finite")  # cuda_mpc::SolveStatus order
@@ -266,6 +296,7 @@ class MPCSolver:
 
     Set up:            set_options, set_cost, set_reference
     In the loop:       solve, then plan for the planned states and inputs
+    On the GPU:        solve_device, solve_batch_device (PyTorch, JAX, CuPy, Warp, ... arrays), wait
     Start over:        reset, set_initial_trajectory
     Change at runtime: update_constraint (moving obstacles, new limits), update_cost, set_model_params (a new mass),
                        without recompiling
@@ -299,8 +330,8 @@ class MPCSolver:
         self.nx_bar = model.nx_bar
         self._constraints = [c.compiled_form() for c in constraints]
         self._costs = list(costs) if costs else []
-        self._cons_terms = _Terms("constraint", constraints, constraint_names)
-        self._cost_terms = _Terms("cost", self._costs, cost_names)
+        self._cons_terms = _Terms("constraint", constraints, constraint_names, model)
+        self._cost_terms = _Terms("cost", self._costs, cost_names, model)
 
         f32p = ctypes.POINTER(ctypes.c_float)
         vp = ctypes.c_void_p
@@ -439,6 +470,11 @@ class MPCSolver:
             vp, f32p, f32p, ctypes.c_int, f32p, ctypes.POINTER(_CSolveStats),
         ]
         self._lib.cmpc_solve_batch.restype = ctypes.c_int
+        self._lib.cmpc_solve_device.argtypes = [vp, vp, vp, vp, vp, ctypes.c_int]
+        self._lib.cmpc_solve_device.restype = ctypes.c_int
+        self._lib.cmpc_wait.argtypes = [vp, ctypes.POINTER(_CSolveStats)]
+        self._lib.cmpc_wait.restype = ctypes.c_int
+        self._device_batch = False  # the last solve in GPU memory was a batch
 
         self._opts = SolverOptions()
         self._branch_sel = BranchSelectorOptions()
@@ -1015,7 +1051,7 @@ class MPCSolver:
     def set_cost_params(self, costs: Union[CostSpec, Sequence[CostSpec], Mapping[str, CostSpec]]):
         """New parameters and weights for all nonlinear costs, without recompiling: the same costs as given to
         compile_solver, with other values. update_cost changes a single one."""
-        specs = [costs] if isinstance(costs, CostSpec) else self._cost_terms.in_order(costs, "set_cost_params")
+        specs = self._cost_terms.in_order([costs] if isinstance(costs, CostSpec) else costs, "set_cost_params")
         self._upload_cost_params(self._checked_cost_layout(specs, "set_cost_params"))
         self._cost_terms.specs = specs
 
@@ -1038,7 +1074,7 @@ class MPCSolver:
 
     def pack_cost_params(self, costs: Union[CostSpec, Sequence[CostSpec]]) -> np.ndarray:
         """Pack one node's nonlinear cost parameters into a row for set_stage_cost_params' fast path."""
-        specs = [costs] if isinstance(costs, CostSpec) else self._cost_terms.in_order(costs, "pack_cost_params")
+        specs = self._cost_terms.in_order([costs] if isinstance(costs, CostSpec) else costs, "pack_cost_params")
         return self._checked_cost_row(specs, "pack_cost_params", {})
 
     def set_stage_cost_params(self, per_node):
@@ -1323,6 +1359,55 @@ class MPCSolver:
         stats_list = [_stats_dict(st, cpu_ms) for st in st_arr]
         self._last_stats = stats_list[0]
         return u_out, stats_list
+
+    def solve_device(self, x_curr, u_prev=None, *, out, stream: Optional[int] = None):
+        """solve with GPU arrays, for a simulation or a policy on the same GPU: nothing is copied to the CPU and the
+        call does not wait for the result.
+
+            u = torch.zeros(nu, device="cuda")                     # or a CuPy, Warp, ... array
+            solver.solve_device(x, out=u)                          # u: the input to apply now
+            x = simulate(x, u)                                     # may follow at once: the GPU keeps the order
+
+        Args:
+            x_curr: the current state, NX values. Any float32 GPU array with __cuda_array_interface__ will do
+                (PyTorch, CuPy, JAX, Warp, Numba).
+            u_prev: the input applied before this step, NU_CTRL values. Default: what the last solve returned.
+            out: the array that the input to apply is written to, NU_CTRL values; may be u_prev.
+            stream: the CUDA stream (a number) your arrays are used in, if it is not the default one, e.g.
+                torch.cuda.current_stream().cuda_stream. The solve runs after the work already in it, and work that
+                is added later runs after the solve.
+
+        Returns out. wait() gives the statistics. If a result is not finite, out is u_prev and the next solve starts
+        cold, as with solve."""
+        self._solve_device("solve_device", x_curr, u_prev, out, stream, ())
+        return out
+
+    def solve_batch_device(self, x_batch, u_prev_batch, *, out, stream: Optional[int] = None):
+        """solve_batch with GPU arrays: K = num_branches states of shape (K, NX), the last inputs and out of shape
+        (K, NU_CTRL). See solve_device."""
+        if u_prev_batch is None:
+            raise ValueError("solve_batch_device: u_prev_batch is needed")
+        self._solve_device("solve_batch_device", x_batch, u_prev_batch, out, stream, (self.num_branches,))
+        return out
+
+    def _solve_device(self, name, x, u_prev, out, stream, batch: tuple):
+        x_ptr, x_stream = _gpu_array(x, batch + (self.nx,), f"{name}: x")
+        u_ptr, _ = (None, None) if u_prev is None else _gpu_array(u_prev, batch + (self.nu_ctrl,), f"{name}: u_prev")
+        out_ptr, _ = _gpu_array(out, batch + (self.nu_ctrl,), f"{name}: out", written=True)
+        self._check(self._lib.cmpc_solve_device(self._handle, x_ptr, u_ptr, out_ptr,
+                                                x_stream if stream is None else int(stream), len(batch)))
+        self._device_batch = len(batch) > 0
+
+    def wait(self) -> Union[Dict[str, float], List[Dict[str, float]]]:
+        """Wait until the last solve_device or solve_batch_device is done. Returns its statistics, as solve (a dict) or
+        solve_batch (a list of K dicts), but without solve_ms and freq_hz: the solve is not timed."""
+        st = (_CSolveStats * self.num_branches)()
+        self._check(self._lib.cmpc_wait(self._handle, st))
+        stats = [_stats_dict(s, 0.0) for s in (st if self._device_batch else st[:1])]
+        for s in stats:
+            del s["solve_ms"], s["solver_ms"], s["freq_hz"]
+        self._last_stats = stats[0]
+        return stats if self._device_batch else stats[0]
 
     def predicted_global(self) -> np.ndarray:
         """The global variables of the last solution, shape (N_GLOBAL,). With branches: of the winner."""
@@ -1803,6 +1888,7 @@ int cmpc_all_branch_trajs(void* h, float* out) {{ return cmpc_guard([&] {{
 }}); }}
 
 int cmpc_branch_metrics(void* h, CBranchMetrics* out, int k) {{ return cmpc_guard([&] {{
+    static_cast<PySolver*>(h)->wait();
     const auto& ms = static_cast<PySolver*>(h)->branch_metrics();
     const int n = std::min(k, (int)ms.size());
     for (int b = 0; b < n; ++b) {{
@@ -1829,6 +1915,16 @@ int cmpc_solve_batch(void* h, const float* x_batch, const float* u_prev_batch, i
     for (int b = 0; b < K; ++b) cmpc_fill_stats(sts[b], st_out + b);
 }}); }}
 
+int cmpc_solve_device(void* h, const float* x, const float* u_prev, float* u_out, void* stream, int batch) {{ return cmpc_guard([&] {{
+    auto* s = static_cast<PySolver*>(h);
+    if (batch) s->solve_batch_device(x, u_prev, u_out, static_cast<cudaStream_t>(stream));
+    else       s->solve_device(x, u_prev, u_out, static_cast<cudaStream_t>(stream));
+}}); }}
+
+int cmpc_wait(void* h, CSolveStats* st_out) {{ return cmpc_guard([&] {{
+    for (const auto& st : static_cast<PySolver*>(h)->wait()) cmpc_fill_stats(st, st_out++);
+}}); }}
+
 int cmpc_num_hidden() {{ return PySolver::NUM_HIDDEN; }}
 
 int cmpc_set_slack_rho(void* h, float rho) {{ return cmpc_guard([&] {{
@@ -1840,11 +1936,13 @@ int cmpc_predicted_traj_full(void* h, float* out) {{ return cmpc_guard([&] {{
 }}); }}
 
 int cmpc_predicted_global(void* h, float* out) {{ return cmpc_guard([&] {{
+    static_cast<PySolver*>(h)->wait();
     auto g = static_cast<PySolver*>(h)->predicted_global();
     if (!g.empty()) std::memcpy(out, g.data(), g.size() * sizeof(float));
 }}); }}
 
 int cmpc_branch_global(void* h, int branch, float* out) {{ return cmpc_guard([&] {{
+    static_cast<PySolver*>(h)->wait();
     auto g = static_cast<PySolver*>(h)->branch_global(branch);
     if (!g.empty()) std::memcpy(out, g.data(), g.size() * sizeof(float));
 }}); }}
@@ -1982,7 +2080,8 @@ def compile_solver(
     # Constraints with a cheaper equal form (e.g. a selection-type AffineSecondOrderCone, which is a
     # SecondOrderCone needing no slacks) are compiled in that form; slacks/duals that remaining
     # constraints need are placed (hidden) by the C++ MPCSolver
-    cons_list = [c.compiled_form() for c in cons_given]
+    cons_list = [c.compiled_form() for c in _read_functions(cons_given, model)]
+    _read_functions(cost_list, model)
 
     inc = include_dir or _DEFAULT_INCLUDE_DIR
     cdir = cache_dir or os.path.join(os.path.expanduser("~"), ".cache", "cuda_mpc_py")

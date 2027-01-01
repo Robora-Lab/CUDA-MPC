@@ -100,6 +100,7 @@ if(CUDA_MPC_BUILD_TESTS)
         test_multi_branch
         test_nonlinear_cost
         test_extra_vars
+        test_device_solve
     )
     foreach(T ${CUDA_MPC_TESTS})
         cuda_mpc_add_executable(${T} tests/${T}.cu "${CMAKE_BINARY_DIR}/tests")
@@ -126,6 +127,10 @@ if(CUDA_MPC_BUILD_TESTS)
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_nonlinear_cost_python.py)
         add_test(NAME python_extra_vars
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_extra_vars_python.py)
+        add_test(NAME python_device_solve
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_device_solve_python.py)
+        add_test(NAME python_functions
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_python_functions.py)
         add_test(NAME python_max_horizon
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_max_horizon.py)
         foreach(PYEX rocket_landing_py orbital_docking_py parallel_parking_py reverse_parking_rotated_py u_parking_homotopy_py racing_overtake_homotopy_py racing_overtake_curved_homotopy_py mpcc_racing_py drift_parking_py

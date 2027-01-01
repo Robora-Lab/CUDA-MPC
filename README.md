@@ -214,6 +214,17 @@ u, stats = solver.solve(x_curr=[35, -25, 60, -4, 3, -8], u_prev=[0, 0, 9.81])
 plan = solver.plan()                                                              # plan.x: N + 1 states, plan.u: N inputs
 ```
 
+The dynamics, and nonlinear constraints and costs, can also be Python functions. They are turned into C++ with exact derivatives when the solver is compiled ([`docs/python_functions.md`](docs/python_functions.md)):
+
+```python
+def dynamics(x, u, p):
+    return [x[3], x[4], x[5], u[0], u[1], u[2] - p.g]      # np.sin, np.where, @, ... work too
+
+rocket = cuda_mpc.ModelSpec(name="PointMassRocket", nx=6, nu=3, params_struct="float g = 9.81f;", dynamics_body=dynamics)
+```
+
+If your simulation or policy runs on the GPU, `solver.solve_device(x, out=u)` takes and fills PyTorch, CuPy, JAX or Warp arrays directly, without copies to the CPU ([`docs/gpu_arrays.md`](docs/gpu_arrays.md)).
+
 The Python examples come with the package (animations need `matplotlib`):
 
 ```python
@@ -514,6 +525,8 @@ docs/cost.md           Cost function: quadratic cost, nonlinear costs, changing 
 docs/constraints.md    Every constraint parameter
 docs/per_node.md       Costs and constraints that change along the horizon
 docs/extra_vars.md     Extra optimization variables: soft limits, the shortest time, the largest distance
+docs/python_functions.md   Dynamics, constraints and costs as Python functions
+docs/gpu_arrays.md     solve_device: states and inputs in GPU memory, e.g. PyTorch tensors
 docs/multi_branch.md   Multi-Branch MPC: solving from several starting plans at once, and solve_batch
 tests/                 C++ and Python tests; run_all_tests.py runs them all
 scripts/               generate_gifs.py

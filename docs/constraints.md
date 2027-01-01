@@ -110,6 +110,7 @@ g(z) \le 0, \qquad \text{for the disk} \quad g = r^2 - (p_x - c_x)^2 - (p_y - c_
 - `rows`: the number of inequalities.
 - `g_body`: C++ code that sets `g[0]`, ..., `g[rows - 1]`. It can use `x` (the state), `u` (the inputs), `w` (all of `z`), `p` (the values in `params`) and `sq(v)` for `v * v`.
 - `params`: numbers your code reads as `p[0]`, `p[1]`, ... (e.g. an obstacle's center and radius). They can change at runtime and per node.
+- `g_body` can also be a [Python function](python_functions.md), which comes with its exact derivatives.
 - `jacobian_body` (optional): C++ code that sets the derivatives `J[r * NX_BAR + c]` of row `r` with respect to entry `c`. Without it, finite differences are used.
 - C++: write a struct with `ROWS`, a `Params` struct, `eval(w, p, g)` and optionally `jacobian(w, p, J)`, and use `NonlinearInequalitySet<Model, YourStruct>` (see `constraints/nonlinear_constraint.cuh`).
 - Each SQP iteration replaces $g$ by its tangent half-planes at the current plan $\bar z$, $g(\bar z) + J (z - \bar z) \le 0$ with $J = \partial g / \partial z$, so the converged plan satisfies `g(z) <= 0`. It is most reliable for keep-out regions (outside a disk or ellipse), where every iterate stays feasible. For curved limits such as a speed cap or staying inside a disk, use `L2Ball` or a cone: the tangent approximation can make SQP cycle there.

@@ -96,7 +96,7 @@ u, stats = solver.solve(x, u)
 
 Nonlinear costs are **added** to the quadratic cost of `set_cost`. Set a weight in `Q` to 0 where the nonlinear cost takes over, as for the two joint angles here, and keep small weights on velocities and inputs so that the motion stays smooth.
 
-The body is C++ code that runs on the GPU. It can use:
+The body is C++ code that runs on the GPU, or a [Python function](python_functions.md) that is turned into it. It can use:
 
 | Name | Meaning |
 | --- | --- |
@@ -160,7 +160,7 @@ By default the solver knows only the slope of such a cost, not its curvature. Tw
 
 ### Derivatives
 
-The solver differentiates both kinds by central finite differences on the GPU. Your own formulas are more accurate and usually faster for long bodies:
+A [Python function](python_functions.md) comes with its exact derivatives. C++ code is differentiated by central finite differences on the GPU. Your own formulas are more accurate and usually faster for long bodies:
 
 | | Python | C++ | Sets |
 | --- | --- | --- | --- |

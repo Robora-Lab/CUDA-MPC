@@ -26,9 +26,11 @@ A constraint can be restricted to some horizon nodes with ``.at_nodes(...)``; it
 """
 
 from dataclasses import dataclass, field
-from typing import List, Optional, Sequence, Union
+from typing import Callable, List, Optional, Sequence, Union
 import hashlib
 import numpy as np
+
+from .functions import StageFunction
 
 
 class ConstraintSpec:
@@ -581,7 +583,7 @@ class SwarmCollision(ConstraintSpec):
 
 
 @dataclass
-class NonlinearInequality(ConstraintSpec):
+class NonlinearInequality(StageFunction, ConstraintSpec):
     """General nonlinear inequalities g(w; p) <= 0 (``rows`` rows), linearized once per SQP iteration.
 
     At each SQP iteration g and its Jacobian J are evaluated at the node's current trajectory w_bar and
@@ -600,14 +602,16 @@ class NonlinearInequality(ConstraintSpec):
             physical units, NX_BAR entries), x = w (state), u = w + NX (inputs), p (the params array),
             glob and aux (the extra optimization variables, if the model has them), the constants NX, NU, NX_BAR,
             GLOBAL_OFFSET, AUX_OFFSET (where glob and aux start in w), and the helper sq(v) = v * v.
+            Or a Python function of any of (x, u, glob, aux, w, p) that returns the M values.
         params: runtime parameters p[0..], changeable with set_constraint_params and per node with
             set_stage_constraint_params without recompiling (e.g. obstacle centers, radii).
         jacobian_body: optional C++ statements that set J[r * NX_BAR + c] = dg_r / dw_c (J is
-            pre-zeroed; same names as g_body). Without it, central finite differences of g_body are used.
+            pre-zeroed; same names as g_body). Without it, central finite differences of g_body are used,
+            or the exact derivatives if g_body is a Python function.
         n_params: size of the params array (default len(params)); set it to keep room for more values.
     """
     rows: int
-    g_body: str
+    g_body: Union[str, Callable]
     params: Sequence[float] = ()
     jacobian_body: Optional[str] = None
     n_params: Optional[int] = None
@@ -623,12 +627,15 @@ class NonlinearInequality(ConstraintSpec):
         self.n_params = npar
 
     _SET = "NonlinearInequalitySet"
+    _CODE = ("g_body", "jacobian_body", "g[{r}]", "J[{r} * NX_BAR + {c}]")
 
     def _struct_name(self, model_name: str) -> str:
-        key = f"{model_name}|{self.rows}|{self.n_params}|{self.g_body}|{self.jacobian_body}"
+        g_body, jacobian_body = self.code
+        key = f"{model_name}|{self.rows}|{self.n_params}|{g_body}|{jacobian_body}"
         return "NLIneq_" + hashlib.sha1(key.encode("utf-8")).hexdigest()[:12]
 
     def cpp_preamble(self, model_name: str, nx_bar: int) -> str:
+        g_body, jacobian_body = self.code
         np_arr = max(1, self.n_params)
         names = f"""        using _Tr = cuda_mpc::ModelTraits<{model_name}>;
         constexpr int NX = _Tr::NX, NU = _Tr::NU, NX_BAR = _Tr::NX_BAR;
@@ -639,11 +646,11 @@ class NonlinearInequality(ConstraintSpec):
         (void)x; (void)u; (void)glob; (void)aux; (void)p;
         auto sq = [](float v) {{ return v * v; }}; (void)sq;"""
         jac = ""
-        if self.jacobian_body is not None:
+        if jacobian_body is not None:
             jac = f"""
     __host__ __device__ static void jacobian(const float* w, const Params& P, float* J) {{
 {names}
-{self.jacobian_body}
+{jacobian_body}
     }}"""
         return f"""
 struct {self._struct_name(model_name)} {{
@@ -651,7 +658,7 @@ struct {self._struct_name(model_name)} {{
     struct Params {{ float p[{np_arr}] = {{}}; }};
     __host__ __device__ static void eval(const float* w, const Params& P, float* g) {{
 {names}
-{self.g_body}
+{g_body}
     }}{jac}
 }};
 """
