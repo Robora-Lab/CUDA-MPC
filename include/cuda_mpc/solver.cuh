@@ -1320,15 +1320,15 @@ private:
         CUDA_MPC_CHECK(cudaFuncSetAttribute(kfn, cudaFuncAttributeMaxDynamicSharedMemorySize, max_dyn_smem));
     }
 
-    // Kernel nodes of the captured graphs that take the model, constraint, or cost parameters by value
+    // Kernel nodes of the captured graphs that take the model, constraint or cost parameters by value (some take several)
     enum class ParamKind { ModelParams, ConstraintParams, CostParams };
     struct ParamNode {
         cudaGraphExec_t      exec;
         cudaGraphNode_t      node;
-        cudaKernelNodeParams kp;   // as captured; kp.kernelParams points at args
-        std::vector<void*>   args; // the captured argument values (owned by the graph); args[arg] is replaced
-        int                  arg;
-        ParamKind            kind;
+        cudaKernelNodeParams kp;      // as captured
+        std::vector<void*>   args;    // where each argument is read from: the captured value (owned by the graph), or
+                                      // model_params_ / constraint_params_ / cost_params_
+        bool                 takes[3]; // by ParamKind
     };
 
     template <typename... A>
@@ -1367,23 +1367,26 @@ private:
     }
 
     void add_param_node(cudaGraphNode_t node, int n_args, int arg, ParamKind kind) {
-        ParamNode pn{nullptr, node, {}, {}, arg, kind};
-        CUDA_MPC_CHECK(cudaGraphKernelNodeGetParams(node, &pn.kp));
-        pn.args.assign(pn.kp.kernelParams, pn.kp.kernelParams + n_args);
-        pn.kp.extra = nullptr;
-        param_nodes_.push_back(std::move(pn));
+        if (param_nodes_.empty() || param_nodes_.back().node != node) {
+            ParamNode pn{nullptr, node, {}, {}, {}};
+            CUDA_MPC_CHECK(cudaGraphKernelNodeGetParams(node, &pn.kp));
+            pn.args.assign(pn.kp.kernelParams, pn.kp.kernelParams + n_args);
+            pn.kp.extra = nullptr;
+            param_nodes_.push_back(std::move(pn));
+        }
+        ParamNode& pn = param_nodes_.back();
+        pn.takes[(int)kind] = true;
+        pn.args[arg] = (kind == ParamKind::ModelParams)      ? (void*)&model_params_
+                     : (kind == ParamKind::ConstraintParams) ? (void*)&constraint_params_
+                                                             : (void*)&cost_params_;
     }
 
-    // Point the parameter argument of the recorded nodes across all instantiated graphs at current host values
+    // Give the nodes that take parameters of kind, in all instantiated graphs, the current values (before the first
+    // capture there are none: it takes them itself)
     void update_graph_params(ParamKind kind) {
-        if (param_nodes_.empty()) return; // the next capture takes the new values
-        void* value = (kind == ParamKind::ModelParams)      ? (void*)&model_params_
-                    : (kind == ParamKind::ConstraintParams) ? (void*)&constraint_params_
-                                                            : (void*)&cost_params_;
         for (ParamNode& pn : param_nodes_) {
-            if (pn.kind != kind || !pn.exec) continue;
-            pn.args[pn.arg] = value; // the instance copies the values
-            pn.kp.kernelParams = pn.args.data();
+            if (!pn.takes[(int)kind] || !pn.exec) continue;
+            pn.kp.kernelParams = pn.args.data(); // the instance copies the values
             CUDA_MPC_CHECK(cudaGraphExecKernelNodeSetParams(pn.exec, pn.node, &pn.kp));
         }
     }

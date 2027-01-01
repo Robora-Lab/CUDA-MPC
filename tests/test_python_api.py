@@ -169,6 +169,23 @@ def test_affine_cone():
     same("cone compiled as a SecondOrderCone", drive(a), drive(b))
 
 
+def test_one_after_the_other():
+    """Changes of the model, a constraint and a cost between two solves: a GPU kernel may take the parameters of several."""
+    for branches in (1, 2):
+        plans = []
+        for solved in (True, False):
+            s = setup(cuda_mpc.compile_solver(cart(), N=30, constraints=constraints(cart()), costs=goal(), num_branches=branches))
+            if solved:
+                s.solve(X0, [0.0, 0.0])
+            s.set_model_params(m=1.5)
+            s.update_constraint("disk", params=[1.0, 0.5, 0.3])
+            s.update_cost("goal", params=[1.5, 1.0])
+            s.reset()
+            s.solve(X0, [0.0, 0.0])
+            plans.append(s.predicted_trajectory())
+        same(f"model, constraint, cost changed after a solve, {branches} branch(es)", *plans)
+
+
 def test_model_params():
     kw = dict(N=30, constraints=cuda_mpc.Box(u_min=[-3.0, -3.0], u_max=[3.0, 3.0]))
     for what, flags, more in (("", {}, {}), (", linear model", {"is_lti": True}, {}), (", 2 branches", {}, {"num_branches": 2})):
