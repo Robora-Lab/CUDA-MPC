@@ -26,7 +26,7 @@ cart = cuda_mpc.ModelSpec(
     dynamics_body="dx[0] = x[1]; dx[1] = u[0];",   # C++ code: dx/dt from x and u
 )
 solver = cuda_mpc.compile_solver(cart, N=50, constraints=[cuda_mpc.Box(u_min=[-2.0], u_max=[2.0])])
-solver.set_options(dt=0.05, admm_iterations=500, rho=20.0)
+solver.set_options(dt=0.05, admm_iterations=500, rho=20.0, exit_tol=1e-5, rel_tol=1e-5)
 solver.set_cost(Q=[10.0, 1.0], R=[0.1])
 solver.set_reference([1.0, 0.0])                   # move 1 m and stop
 
