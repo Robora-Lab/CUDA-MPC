@@ -44,7 +44,7 @@ In C++ the solver is a `MultiBranchMPCSolver`, with the same functions as `MPCSo
 
 ```cpp
 cuda_mpc::MultiBranchMPCSolver<Model, Constraints> solver(56, 3);  // N = 56, K = 3
-solver.set_branch_seed_trajectory(1, plan_left);                   // (N + 1) rows of NX + NU
+solver.set_branch_seed_trajectory(1, plan_left);                   // (N + 1) * NX states; inputs are optional
 solver.set_branch_seed_trajectory(2, plan_right);
 
 solver.solve(x, u, u);
@@ -88,8 +88,20 @@ A branch that diverges starts afresh in the next solve.
 
 1. Every branch is checked on the nonlinear problem: dynamics, bounds and constraints, in physical units. A branch within the tolerances is *feasible*.
 2. The feasible branch with the lowest cost wins. The cost is always the one you set, against the shared reference.
-3. The previous winner stays unless another branch is at least 2% cheaper (`switch_margin`), so the plan does not jump between two equally good ways.
+3. The previous winner $b_{\mathrm{prev}}$, if feasible, stays unless another branch is at least 2% cheaper (`switch_margin`), so the plan does not jump between two equally good ways.
 4. If no branch is feasible, the one with the lowest cost plus a large penalty on its violations wins.
+
+With $J_b$ the cost of branch $b$, a feasible branch replaces a feasible previous winner only if
+
+```math
+J_b < (1 - \mathtt{switch\_margin}) \, J_{b_{\mathrm{prev}}},
+```
+
+and the score of step 4 is
+
+```math
+J_b + \mathtt{infeasibility\_weight} \cdot (\mathtt{prim\_rms} + \mathtt{dyn\_defect} + \mathtt{box\_viol} + \mathtt{cons\_viol}).
+```
 
 `solver.branch_metrics()` returns the numbers behind the choice for each branch: `cost`, `feasible`, `prim_rms`, `dyn_defect`, `box_viol`, `cons_viol` and `iters`. `solver.all_branch_trajectories()` returns all plans, shape `(K, N + 1, NX + NU)`.
 

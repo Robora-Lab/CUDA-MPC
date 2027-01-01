@@ -1,6 +1,10 @@
 # Cost function
 
-The cost describes the goal of the plan. It is the sum of a quadratic cost, which compares states and inputs with a reference, and of any nonlinear costs that you write yourself. You can use either or both.
+The cost describes the goal of the plan. It is the sum of a quadratic cost, which compares states and inputs with a reference, and of any nonlinear costs that you write yourself. You can use either or both:
+
+```math
+J = \sum_{k=1}^{N} \Big( \underbrace{\ell_k(x_k, u_{k-1})}_{\text{quadratic cost}} + \underbrace{L(x_k, u_{k-1})}_{\text{nonlinear costs}} \Big)
+```
 
 - [Quadratic cost](#quadratic-cost)
 - [Nonlinear costs](#nonlinear-costs)
@@ -30,11 +34,11 @@ solver.set_reference({1.0f, 0.0f});
 
 Together they stand for
 
-\[
-\tfrac12 \sum_{k=1}^{N} \Big( \lVert x_k - x^{\mathrm{ref}} \rVert_{Q_k}^2 + \lVert u_{k-1} - u^{\mathrm{ref}} \rVert_{R}^2 + \lVert u_{k-1} - u_{k-2} \rVert_{W_{du}}^2 \Big),
-\]
+```math
+\sum_{k=1}^{N} \ell_k = \tfrac12 \sum_{k=1}^{N} \Big( \lVert x_k - x^{\mathrm{ref}} \rVert_{Q_k}^2 + \lVert u_{k-1} - u^{\mathrm{ref}} \rVert_{R}^2 + \lVert u_{k-1} - u_{k-2} \rVert_{W_{du}}^2 \Big),
+```
 
-where \(Q_k\) is `Q`, except at the last step, where it is `Q_terminal`. The input before the first one is `u_prev`.
+where $Q_k$ is `Q`, except at the last step, where it is `Q_terminal`. The input before the first one is `u_prev`. A weighted norm is a sum over the entries, $\lVert v \rVert_Q^2 = \sum_i Q_i v_i^2$.
 
 | Weight | Values | Weighs | Default |
 | --- | --- | --- | --- |
@@ -61,7 +65,15 @@ A reference is enough when you know what every state should be. Often you know o
 
 ### Quick start
 
-A two-link arm should hold its hand at a point. The cost is the squared distance between the two, written as residuals `r` that should become zero:
+A two-link arm should hold its hand at a point. The cost is the squared distance between the two,
+
+```math
+L(x) = \tfrac12 \cdot 25 \, r_1(x)^2 + \tfrac12 \cdot 25 \, r_2(x)^2,
+\qquad
+r(x) = \begin{bmatrix} l_1 \cos x_0 + l_2 \cos(x_0 + x_1) - x^{\mathrm{goal}} \\ l_1 \sin x_0 + l_2 \sin(x_0 + x_1) - y^{\mathrm{goal}} \end{bmatrix},
+```
+
+where $x_0$ and $x_1$ are the joint angles. In code, `r` holds the two residuals that should become zero:
 
 ```python
 hand = cuda_mpc.NonlinearCost(
@@ -120,13 +132,19 @@ For several branches, use `cuda_mpc::MultiBranchMPCSolver<Arm, Constraints, Hand
 
 **`NonlinearCost`: a sum of squares.** Use it whenever something should become zero: a position error, the distance to a path, a difference of angles.
 
-\[
-L(w) = \tfrac12 \sum_i \mathrm{weight}_i \; r_i(w)^2
-\]
+```math
+L(w) = \tfrac12 \sum_{i} W_i \, r_i(w)^2, \qquad W_i \ge 0
+```
 
-It is the more reliable of the two, because its quadratic approximation always curves upward. For an angle use `sinf(0.5f * (x[2] - p[0]))` as the residual: it does not jump at 180°.
+Here $w = (x, u)$ is the state and input of a node, $r_i$ are your residuals (`r_body`) and $W_i$ the `weights`. It is the more reliable of the two, because its quadratic approximation always curves upward. For an angle use `sinf(0.5f * (x[2] - p[0]))` as the residual: it does not jump at 180°.
 
-**`ScalarNonlinearCost`: any smooth function.** Use it for what is not a sum of squares, such as a reward (a negative cost), a barrier or a learned value function. The body sets `cost`:
+**`ScalarNonlinearCost`: any smooth function.** Use it for what is not a sum of squares, such as a reward (a negative cost), a barrier or a learned value function. Two examples are a reward for speed $v$ and a cost that is lowest when an angle $\theta$ is zero:
+
+```math
+L_{\mathrm{progress}} = -p_0 \, v, \qquad L_{\mathrm{upright}} = p_0 \, (1 - \cos\theta)
+```
+
+The body sets `cost`:
 
 ```python
 progress = cuda_mpc.ScalarNonlinearCost(          # a reward for speed
@@ -137,7 +155,7 @@ upright = cuda_mpc.ScalarNonlinearCost(
 
 By default the solver knows only the slope of such a cost, not its curvature. Two options add it:
 
-- `reg` holds each SQP iteration near the previous plan. It makes the steps smaller, not the solution different: the term is zero once the plan stops changing.
+- `reg` adds $\tfrac12 \mathrm{reg} \lVert w - \bar w \rVert^2$, which holds each SQP iteration near the previous plan $\bar w$. It makes the steps smaller, not the solution different: the term is zero once the plan stops changing.
 - `hessian_body` gives the second derivatives, `H[i * NX_BAR + j]`. They must not curve downward (positive semidefinite); leave a part that does out, or cover it with `reg`.
 
 ### Derivatives
@@ -154,16 +172,17 @@ The arrays start at zero, so only nonzero entries have to be set.
 
 ### Several costs
 
-Several costs are a list in Python, `costs=[hand, upright]`, and a `cuda_mpc::CompositeCost<Model, Cost1, Cost2>` in C++, where `params.get<0>()` are the parameters of the first.
+Several costs are a list in Python, `costs=[hand, upright]`, and a `cuda_mpc::CompositeCost<Model, Cost1, Cost2>` in C++, where `params.get<0>()` are the parameters of the first. They add up: $L = L_1 + L_2 + \dots$
 
 ## Changing a cost between solves
 
 Call `set_cost` and `set_reference` again at any time. The code of a nonlinear cost is compiled in, but its parameters, weights and `reg` can change too, without recompiling:
 
 ```python
-hand.params = [0.5, 1.3, 1.0, 0.8]               # a new target
-solver.set_cost_params([hand])
+solver.update_cost(0, params=[0.5, 1.3, 1.0, 0.8])    # a new target for the first cost
 ```
+
+With `costs={"hand": hand}` it is `update_cost("hand", params=...)`. `set_cost_params([hand])` sets all costs at once.
 
 They can also differ along the horizon. This is how the Franka arm follows a moving target:
 
@@ -178,11 +197,17 @@ solver.set_stage_cost_params(rows)
 | --- | --- | --- | --- |
 | Quadratic weights per node | `set_stage_cost(Q, R)` | `set_stage_cost(Q, R)` | `clear_stage_cost()` |
 | Reference per node | `set_reference_trajectory(x_ref, u_ref)` | `set_reference_trajectory(x_ref, u_ref)` | `set_reference(x_ref, u_ref)` |
-| Parameters, the same at all nodes | `set_cost_params(costs)` | `set_cost_params(params)` | |
+| Parameters, the same at all nodes | `update_cost(name, ...)`, `set_cost_params(costs)` | `set_cost_params(params)` | |
 | Parameters per node | `set_stage_cost_params(rows)`, or a list of costs per node | `set_stage_cost_params(vector)` | `clear_stage_cost_params()` |
 | Nodes where a cost counts | `cost.at_nodes([N])` before compiling, or `set_stage_cost_mask(mask)` | `set_stage_cost_mask(bits)` | `clear_stage_cost_mask()` |
 
-A cost at the last node only, `cost.at_nodes([N])`, is a *terminal cost*. Node 0 is the present state, which cannot change, so costs count from node 1.
+A cost at the last node only, `cost.at_nodes([N])`, is a *terminal cost*. Node 0 is the present state, which cannot change, so costs count from node 1. With everything that can vary along the horizon written out, the cost is
+
+```math
+J = \sum_{k=1}^{N} \Big( \tfrac12 \lVert x_k - x^{\mathrm{ref}}_k \rVert_{Q_k}^2 + \tfrac12 \lVert u_{k-1} - u^{\mathrm{ref}}_k \rVert_{R_k}^2 + \tfrac12 \lVert u_{k-1} - u_{k-2} \rVert_{W_{du}}^2 + \sum_{c} m_{c,k} \, L_c(x_k, u_{k-1};\, p_{c,k}) \Big),
+```
+
+where $p_{c,k}$ are the parameters of cost $c$ at node $k$, and $m_{c,k}$ is 1 where the cost counts and 0 elsewhere.
 
 ## Together with other features
 
@@ -199,17 +224,17 @@ A cost at the last node only, `cost.at_nodes([N])`, is a *terminal cost*. Node 0
 
 ## How it works
 
-ADMM solves quadratic problems. So once per SQP iteration, a nonlinear cost is replaced by a quadratic one that has the same slope at the current plan \(\bar w\):
+ADMM solves quadratic problems. So once per SQP iteration, a nonlinear cost is replaced by a quadratic one that has the same slope at the current plan $\bar w$:
 
-\[
+```math
 L(w) \approx L(\bar w) + g^\top (w - \bar w) + \tfrac12 (w - \bar w)^\top H \, (w - \bar w)
-\]
+```
 
-For a sum of squares, \(g = J^\top W r\) and \(H = J^\top W J\), where \(J\) are the derivatives of the residuals and \(W\) the weights (the Gauss-Newton method). For a scalar cost, \(g\) is the gradient and \(H\) your `hessian_body` plus `reg` on the diagonal. When the plan stops changing, \(w = \bar w\) and only the true slope \(g\) is left. The solution therefore satisfies the optimality conditions of the real cost, whatever \(H\) was.
+For a sum of squares, $g = J^\top W r$ and $H = J^\top W J$, where $J$ are the derivatives of the residuals and $W$ the weights (the Gauss-Newton method). For a scalar cost, $g$ is the gradient and $H$ your `hessian_body` plus `reg` on the diagonal. When the plan stops changing, $w = \bar w$ and only the true slope $g$ is left. The solution therefore satisfies the optimality conditions of the real cost, whatever $H$ was.
 
 Both parts go where the solver already has a place for them:
 
-1. The kernel that linearizes the dynamics adds \(H\) to the matrix of the time step, just before inverting it as always.
-2. The ADMM kernel adds \(H \bar w - g\) once to its linear term, before the iterations start.
+1. The kernel that linearizes the dynamics adds $H$ to the matrix of the time step, just before inverting it as always.
+2. The ADMM kernel adds $H \bar w - g$ once to its linear term, before the iterations start.
 
 The iterations themselves do not change: no extra computation, no extra on-chip memory. A solver without nonlinear costs is compiled without any of this.

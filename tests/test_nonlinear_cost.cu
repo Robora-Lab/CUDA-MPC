@@ -345,7 +345,7 @@ static bool run_quad_equiv_case(const char* label, bool anisotropic) {
     cuda_mpc::MPCSolver<Model, cuda_mpc::BoxConstraint<Model>, false, Cost> s_nl(N);
     s_nl.set_cost_params(cp);
 
-    cuda_mpc::SolverOptions o;
+    cuda_mpc::SolverOptions o; o.exit_tol = o.rel_tol = 0.0f;
     o.sqp_iterations = 4;
     o.admm_iterations = 3000;
     o.dt = 0.08f;
@@ -399,7 +399,7 @@ static bool run_kkt_stationarity_case(const char* label, const typename Cost::Pa
     cuda_mpc::MPCSolver<TwoLinkArm, cuda_mpc::BoxConstraint<TwoLinkArm>, false, Cost> solver(N);
     solver.set_cost_params(cp);
 
-    cuda_mpc::SolverOptions o;
+    cuda_mpc::SolverOptions o; o.exit_tol = o.rel_tol = 0.0f;
     o.sqp_iterations = sqp_iters;
     o.admm_iterations = 2500;
     o.dt = dt;
@@ -523,7 +523,7 @@ static bool test_runtime_and_mask() {
     mask[N] = 3u;
     solver.set_stage_cost_mask(mask);
 
-    cuda_mpc::SolverOptions o;
+    cuda_mpc::SolverOptions o; o.exit_tol = o.rel_tol = 0.0f;
     o.sqp_iterations = 10; o.admm_iterations = 1000; o.dt = 0.08f; o.rho = 15.0f;
     solver.set_options(o);
     solver.set_cost({{0.0f, 0.0f, 0.3f, 0.3f}, {0.1f, 0.1f}});
@@ -573,7 +573,7 @@ static bool test_lti_nonlinear_cost() {
     cuda_mpc::MPCSolver<PointMassLTI, cuda_mpc::BoxConstraint<PointMassLTI>, false, OrbitCost> solver(N);
     solver.set_cost_params(OrbitResidual::Params{1.5f, 30.0f, 5.0f, 1.5f});
 
-    cuda_mpc::SolverOptions o;
+    cuda_mpc::SolverOptions o; o.exit_tol = o.rel_tol = 0.0f;
     o.sqp_iterations = 10; o.admm_iterations = 1200; o.dt = 0.08f; o.rho = 15.0f;
     solver.set_options(o);
     solver.set_cost({{0.0f, 0.0f, 0.3f, 0.3f}, {0.1f, 0.1f}});
@@ -609,7 +609,7 @@ static bool test_obca_lifted_nonlinear_cost() {
     solver.set_constraint_params(op);
     solver.set_cost_params(CarPoseResidual::Params{4.0f, 0.0f, 0.0f, 3.0f, 1.0f});
 
-    cuda_mpc::SolverOptions o;
+    cuda_mpc::SolverOptions o; o.exit_tol = o.rel_tol = 0.0f;
     o.sqp_iterations = 8; o.admm_iterations = 1500; o.dt = 0.1f; o.rho = 300.0f;
     solver.set_options(o);
     solver.set_cost({{0.0f, 0.0f, 0.0f, 0.2f}, {0.2f, 0.2f}});
@@ -649,7 +649,7 @@ static bool test_multi_branch_nonlinear_cost() {
     cuda_mpc::MultiBranchMPCSolver<Cart1D, cuda_mpc::BoxConstraint<Cart1D>, WellCost> solver(N, K);
     solver.set_cost_params(DoubleWellCost::Params{8.0f});
 
-    cuda_mpc::SolverOptions o;
+    cuda_mpc::SolverOptions o; o.exit_tol = o.rel_tol = 0.0f;
     o.sqp_iterations = 12; o.admm_iterations = 1000; o.dt = 0.08f; o.rho = 10.0f;
     solver.set_options(o);
     // Zero quadratic cost: branch selection MUST rely on true nonlinear cost!
@@ -685,7 +685,7 @@ static bool test_warp_lin_nonlinear_cost() {
     cuda_mpc::MPCSolver<HighDimNL, cuda_mpc::BoxConstraint<HighDimNL>, false, HDCost> solver(N);
     solver.set_cost_params(HighDimResidual::Params{1.2f, -0.7f, 0.5f, 15.0f});
 
-    cuda_mpc::SolverOptions o;
+    cuda_mpc::SolverOptions o; o.exit_tol = o.rel_tol = 0.0f;
     o.sqp_iterations = 8; o.admm_iterations = 1000; o.dt = 0.08f; o.rho = 15.0f;
     solver.set_options(o);
     std::vector<float> Qx(10, 0.2f), Ru(4, 0.1f);

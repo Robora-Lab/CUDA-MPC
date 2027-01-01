@@ -59,7 +59,7 @@ def main():
 
     example = {}
     exec(textwrap.dedent(doc[doc.index("    import cuda_mpc"):doc.index("\nConstraints\n")]), example)
-    end = example["plan"][-1]
+    end = example["plan"].x[-1]
     ok &= _report("example of help(cuda_mpc)", example["stats"]["status"] == "converged" and abs(end[0] - 1.0) < 0.05,
                   f"ends at {end[0]:.3f} m")
 

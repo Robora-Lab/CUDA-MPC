@@ -20,8 +20,9 @@ import re
 import shutil
 import subprocess
 import time
-from dataclasses import dataclass, replace
-from typing import Dict, List, Optional, Sequence, Tuple, Union
+import warnings
+from dataclasses import dataclass, fields, replace
+from typing import Dict, List, Mapping, NamedTuple, Optional, Sequence, Tuple, Union
 import numpy as np
 
 from .constraints import Box, ConstraintSpec
@@ -212,6 +213,51 @@ class _CBranchMetrics(ctypes.Structure):
     ]
 
 
+class Plan(NamedTuple):
+    """The plan of the last solve, as MPCSolver.plan returns it.
+
+    x: the states at nodes 0..N, shape (N + 1, NX); x[0] is the current state.
+    u: the planned inputs, shape (N, NU_CTRL); u[k] leads from x[k] to x[k + 1].
+    glob: the variables with one value for the whole horizon, shape (N_GLOBAL,).
+    aux: the variables with one value per step, shape (N, N_AUX); aux[k] belongs to x[k + 1].
+    """
+    x: np.ndarray
+    u: np.ndarray
+    glob: np.ndarray
+    aux: np.ndarray
+
+
+class _Terms:
+    """The constraints or nonlinear costs of a solver, by position or name, as they were last set."""
+
+    def __init__(self, what: str, specs, names: Optional[Sequence[str]]):
+        self.what, self.specs, self.names = what, list(specs), list(names) if names else None
+        self.chunks: List[np.ndarray] = []  # the packed parameters of each
+
+    def in_order(self, specs, where: str) -> list:
+        """A dict of specs as the list in compiled order; a list stays as it is."""
+        if isinstance(specs, (list, tuple)) or not isinstance(specs, Mapping):
+            return list(specs)
+        if self.names is None or set(specs) != set(self.names):
+            raise ValueError(f"{where}: expected the {self.what}s "
+                             f"{self.names if self.names else 'as a list, as given to compile_solver'}, got {list(specs)}")
+        return [specs[n] for n in self.names]
+
+    def changed(self, name: Union[str, int], values: dict) -> tuple:
+        """(position, the spec there with some of its arguments changed)"""
+        keys = self.names if isinstance(name, str) else range(len(self.specs))
+        if not keys or name not in keys:
+            known = f"the names are {self.names}" if self.names else f"it has {len(self.specs)}, without names: give a position"
+            raise ValueError(f"update_{self.what}: no {self.what} {name!r} in this solver ({known})")
+        i = keys.index(name)
+        spec = self.specs[i]
+        known = [f.name for f in fields(spec)]
+        for arg in values:
+            if arg not in known:
+                raise ValueError(f"update_{self.what}: {type(spec).__name__} has no argument {arg!r}, only {known}")
+        return i, replace(spec, **values).at_nodes(spec.nodes)
+
+
 _STATUS = ("converged", "iteration_limit", "non_finite")  # cuda_mpc::SolveStatus order
 
 
@@ -219,9 +265,10 @@ class MPCSolver:
     """A compiled solver, returned by compile_solver. NX and NU are the model's numbers of states and inputs.
 
     Set up:            set_options, set_cost, set_reference
-    In the loop:       solve, then predicted_trajectory for the whole plan
+    In the loop:       solve, then plan for the planned states and inputs
     Start over:        reset, set_initial_trajectory
-    Change at runtime: set_constraint_params (moving obstacles, new limits), without recompiling
+    Change at runtime: update_constraint (moving obstacles, new limits), update_cost, set_model_params (a new mass),
+                       without recompiling
     Per time step:     set_reference_trajectory, set_stage_cost, set_stage_constraint_params,
                        set_stage_constraint_mask
     """
@@ -234,6 +281,8 @@ class MPCSolver:
         constraints: List[ConstraintSpec],
         num_branches: int = 1,
         costs: Optional[List[CostSpec]] = None,
+        constraint_names: Optional[Sequence[str]] = None,
+        cost_names: Optional[Sequence[str]] = None,
     ):
         self._lib = lib
         self.N = int(N)
@@ -248,8 +297,10 @@ class MPCSolver:
         self.global_offset = model.global_offset
         self.aux_offset = model.aux_offset
         self.nx_bar = model.nx_bar
-        self._constraints = list(constraints)
+        self._constraints = [c.compiled_form() for c in constraints]
         self._costs = list(costs) if costs else []
+        self._cons_terms = _Terms("constraint", constraints, constraint_names)
+        self._cost_terms = _Terms("cost", self._costs, cost_names)
 
         f32p = ctypes.POINTER(ctypes.c_float)
         vp = ctypes.c_void_p
@@ -296,6 +347,14 @@ class MPCSolver:
 
         self._lib.cmpc_set_constraint_params.argtypes = [vp, f32p, ctypes.c_int]
         self._lib.cmpc_set_constraint_params.restype = ctypes.c_int
+
+        f64p = ctypes.POINTER(ctypes.c_double)
+        self._lib.cmpc_num_model_params.argtypes = []
+        self._lib.cmpc_num_model_params.restype = ctypes.c_int
+        self._lib.cmpc_default_model_params.argtypes = [f64p, ctypes.POINTER(ctypes.c_int)]
+        self._lib.cmpc_default_model_params.restype = None
+        self._lib.cmpc_set_model_params.argtypes = [vp, f64p]
+        self._lib.cmpc_set_model_params.restype = ctypes.c_int
 
         self._lib.cmpc_set_constant_ref.argtypes = [vp, f32p, ctypes.c_int]
         self._lib.cmpc_set_constant_ref.restype = ctypes.c_int
@@ -383,9 +442,17 @@ class MPCSolver:
 
         self._opts = SolverOptions()
         self._branch_sel = BranchSelectorOptions()
+        self._branch_cfgs = [BranchConfig("shift_best" if b == 0 else "shift_own") for b in range(self.num_branches)]
         self._front_R = None  # set_cost's R, tiled by set_stage_cost(Q) without R
         self._slack_rho = None
         self._last_stats: Dict[str, float] = {}
+
+        names = model.param_names()
+        sizes = (ctypes.c_int * max(1, len(names)))()
+        self._model_values = np.empty(int(self._lib.cmpc_num_model_params()), dtype=np.float64)
+        self._lib.cmpc_default_model_params(self._model_values.ctypes.data_as(f64p), sizes)
+        ends = np.cumsum(sizes[:len(names)], dtype=int)
+        self._model_slices = {n: slice(int(e) - size, int(e)) for n, e, size in zip(names, ends, sizes)}
 
         self._n_params = int(self._lib.cmpc_num_params())
         self._compiled_types = [c.cpp_type(self.model.name, self.nx_bar) for c in self._constraints]
@@ -398,7 +465,7 @@ class MPCSolver:
             raise RuntimeError(f"Failed to create CUDA MPCSolver instance: {self._last_error()}")
 
         if self._constraints:
-            self.set_constraint_params(self._constraints)
+            self.set_constraint_params(constraints)
             if any(c.nodes is not None for c in self._constraints):
                 self.set_stage_constraint_mask(self._initial_mask())
 
@@ -422,16 +489,15 @@ class MPCSolver:
             self._handle = None
 
     def reset(self):
-        """Forget the previous plan and ADMM state: the next solve starts cold, e.g. for a new start state.
-        Options, cost, reference and constraint parameters are kept."""
+        """Forget the previous plan, input and ADMM state: the next solve starts cold, e.g. for a new start state.
+        Options, cost, reference and all parameters are kept."""
         self._check(self._lib.cmpc_reset(self._handle))
 
     def set_options(self, opts: Optional[SolverOptions] = None, **kwargs):
-        """Solver options, as a SolverOptions or as keywords, e.g. set_options(dt=0.05, rho=10.0). See
-        help(cuda_mpc.SolverOptions) for all of them. Each call sets every option: those not given go
-        back to their defaults. A cost from set_cost (with the Box bounds) follows changes of dt, rho
-        and scaling."""
-        opts = SolverOptions(**kwargs) if opts is None else replace(opts, **kwargs)
+        """Solver options as keywords, e.g. set_options(dt=0.05, rho=10.0). See help(cuda_mpc.SolverOptions)
+        for all of them. Options not given stay as they are; set_options(SolverOptions(...)) sets every
+        option. A cost from set_cost (with the Box bounds) follows changes of dt, rho and scaling."""
+        opts = replace(self._opts if opts is None else opts, **kwargs)
         nx, nu, nc, ng, na = self.nx, self.nu, self.nu_ctrl, self.n_global, self.n_aux
 
         def arr(v, n, what, dim):
@@ -599,13 +665,52 @@ class MPCSolver:
             e_len,
         ))
 
-    def set_constraint_params(self, constraints: Sequence[ConstraintSpec]):
-        """Update constraint parameters (e.g., moving obstacles, cone slopes, radii) at runtime without recompiling."""
+    @property
+    def model_params(self) -> Dict[str, Union[float, np.ndarray]]:
+        """The current values of the model's parameters (ModelSpec.params_struct) by name."""
+        return {n: float(self._model_values[s.start]) if s.stop - s.start == 1 else self._model_values[s].copy()
+                for n, s in self._model_slices.items()}
+
+    def set_model_params(self, **values: Union[float, Sequence[float]]):
+        """Change parameters of the model, the members of ModelSpec.params_struct, by name and without recompiling:
+        set_model_params(m=1.4, cd=0.01). The others stay as they are. An array takes all its values. The next solve
+        uses them; a scaling from the dynamics (SolverOptions.preconditioning) follows with the next set_cost."""
+        new = self._model_values.copy()
+        for name, v in values.items():
+            if name not in self._model_slices:
+                raise ValueError(f"set_model_params: the model has no parameter {name!r}, only {list(self._model_slices)}")
+            s = self._model_slices[name]
+            a = np.asarray(v, dtype=np.float64).reshape(-1)
+            if a.size != s.stop - s.start:
+                raise ValueError(f"set_model_params: {name} has {s.stop - s.start} values, got {a.size}")
+            new[s] = a
+        self._check(self._lib.cmpc_set_model_params(self._handle, new.ctypes.data_as(ctypes.POINTER(ctypes.c_double))))
+        self._model_values = new
+
+    def set_constraint_params(self, constraints: Union[Sequence[ConstraintSpec], Mapping[str, ConstraintSpec]]):
+        """New parameters for all constraints (moving obstacles, cone slopes, radii, ...) without recompiling: the same
+        constraints as given to compile_solver, with other values. update_constraint changes a single one."""
         # (slack indices are compile-time only, so specs with automatic slacks pack as they are)
-        chunks = self._checked_layout(constraints, "set_constraint_params")
+        specs = self._cons_terms.in_order(constraints, "set_constraint_params")
+        self._upload_constraint_params(self._checked_layout(specs, "set_constraint_params"))
+        self._cons_terms.specs = specs
+
+    def update_constraint(self, name: Union[str, int], /, **values):
+        """Change some arguments of one constraint without recompiling, by its name in the dict given to compile_solver:
+        update_constraint("obstacle", obs_min=..., obs_max=...), or by its position in the list. Its other arguments
+        stay as they were last set. Like set_constraint_params, it does not reach per-node parameters
+        (set_stage_constraint_params) while those are in effect."""
+        i, spec = self._cons_terms.changed(name, values)
+        chunks = list(self._cons_terms.chunks)
+        chunks[i] = self._checked_constraint(i, spec.as_compiled(self._constraints[i]), "update_constraint", len(chunks[i]))
+        self._upload_constraint_params(chunks)
+        self._cons_terms.specs[i] = spec
+
+    def _upload_constraint_params(self, chunks: List[np.ndarray]):
         packed = np.ascontiguousarray(np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32), dtype=np.float32)
         ptr = packed.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if len(packed) > 0 else ctypes.POINTER(ctypes.c_float)()
         self._check(self._lib.cmpc_set_constraint_params(self._handle, ptr, len(packed)))
+        self._cons_terms.chunks = chunks
 
     def set_stage_constraint_params(self, per_node):
         """Per-node constraint parameters: N+1 constraint lists, entry k for horizon node k (entry 0, the
@@ -633,7 +738,7 @@ class MPCSolver:
         done, packed = {}, {}  # per call: node lists and specs repeated across nodes are checked and packed once
         for k, node in enumerate(per_node):
             if id(node) not in done:
-                specs = list(node)
+                specs = self._cons_terms.in_order(node, f"set_stage_constraint_params: node {k}")
                 off = [c for c, spec in enumerate(specs) if spec is None] if len(specs) == len(self._constraints) else []
                 done[id(node)] = (self._checked_row(specs, f"set_stage_constraint_params: node {k}", packed), off)
             rows[k], off = done[id(node)]
@@ -647,7 +752,7 @@ class MPCSolver:
         """One node's constraint parameters as a row for set_stage_constraint_params' fast path: the list
         is checked against the compiled one as there (a None entry packs the compiled values). Pack each
         distinct node once and stack the rows per solve."""
-        return self._checked_row(list(constraints), "pack_constraint_params", {})
+        return self._checked_row(self._cons_terms.in_order(constraints, "pack_constraint_params"), "pack_constraint_params", {})
 
     def _checked_row(self, specs, where: str, packed: dict) -> np.ndarray:
         """The checked, packed parameters of one node's specs (None entries: the compiled specs').
@@ -684,17 +789,25 @@ class MPCSolver:
         if len(specs) != len(self._constraints) or any(type(a) is not type(b) for a, b in zip(specs, self._constraints)):
             raise ValueError(f"{where}: constraints {names(specs)} differ from the compiled list {names(self._constraints)}; "
                              "the list's layout is fixed when compiling, only parameter values can change")
-        for i, (a, tb) in enumerate(zip(specs, self._compiled_types)):
-            ta = tb if a is self._constraints[i] else a.cpp_type(self.model.name, self.nx_bar)
-            if ta != tb:
-                raise ValueError(f"{where}: constraint {i} ({type(a).__name__}) has compile-time arguments (indices, rows, "
-                                 f"obstacles, ...) other than the compiled one: {ta} vs {tb}")
-        chunks = [self._pack(c) for c in specs]
+        chunks = [self._checked_constraint(i, c, where) for i, c in enumerate(specs)]
         n = sum(len(c) for c in chunks)
         if n != self._n_params:
             raise ValueError(f"{where}: {n} parameter values, the compiled constraint list has {self._n_params} "
                              "(e.g. a matrix or center of another size)")
         return chunks
+
+    def _checked_constraint(self, i: int, c: ConstraintSpec, where: str, size: Optional[int] = None) -> np.ndarray:
+        """The packed parameters of c, after checking that it has the type (and number of values) compiled at position i."""
+        if c is not self._constraints[i]:
+            ta, tb = c.cpp_type(self.model.name, self.nx_bar), self._compiled_types[i]
+            if ta != tb:
+                raise ValueError(f"{where}: constraint {i} ({type(c).__name__}) has compile-time arguments (indices, rows, "
+                                 f"obstacles, ...) other than the compiled one: {ta} vs {tb}")
+        chunk = self._pack(c)
+        if size is not None and len(chunk) != size:
+            raise ValueError(f"{where}: constraint {i} ({type(c).__name__}) has {len(chunk)} parameter values, the compiled "
+                             f"one {size} (e.g. a matrix or center of another size)")
+        return chunk
 
     def _as_compiled(self, specs):
         """Specs in the form compile_solver built them (e.g. an AffineSecondOrderCone compiled as a
@@ -826,7 +939,8 @@ class MPCSolver:
         self._check(self._lib.cmpc_set_traj_ref(self._handle, arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))))
 
     def set_trajectory_reference(self, ref_traj: np.ndarray):
-        """Same as set_reference_trajectory (older name)."""
+        """Deprecated: the older name of set_reference_trajectory."""
+        warnings.warn("set_trajectory_reference is deprecated, use set_reference_trajectory", DeprecationWarning, stacklevel=2)
         self.set_reference_trajectory(ref_traj)
 
     def set_stage_cost(self, Q: np.ndarray, R: Optional[np.ndarray] = None):
@@ -840,7 +954,7 @@ class MPCSolver:
         self._check(self._lib.cmpc_set_stage_cost(self._handle, q.ctypes.data_as(ctypes.POINTER(ctypes.c_float))))
 
     def clear_stage_cost(self):
-        """Return to Q / Q_terminal of set_cost_and_bounds."""
+        """Return to the weights of set_cost at every node."""
         self._check(self._lib.cmpc_clear_stage_cost(self._handle))
 
     @property
@@ -854,16 +968,19 @@ class MPCSolver:
         if len(specs) != len(self._costs) or any(type(a) is not type(b) for a, b in zip(specs, self._costs)):
             raise ValueError(f"{where}: costs {names(specs)} differ from the compiled list {names(self._costs)}; "
                              "the list's layout is fixed when compiling, only parameter/weight values can change")
-        for i, (a, tb) in enumerate(zip(specs, self._compiled_cost_types)):
-            ta = tb if a is self._costs[i] else a.cpp_type(self.model.name, self.nx_bar)
-            if ta != tb:
-                raise ValueError(f"{where}: cost {i} ({type(a).__name__}) has compile-time arguments "
-                                 f"other than the compiled one: {ta} vs {tb}")
-        chunks = [c.pack_params(self.nx_bar) for c in specs]
+        chunks = [self._checked_cost(i, c, where) for i, c in enumerate(specs)]
         n = sum(len(c) for c in chunks)
         if n != self._n_cost_params:
             raise ValueError(f"{where}: {n} parameter values, the compiled cost list has {self._n_cost_params}")
         return chunks
+
+    def _checked_cost(self, i: int, c: CostSpec, where: str) -> np.ndarray:
+        """The packed parameters of c, after checking that it has the type compiled at position i."""
+        ta, tb = None if c is self._costs[i] else c.cpp_type(self.model.name, self.nx_bar), self._compiled_cost_types[i]
+        if ta not in (None, tb):
+            raise ValueError(f"{where}: cost {i} ({type(c).__name__}) has compile-time arguments "
+                             f"other than the compiled one: {ta} vs {tb}")
+        return c.pack_params(self.nx_bar)
 
     def _checked_cost_row(self, specs, where: str, packed: dict) -> np.ndarray:
         if len(specs) == len(self._costs):
@@ -895,17 +1012,33 @@ class MPCSolver:
                 on[spec.nodes, c] = True
         return on
 
-    def set_cost_params(self, costs: Union[CostSpec, Sequence[CostSpec]]):
-        """New parameters and weights of the nonlinear costs, without recompiling: the same list of costs as given to
-        compile_solver, with other values."""
-        chunks = self._checked_cost_layout(costs, "set_cost_params")
+    def set_cost_params(self, costs: Union[CostSpec, Sequence[CostSpec], Mapping[str, CostSpec]]):
+        """New parameters and weights for all nonlinear costs, without recompiling: the same costs as given to
+        compile_solver, with other values. update_cost changes a single one."""
+        specs = [costs] if isinstance(costs, CostSpec) else self._cost_terms.in_order(costs, "set_cost_params")
+        self._upload_cost_params(self._checked_cost_layout(specs, "set_cost_params"))
+        self._cost_terms.specs = specs
+
+    def update_cost(self, name: Union[str, int], /, **values):
+        """Change some arguments of one nonlinear cost without recompiling, by its name in the dict given to
+        compile_solver: update_cost("goal", params=[x, y]), or by its position in the list. Its other arguments stay as
+        they were last set. Like set_cost_params, it does not reach per-node parameters (set_stage_cost_params) while
+        those are in effect. The weights of the quadratic cost are changed with set_cost."""
+        i, spec = self._cost_terms.changed(name, values)
+        chunks = list(self._cost_terms.chunks)
+        chunks[i] = self._checked_cost(i, spec, "update_cost")
+        self._upload_cost_params(chunks)
+        self._cost_terms.specs[i] = spec
+
+    def _upload_cost_params(self, chunks: List[np.ndarray]):
         packed = np.ascontiguousarray(np.concatenate(chunks) if chunks else np.zeros(0, dtype=np.float32), dtype=np.float32)
         ptr = packed.ctypes.data_as(ctypes.POINTER(ctypes.c_float)) if len(packed) > 0 else ctypes.POINTER(ctypes.c_float)()
         self._check(self._lib.cmpc_set_cost_params(self._handle, ptr, len(packed)))
+        self._cost_terms.chunks = chunks
 
     def pack_cost_params(self, costs: Union[CostSpec, Sequence[CostSpec]]) -> np.ndarray:
         """Pack one node's nonlinear cost parameters into a row for set_stage_cost_params' fast path."""
-        specs = [costs] if isinstance(costs, CostSpec) else list(costs)
+        specs = [costs] if isinstance(costs, CostSpec) else self._cost_terms.in_order(costs, "pack_cost_params")
         return self._checked_cost_row(specs, "pack_cost_params", {})
 
     def set_stage_cost_params(self, per_node):
@@ -926,7 +1059,8 @@ class MPCSolver:
         for k, node in enumerate(per_node):
             key = id(node)
             if key not in done:
-                specs = [node] if (node is None or isinstance(node, CostSpec)) else list(node)
+                specs = ([node] if node is None or isinstance(node, CostSpec)
+                         else self._cost_terms.in_order(node, f"set_stage_cost_params: node {k}"))
                 off = [c for c, spec in enumerate(specs) if spec is None] if len(specs) == len(self._costs) else []
                 done[key] = (self._checked_cost_row(specs, f"set_stage_cost_params: node {k}", packed), off)
             rows[k], off = done[key]
@@ -975,13 +1109,14 @@ class MPCSolver:
         arr = self._rows(init_traj, "set_initial_trajectory")
         self._check(self._lib.cmpc_set_init_traj(self._handle, arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float))))
 
-    def solve(self, x_curr: Sequence[float], u_prev: Sequence[float]) -> Tuple[np.ndarray, Dict[str, float]]:
+    def solve(self, x_curr: Sequence[float], u_prev: Optional[Sequence[float]] = None) -> Tuple[np.ndarray, Dict[str, float]]:
         """Solve for the current state. Call it once per control step: each solve starts from the
         previous plan, shifted by one step (see SolverOptions.warm_start).
 
         Args:
             x_curr: the current (measured) state, NX values.
-            u_prev: the input applied before this step, NU values.
+            u_prev: the input applied before this step, NU values. Leave it out if that was the input the last solve
+                returned (zeros at the first solve and after reset). If you changed that input, e.g. clipped it, give it.
 
         Returns:
             (u, stats): the input to apply now, and a dict with
@@ -995,7 +1130,7 @@ class MPCSolver:
             solver_ms, admm_blocks, stages_per_block, used_smem_cache: details of the GPU run.
         """
         x_arr = np.ascontiguousarray(np.asarray(x_curr, dtype=np.float32).reshape(self.nx))
-        u_arr = np.ascontiguousarray(np.asarray(u_prev, dtype=np.float32).reshape(-1))
+        u_arr = None if u_prev is None else np.ascontiguousarray(np.asarray(u_prev, dtype=np.float32).reshape(-1))
         u_out = np.empty(self.nu_ctrl, dtype=np.float32)
         st = _CSolveStats()
 
@@ -1003,8 +1138,8 @@ class MPCSolver:
         self._check(self._lib.cmpc_solve(
             self._handle,
             x_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            u_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
-            len(u_arr),
+            None if u_arr is None else u_arr.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
+            0 if u_arr is None else len(u_arr),
             u_out.ctypes.data_as(ctypes.POINTER(ctypes.c_float)),
             ctypes.byref(st),
         ))
@@ -1020,8 +1155,9 @@ class MPCSolver:
         seed: Optional[str] = None,
         rho_scale: Optional[float] = None,
     ):
-        """Set where a branch starts from and its penalty: a BranchConfig, or its fields as keywords."""
-        cfg = config if config is not None else BranchConfig()
+        """Set where a branch starts from and its penalty: a BranchConfig, or its fields as keywords (a field not
+        given stays as it is)."""
+        cfg = config if config is not None else self._branch_cfgs[branch] if 0 <= branch < self.num_branches else BranchConfig()
         if seed is not None:
             cfg = replace(cfg, seed=seed)
         if rho_scale is not None:
@@ -1031,6 +1167,7 @@ class MPCSolver:
         self._check(self._lib.cmpc_set_branch_config(
             self._handle, int(branch), _BRANCH_SEED[cfg.seed], ctypes.c_float(float(cfg.rho_scale))
         ))
+        self._branch_cfgs[branch] = cfg
 
     def set_branch_configs(self, configs: Sequence[BranchConfig]):
         """Set the BranchConfig of every branch. Default: "shift_best" for branch 0, "shift_own" for the others."""
@@ -1212,6 +1349,13 @@ class MPCSolver:
         plan = self.predicted_trajectory()
         return np.ascontiguousarray(plan[1:, self.aux_offset:self.aux_offset + self.n_aux])
 
+    def plan(self) -> Plan:
+        """The plan of the last solve by parts: plan.x (states), plan.u (inputs), plan.glob and plan.aux, see
+        help(cuda_mpc.Plan). They are views of one copy of the plan, which later solves do not change.
+        predicted_trajectory returns the same numbers as one array."""
+        w, nx, g, a = self.predicted_trajectory(), self.nx, self.global_offset, self.aux_offset
+        return Plan(x=w[:, :nx], u=w[1:, nx:nx + self.nu_ctrl], glob=w[1, g:g + self.n_global], aux=w[1:, a:a + self.n_aux])
+
     def predicted_trajectory(self, include_slacks: bool = False) -> np.ndarray:
         """The plan of the last solve, shape (N + 1, NX + NU). Row k is the state at time step k followed
         by the input that led to it: states are plan[:, :NX], and the planned inputs u_0 ... u_{N-1} are
@@ -1270,6 +1414,8 @@ def _generate_wrapper_cu(
             cost_unpack_lines.extend(lines)
         n_cost_params = coff
 
+    model_visits = " ".join(f"f(p.{n});" for n in model.param_names())
+
     cost_unpack_body = "\n    ".join(cost_unpack_lines) if cost_unpack_lines else "(void)p; (void)n;"
 
     # File-scope code constraints/costs need (e.g. NonlinearInequality / NonlinearCost structs), each emitted once
@@ -1286,6 +1432,7 @@ def _generate_wrapper_cu(
 #include <cstring>
 #include <exception>
 #include <string>
+#include <type_traits>
 #include <vector>
 
 {model.emit_cpp_struct()}
@@ -1365,7 +1512,42 @@ template <typename S> static void cmpc_traj_full_impl(S* s, float* out) {{
     }} else {{ (void)s; (void)out; }}
 }}
 
+// The model parameters Python can set by name, one after the other (an array: all its values)
+template <typename F> static void cmpc_visit_model_params({model.name}::Params& p, F&& f) {{
+    (void)p; (void)f;
+    {model_visits}
+}}
+template <typename T> using cmpc_element = typename std::remove_all_extents<T>::type;
+template <typename T, typename F> static void cmpc_each_value(T& member, F&& f) {{
+    auto* v = reinterpret_cast<cmpc_element<T>*>(&member);
+    for (size_t k = 0; k < sizeof(T) / sizeof(cmpc_element<T>); ++k) f(v[k]);
+}}
+
 extern "C" {{
+
+int cmpc_num_model_params() {{
+    int n = 0;
+    {model.name}::Params p{{}};
+    cmpc_visit_model_params(p, [&](auto& m) {{ cmpc_each_value(m, [&](auto&) {{ ++n; }}); }});
+    return n;
+}}
+
+void cmpc_default_model_params(double* values, int* sizes) {{
+    {model.name}::Params p{{}};
+    cmpc_visit_model_params(p, [&](auto& m) {{
+        *sizes = 0;
+        cmpc_each_value(m, [&](auto& v) {{ *values++ = (double)v; ++*sizes; }});
+        ++sizes;
+    }});
+}}
+
+int cmpc_set_model_params(void* h, const double* values) {{ return cmpc_guard([&] {{
+    {model.name}::Params p{{}};
+    cmpc_visit_model_params(p, [&](auto& m) {{
+        cmpc_each_value(m, [&](auto& v) {{ v = static_cast<typename std::decay<decltype(v)>::type>(*values++); }});
+    }});
+    static_cast<PySolver*>(h)->set_model_params(p);
+}}); }}
 
 const char* cmpc_last_error() {{
     return g_cmpc_last_error.c_str();
@@ -1565,8 +1747,7 @@ int cmpc_set_init_traj(void* h, const float* init_traj) {{ return cmpc_guard([&]
 int cmpc_solve(void* h, const float* x_curr, const float* u_prev, int u_len, float* u_out, CSolveStats* st_out) {{ return cmpc_guard([&] {{
     auto* s = static_cast<PySolver*>(h);
     std::vector<float> vx(x_curr, x_curr + {model.name}::NX);
-    std::vector<float> vu(u_prev, u_prev + u_len);
-    auto u_opt = s->solve(vx, vu);
+    auto u_opt = u_prev ? s->solve(vx, std::vector<float>(u_prev, u_prev + u_len)) : s->solve(vx); // none: the last one
     std::memcpy(u_out, u_opt.data(), u_opt.size() * sizeof(float));
     cmpc_fill_stats(s->last_stats(), st_out);
 }}); }}
@@ -1742,16 +1923,29 @@ def _find_nvcc() -> str:
     return nvcc
 
 
+def _listed(specs, kind: type) -> tuple:
+    """(list of specs, their names) of one spec, a list or a dict of specs (names: None without a dict)"""
+    if specs is None:
+        return [], None
+    if isinstance(specs, kind):
+        return [specs], None
+    if isinstance(specs, Mapping):
+        if not all(isinstance(n, str) for n in specs):
+            raise ValueError(f"compile_solver: names must be strings, got {list(specs)}")
+        return list(specs.values()), list(specs)
+    return list(specs), None
+
+
 def compile_solver(
     model: ModelSpec,
     N: int,
-    constraints: Optional[Union[ConstraintSpec, Sequence[ConstraintSpec]]] = None,
+    constraints: Optional[Union[ConstraintSpec, Sequence[ConstraintSpec], Mapping[str, ConstraintSpec]]] = None,
     arch: str = "native",
     include_dir: Optional[str] = None,
     cache_dir: Optional[str] = None,
     verbose: bool = False,
     num_branches: int = 1,
-    costs: Optional[Union[CostSpec, Sequence[CostSpec]]] = None,
+    costs: Optional[Union[CostSpec, Sequence[CostSpec], Mapping[str, CostSpec]]] = None,
 ) -> MPCSolver:
     """Build a solver for a model, its constraints, and optional nonlinear cost terms.
 
@@ -1762,15 +1956,17 @@ def compile_solver(
     Args:
         model: the system, a ModelSpec.
         N: horizon length, the number of time steps (their length is SolverOptions.dt).
-        constraints: a constraint or a list of them, e.g. [Box(...), OBCA3D(...)]. None: no limits.
+        constraints: a constraint, a list of them, e.g. [Box(...), OBCA3D(...)], or a dict that names them, e.g.
+            {"limits": Box(...), "obstacle": OBCA3D(...)}, for MPCSolver.update_constraint. None: no limits.
         arch: GPU architecture to compile for, e.g. "sm_86". Default: this machine's GPU.
         include_dir: folder of the cuda_mpc C++ headers. Default: the ones of this package.
         cache_dir: folder for compiled solvers. Default: ~/.cache/cuda_mpc_py
         verbose: print the nvcc command when compiling.
         num_branches: K > 1 solves the problem from K starting plans at once and returns the best result, see
             help(cuda_mpc.BranchConfig).
-        costs: an optional nonlinear cost (NonlinearCost or ScalarNonlinearCost) or list of them, added on
-            top of the quadratic stage cost from set_cost(). Default: None (zero overhead).
+        costs: an optional nonlinear cost (NonlinearCost or ScalarNonlinearCost), a list of them or a dict that
+            names them, for MPCSolver.update_cost. They are added to the quadratic cost of set_cost().
+            Default: None (zero overhead).
 
     Returns:
         MPCSolver. Next: set_options, set_cost, set_reference, then solve. See help(cuda_mpc) for a
@@ -1778,26 +1974,15 @@ def compile_solver(
     """
     if num_branches < 1:
         raise ValueError(f"num_branches must be >= 1, got {num_branches}")
-    if constraints is None:
-        cons_list: List[ConstraintSpec] = []
-    elif isinstance(constraints, ConstraintSpec):
-        cons_list = [constraints]
-    else:
-        cons_list = list(constraints)
-
-    if costs is None:
-        cost_list: List[CostSpec] = []
-    elif isinstance(costs, CostSpec):
-        cost_list = [costs]
-    else:
-        cost_list = list(costs)
+    cons_given, cons_names = _listed(constraints, ConstraintSpec)
+    cost_list, cost_names = _listed(costs, CostSpec)
+    if not cons_given:
+        cons_given = [Box()]  # the default constraint: an open box, whose bounds can be set like any parameters
 
     # Constraints with a cheaper equal form (e.g. a selection-type AffineSecondOrderCone, which is a
     # SecondOrderCone needing no slacks) are compiled in that form; slacks/duals that remaining
     # constraints need are placed (hidden) by the C++ MPCSolver
-    cons_list = [c.compiled_form() for c in cons_list]
-    if not cons_list:
-        cons_list = [Box()]  # the default constraint: an open box, whose bounds can be set like any parameters
+    cons_list = [c.compiled_form() for c in cons_given]
 
     inc = include_dir or _DEFAULT_INCLUDE_DIR
     cdir = cache_dir or os.path.join(os.path.expanduser("~"), ".cache", "cuda_mpc_py")
@@ -1833,4 +2018,5 @@ def compile_solver(
         os.replace(tmp_so, so_path)
 
     lib = ctypes.CDLL(so_path)
-    return MPCSolver(lib, N, model, cons_list, num_branches=num_branches, costs=cost_list)
+    return MPCSolver(lib, N, model, cons_given, num_branches=num_branches, costs=cost_list,
+                     constraint_names=cons_names, cost_names=cost_names)

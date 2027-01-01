@@ -105,7 +105,7 @@ struct Precond {
 template <typename M>
 std::vector<float> run_small(int nx_bar, int nx, int nu, bool ref_first, float uprev0) {
     cuda_mpc::MPCSolver<M> s(30);
-    cuda_mpc::SolverOptions o; o.sqp_iterations = 3; o.admm_iterations = 600; o.dt = 0.1f;
+    cuda_mpc::SolverOptions o; o.exit_tol = o.rel_tol = 0.0f; o.sqp_iterations = 3; o.admm_iterations = 600; o.dt = 0.1f;
     std::vector<float> Q(nx_bar, 0.0f); Q[0] = 20.0f; Q[1] = 2.0f; for (int i = nx; i < nx_bar; ++i) Q[i] = 0.05f;
     std::vector<float> xmin(nx_bar, -1e7f), xmax(nx_bar, 1e7f); xmin[nx] = -30.0f; xmax[nx] = 30.0f;
     std::vector<float> ref(nx_bar, 0.0f); ref[0] = 1.0f; ref[nx] = uprev0;
@@ -123,7 +123,7 @@ std::vector<float> run_small(int nx_bar, int nx, int nu, bool ref_first, float u
 template <typename M>
 std::vector<float> run(int nx_bar, int nx, int nu) {
     cuda_mpc::MPCSolver<M> s(40);
-    cuda_mpc::SolverOptions o; o.sqp_iterations = 2; o.admm_iterations = 400; o.dt = 0.05f;
+    cuda_mpc::SolverOptions o; o.exit_tol = o.rel_tol = 0.0f; o.sqp_iterations = 2; o.admm_iterations = 400; o.dt = 0.05f;
     std::vector<float> Q(nx_bar, 0.0f);
     for (int i = 0; i < nx; ++i) Q[i] = 10.0f;
     for (int i = nx; i < nx_bar; ++i) Q[i] = 0.1f;

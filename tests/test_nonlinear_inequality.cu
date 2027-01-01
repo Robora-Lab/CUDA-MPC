@@ -163,7 +163,7 @@ static void run_mpc(bool anisotropic, std::vector<float>& traj) {
     constexpr int N = 40;
     cuda_mpc::MPCSolver<PointMass, C> s(N);
     s.set_constraint_params(typename C::Params{});
-    cuda_mpc::SolverOptions o; o.sqp_iterations = 8; o.admm_iterations = 3000; o.dt = 0.1f;
+    cuda_mpc::SolverOptions o; o.exit_tol = o.rel_tol = 0.0f; o.sqp_iterations = 8; o.admm_iterations = 3000; o.dt = 0.1f;
     o.exit_tol = 1e-6f;
     s.set_options(o);
     std::vector<float> Q(NXB, 0.0f), Qf(NXB, 0.0f);

@@ -188,21 +188,22 @@ import cuda_mpc
 
 rocket = cuda_mpc.ModelSpec(
     name="PointMassRocket", nx=6, nu=3,          # state (position, velocity), input thrust per unit mass
+    state_names=["px", "py", "pz", "vx", "vy", "vz"], control_names=["Tx", "Ty", "Tz"],      # optional
     params_struct="float g = 9.81f;",
     dynamics_body="""
         dx[0] = x[3]; dx[1] = x[4]; dx[2] = x[5];
         dx[3] = u[0]; dx[4] = u[1]; dx[5] = u[2] - p.g;
     """,                                         # Jacobian: finite differences unless jacobian_body is given
 )
-# z = (px, py, pz, vx, vy, vz, Tx, Ty, Tz)
-constraints = [
-    cuda_mpc.Box(x_min=[-1e4, -1e4, 0, -1e4, -1e4, -1e4],                       # pz >= 0
-                 u_min=[-1e4, -1e4, 3], u_max=[1e4, 1e4, 16]),                    # 3 <= Tz <= 16
-    cuda_mpc.SecondOrderCone(iz=2, ix=[0, 1], slope=np.tan(np.radians(55))),      # glideslope
-    cuda_mpc.SecondOrderCone(iz=8, ix=[6, 7], slope=np.tan(np.radians(25))),      # thrust tilt <= 25 deg
-    cuda_mpc.L2Ball(indices=[6, 7, 8], radius=16.0),                              # |T| <= 16
-    cuda_mpc.L2Ball(indices=[3, 4, 5], radius=18.0),                              # |v| <= 18
-]
+i = rocket.idx                                   # i("pz") = 2: position in z = (x, u)
+constraints = {                                  # the names are yours; a list works too
+    "limits": cuda_mpc.Box(x_min=[-1e4, -1e4, 0, -1e4, -1e4, -1e4],                       # pz >= 0
+                           u_min=[-1e4, -1e4, 3], u_max=[1e4, 1e4, 16]),                  # 3 <= Tz <= 16
+    "glideslope": cuda_mpc.SecondOrderCone(iz=i("pz"), ix=i(["px", "py"]), slope=np.tan(np.radians(55))),
+    "tilt": cuda_mpc.SecondOrderCone(iz=i("Tz"), ix=i(["Tx", "Ty"]), slope=np.tan(np.radians(25))),
+    "thrust": cuda_mpc.L2Ball(indices=i(["Tx", "Ty", "Tz"]), radius=16.0),                # |T| <= 16
+    "speed": cuda_mpc.L2Ball(indices=i(["vx", "vy", "vz"]), radius=18.0),                 # |v| <= 18
+}
 
 solver = cuda_mpc.compile_solver(rocket, N=100, constraints=constraints)          # compiled once, cached
 solver.set_options(sqp_iterations=3, admm_iterations=250, dt=0.1, exit_tol=1e-4, rel_tol=1e-4, rho=40.0)
@@ -210,7 +211,7 @@ solver.set_cost(Q=[10, 10, 10, 1, 1, 1], R=[0.2, 0.2, 0.2], Q_terminal=[200, 200
 solver.set_reference([0, 0, 0, 0, 0, 0], u_ref=[0, 0, 9.81])                       # hover on the pad
 
 u, stats = solver.solve(x_curr=[35, -25, 60, -4, 3, -8], u_prev=[0, 0, 9.81])
-plan = solver.predicted_trajectory()                                              # (N + 1) x (NX + NU)
+plan = solver.plan()                                                              # plan.x: N + 1 states, plan.u: N inputs
 ```
 
 The Python examples come with the package (animations need `matplotlib`):
@@ -279,29 +280,47 @@ int main() {
 }
 ```
 
-In a control loop, call `solve` once per step with the measured state: each solve starts from the previous plan, shifted by one step. `solver.last_stats()` (Python: `stats`) reports the outcome: `status` is `Converged`, `IterationLimit` or `NonFinite`, along with the iteration count, the primal and dual residuals and the solve time. On `NonFinite` (NaN or Inf), `solve` returns `u_prev` and resets the solver.
+In a control loop, call `solve` once per step with the measured state: each solve starts from the previous plan, shifted by one step. The input applied last is the second argument; leave it out, `solve(x)`, if it was the one the last solve returned. `solver.last_stats()` (Python: `stats`) reports the outcome: `status` is `Converged`, `IterationLimit` or `NonFinite`, along with the iteration count, the primal and dual residuals and the solve time. On `NonFinite` (NaN or Inf), `solve` returns `u_prev` and resets the solver.
 
 ### Solver Options
 
-`SolverOptions` in C++, keywords of `set_options` in Python (strings such as `warm_start="plan"`):
+`SolverOptions` in C++, keywords of `set_options` in Python (strings such as `warm_start="plan"`). In Python, options you do not give stay as they are:
 
 | Option | Default | Meaning |
 | --- | --- | --- |
 | `sqp_iterations` | 2 | Linearizations of the dynamics and constraints per solve |
 | `admm_iterations` | 200 | ADMM iterations per SQP iteration, at most |
 | `dt` | 0.05 | Time step of the horizon (s) |
-| `exit_tol`, `rel_tol` | C++: 0 (off), Python: 1e-3 | Stop ADMM once the residual is below `exit_tol + rel_tol` × its first value |
+| `exit_tol`, `rel_tol` | 1e-3 | Stop ADMM once the residual is below `exit_tol + rel_tol` × its first value (0 for both: always run `admm_iterations`) |
 | `sqp_tol` | 0 (off) | Stop SQP once ADMM has converged and the plan's largest relative change is at most `sqp_tol` (`stats` reports `sqp_iters_used` and `sqp_step`) |
 | `rho` | 100 | ADMM penalty; `rho_x`, `rho_u`, `rho_global`, `rho_aux` set it per entry |
 | `warm_start` | `Full` | `Full`: shift the previous plan and ADMM state · `Plan`: the plan only · `Off`: start every solve cold |
 | `initial_guess` | `Zero` | First solve's plan: zeros, or `HoldState` (`x0` and `u_prev` at every node) |
 | `preconditioning` | `Auto` | Diagonal scaling from the dynamics (`Dynamics`), none (`Off`), or `Auto` (the model's `USE_PRECONDITIONING`); `scaling` sets it explicitly |
 
+### Changes Between Solves
+
+Limits, obstacles, targets, weights and model parameters can change between any two solves without recompiling:
+
+| To change | Python | C++ |
+| --- | --- | --- |
+| One constraint | `update_constraint("speed", radius=12.0)` | `cp.get<MaxSpeed>().radius = 12.0f; set_constraint_params(cp)` |
+| One nonlinear cost | `update_cost("goal", params=[1.0, 2.0])` | `set_cost_params(params)` |
+| Quadratic cost, target | `set_cost(Q, R)`, `set_reference(x_ref)` | `set_cost(cost)`, `set_reference(x_ref)` |
+| Model parameters, e.g. a mass | `set_model_params(g=1.62)` | `set_model_params(params)` |
+| The start: forget the last plan | `reset()` | `reset()` |
+
+The names `"speed"` and `"goal"` are those of the dicts given to `compile_solver(..., constraints={...}, costs={...})`. With a list, give the position: `update_constraint(4, radius=12.0)`.
+
 ---
 
 ## Cost Function
 
 The cost describes the goal of the plan. It is the sum of two parts, and you can use either or both:
+
+```math
+\sum_{k=1}^{N} \Big( \underbrace{\tfrac12 \lVert x_k - x^{\mathrm{ref}} \rVert_{Q}^2 + \tfrac12 \lVert u_{k-1} - u^{\mathrm{ref}} \rVert_{R}^2 + \tfrac12 \lVert u_{k-1} - u_{k-2} \rVert_{W_{du}}^2}_{\text{quadratic}} + \underbrace{L(x_k, u_{k-1})}_{\text{nonlinear}} \Big)
+```
 
 | Cost | C++ API | Python API | Form |
 | --- | --- | --- | --- |

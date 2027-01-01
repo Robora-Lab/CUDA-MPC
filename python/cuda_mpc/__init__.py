@@ -20,6 +20,7 @@ Example: move a cart 1 m and stop, with a limited force
     cart = cuda_mpc.ModelSpec(
         name="Cart", nx=2, nu=1,                       # state (position, velocity), input force
         dynamics_body="dx[0] = x[1]; dx[1] = u[0];",   # C++ code: dx/dt from x and u
+        state_names=["position", "velocity"],          # optional, see Names and updates
     )
     limits = cuda_mpc.Box(u_min=[-2.0], u_max=[2.0])
 
@@ -30,7 +31,7 @@ Example: move a cart 1 m and stop, with a limited force
 
     u, stats = solver.solve([0.0, 0.0], u_prev=[0.0])
     print(u, stats["status"], stats["solve_ms"])
-    plan = solver.predicted_trajectory()               # one row (x, u) per time step
+    plan = solver.plan()                               # plan.x: the states, plan.u: the inputs
 
 Constraints
     Box                     limits on the states and inputs
@@ -51,10 +52,18 @@ Constraints
     Here w = (x, u) is the state followed by the input: entry i is x[i], entry nx + i is u[i].
     Extra optimization variables follow: entry model.global_idx(i) is glob[i], entry model.aux_idx(i) is aux[i].
 
+Names and updates
+    cart.idx("velocity")                               the index a constraint takes, here 1
+    compile_solver(..., constraints={"limits": limits})
+    solver.update_constraint("limits", u_max=[1.0])    new values for one constraint, without recompiling
+    solver.update_cost("goal", params=[1.0, 2.0])      the same for a nonlinear cost
+    solver.set_model_params(m=1.4)                     the same for the parameters in params_struct
+    solver.set_options(rho=50.0)                       options not given stay as they are
+
 Nonlinear costs
     NonlinearCost           a sum of squares of your own functions, e.g. the hand's distance to a point
     ScalarNonlinearCost     any smooth function, e.g. a reward for progress or a learned value function
-    Pass them as compile_solver(..., costs=[...]); they are added to set_cost. set_cost_params changes targets and
+    Pass them as compile_solver(..., costs=[...]); they are added to set_cost. update_cost changes targets and
     weights between solves, cost.at_nodes([N]) applies a cost to the last node only.
 
 Extra optimization variables
@@ -84,7 +93,7 @@ Copyright (c) 2026 Babak Akbari and Melissa Greeff, MIT License
 __version__ = "1.4.0"  # the version in pyproject.toml
 
 from . import models
-from .compiler import BranchConfig, BranchSelectorOptions, MPCSolver, SolverOptions, compile_solver
+from .compiler import BranchConfig, BranchSelectorOptions, MPCSolver, Plan, SolverOptions, compile_solver
 from .constraints import (
     ConstraintSpec,
     Box,
@@ -115,6 +124,7 @@ __all__ = [
     "BranchSelectorOptions",
     "MPCSolver",
     "ModelSpec",
+    "Plan",
     "SolverOptions",
     "compile_solver",
     "models",

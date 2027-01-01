@@ -7,8 +7,9 @@
 
 """Dynamical model specification and ready-to-use presets for cuda_mpc Python bindings."""
 
-from dataclasses import dataclass, field
-from typing import Dict, Optional
+import re
+from dataclasses import dataclass
+from typing import List, Optional, Sequence, Union
 
 
 @dataclass
@@ -34,7 +35,8 @@ class ModelSpec:
             glob[1], ... in the dynamics, costs and constraints. Default: 0.
         n_aux: number of extra optimization variables with one value per time step, e.g. the slack of a soft constraint:
             aux[0], aux[1], ... in costs and constraints, not in the dynamics. Default: 0.
-        params_struct: C++ members of the parameters p, with their values.
+        params_struct: C++ members of the parameters p, with their values. MPCSolver.set_model_params changes them
+            between solves without recompiling.
         exact_rk4_jacobian: derivatives of the full RK4 step instead of a cheaper approximation; more
             accurate for fast or stiff dynamics.
         use_preconditioning: scale (x, u) from the dynamics (see SolverOptions.preconditioning).
@@ -42,6 +44,8 @@ class ModelSpec:
         has_state_projection: the state must stay on a surface, e.g. a unit quaternion:
             project_state_body sets x back onto it and project_jacobian_body sets that step's derivative P.
         big_layout, use_smem_cache: memory layout on the GPU, for tuning very large models.
+        state_names, control_names, global_names, aux_names: optional names of the entries of x, u, glob and aux, e.g.
+            state_names=["px", "vx"]. idx("vx") then gives the index a constraint takes.
     """
     name: str
     nx: int
@@ -60,6 +64,10 @@ class ModelSpec:
     use_smem_cache: bool = True
     project_state_body: str = ""
     project_jacobian_body: str = ""
+    state_names: Optional[Sequence[str]] = None
+    control_names: Optional[Sequence[str]] = None
+    global_names: Optional[Sequence[str]] = None
+    aux_names: Optional[Sequence[str]] = None
 
     def __post_init__(self):
         self.nx = int(self.nx)
@@ -80,6 +88,15 @@ class ModelSpec:
                     )
             elif self.nu < self.nu_ctrl:
                 raise ValueError(f"ModelSpec: nu ({self.nu}) must be >= nu_ctrl ({self.nu_ctrl})")
+        for field, n, _ in self._name_groups():
+            names = getattr(self, field)
+            if names is not None:
+                if isinstance(names, str) or len(names) != n:
+                    raise ValueError(f"ModelSpec: {field} must be a list of {n} names, got {names!r}")
+                setattr(self, field, list(names))
+        names = [name for name, _ in self._named_entries()]
+        if len(set(names)) != len(names):
+            raise ValueError(f"ModelSpec: names must be unique, got {names}")
 
     @property
     def eff_nu_ctrl(self) -> int:
@@ -121,6 +138,41 @@ class ModelSpec:
         if not (0 <= a < self.n_aux):
             raise IndexError(f"ModelSpec.aux_idx({a}): n_aux = {self.n_aux}")
         return self.aux_offset + a
+
+    def _name_groups(self):
+        """(field, number of entries, position of the first one in w) of each list of names."""
+        return (("state_names", self.nx, 0), ("control_names", self.eff_nu_ctrl, self.nx),
+                ("global_names", self.n_global, self.global_offset), ("aux_names", self.n_aux, self.aux_offset))
+
+    def _named_entries(self):
+        return [(name, start + i) for field, _, start in self._name_groups()
+                for i, name in enumerate(getattr(self, field) or ())]
+
+    def idx(self, name: Union[str, Sequence[str]]) -> Union[int, List[int]]:
+        """Position of a named entry in the stage vector w = (x, u, glob, aux), or a list of them for a list of names:
+        L2Ball(indices=model.idx(["vx", "vy"]), radius=2.0). Needs state_names, control_names, global_names or aux_names."""
+        index = dict(self._named_entries())
+        names = [name] if isinstance(name, str) else list(name)
+        for n in names:
+            if n not in index:
+                raise ValueError(f"ModelSpec.idx: no entry named {n!r}, the names are {list(index)}")
+        return index[name] if isinstance(name, str) else [index[n] for n in names]
+
+    def param_names(self) -> List[str]:
+        """Names of the numbers and arrays of numbers in params_struct, which MPCSolver.set_model_params can change.
+        Constants (const, constexpr) and members of other types keep the values they have in params_struct."""
+        code = re.sub(r"//[^\n]*|/\*.*?\*/", " ", self.params_struct, flags=re.S)
+        if re.search(r"#|\b(private|protected)\b", code):
+            return []
+        while re.search(r"\{[^{}]*\}|\([^()]*\)", code):  # initial values and function bodies
+            code = re.sub(r"\{[^{}]*\}|\([^()]*\)", "@", code)
+        names = []
+        for member in code.split(";"):
+            decl = re.fullmatch(r"\s*(?:float|double|int|unsigned|bool)\s+(.+?)\s*", member, re.S)
+            declared = [re.fullmatch(r"\s*(\w+)\s*(?:\[[^\]]*\]\s*)*(?:@|=.*)?\s*", d, re.S) for d in decl.group(1).split(",")] if decl else []
+            if all(declared):
+                names += [d.group(1) for d in declared]
+        return names
 
     def emit_cpp_struct(self) -> str:
         p_body = self.params_struct.strip() if self.params_struct.strip() else "int _unused = 0;"
@@ -192,6 +244,7 @@ def pendulum(m: float = 1.0, l: float = 1.0, g: float = 9.81) -> ModelSpec:
     return ModelSpec(
         name="PyPendulumModel",
         nx=2, nu=1,
+        state_names=["angle", "rate"], control_names=["torque"],
         use_preconditioning=True,
         params_struct=f"float m = {m}f; float l = {l}f; float g = {g}f;",
         dynamics_body="""
@@ -212,6 +265,7 @@ def cartpole(M: float = 1.0, m: float = 0.1, l: float = 5.0, g: float = 9.81) ->
     return ModelSpec(
         name="PyCartPoleModel",
         nx=4, nu=1,
+        state_names=["position", "velocity", "angle", "rate"], control_names=["force"],
         exact_rk4_jacobian=True,
         use_preconditioning=True,
         params_struct=f"float M = {M}f; float m = {m}f; float l = {l}f; float g = {g}f;",
@@ -251,6 +305,7 @@ def bicycle(n_obs: int = 0, wheelbase: float = 2.5) -> ModelSpec:
         nx=4,
         nu_ctrl=2,
         nu=2 + 8 * int(n_obs),
+        state_names=["x", "y", "theta", "v"], control_names=["accel", "steer"],
         params_struct=f"float L = {wheelbase}f;",
         dynamics_body="""
         dx[0] = x[3] * cosf(x[2]);
@@ -279,6 +334,7 @@ def rocket(g: float = 9.81, cd: float = 0.005, n_slack: int = 0) -> ModelSpec:
     return ModelSpec(
         name="PyRocketModel" if n_slack == 0 else f"PyRocketModel_{n_slack}slack",
         nx=6, nu=3 + n_slack, nu_ctrl=3,
+        state_names=["px", "py", "pz", "vx", "vy", "vz"], control_names=["Tx", "Ty", "Tz"],
         params_struct=f"float g = {g}f; float cd = {cd}f;",
         dynamics_body="""
         const float vx = x[3], vy = x[4], vz = x[5];

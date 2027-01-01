@@ -152,7 +152,7 @@ static void test_rocket_cones() {
     };
     ConsM::Params pm{}; ConsA::Params pa{};
     fill(pm, tgs); fill(pa, tgs);
-    cuda_mpc::SolverOptions o; o.sqp_iterations = 2; o.admm_iterations = 150; o.dt = 0.1f; o.exit_tol = 1e-4f; o.rel_tol = 1e-4f;
+    cuda_mpc::SolverOptions o; o.exit_tol = o.rel_tol = 0.0f; o.sqp_iterations = 2; o.admm_iterations = 150; o.dt = 0.1f; o.exit_tol = 1e-4f; o.rel_tol = 1e-4f;
     man.set_options(o); aut.set_options(o);
     const std::vector<float> Q{10, 10, 10, 1, 1, 1, 0.2f, 0.2f, 0.2f}, QT{200, 200, 200, 50, 50, 50, 0.2f, 0.2f, 0.2f};
     const std::vector<float> lo{-200, -200, 0, -30, -30, -30, -20, -20, 3}, hi{200, 200, 200, 30, 30, 30, 20, 20, 16};
@@ -208,7 +208,7 @@ static void setup_bicycle(Solver& s, bool manual) {
     for (int i = 0; i < 4; ++i) { cp.obs_min[i] = omin[i]; cp.obs_max[i] = omax[i]; }
     cp.ego_g[0] = 1.5f; cp.ego_g[1] = 0.5f; cp.ego_g[2] = 0.5f; cp.ego_g[3] = 0.5f;
     cp.d_min = 0.2f;
-    cuda_mpc::SolverOptions o; o.sqp_iterations = 2; o.admm_iterations = 200; o.dt = 0.1f;
+    cuda_mpc::SolverOptions o; o.exit_tol = o.rel_tol = 0.0f; o.sqp_iterations = 2; o.admm_iterations = 200; o.dt = 0.1f;
     s.set_options(o);
     const int W = manual ? 22 : 6;
     std::vector<float> Q(W, 0.0f), QT(W, 0.0f), lo(W, -1e7f), hi(W, 1e7f);
@@ -260,7 +260,7 @@ static void test_swarm() {
     const int N = 30;
     cuda_mpc::MPCSolver<WM, CM> man(N);
     SA aut(N);
-    cuda_mpc::SolverOptions o; o.sqp_iterations = 1; o.admm_iterations = 200; o.dt = 0.1f;
+    cuda_mpc::SolverOptions o; o.exit_tol = o.rel_tol = 0.0f; o.sqp_iterations = 1; o.admm_iterations = 200; o.dt = 0.1f;
     o.carry_passive_inputs = true; // what the solver does for hidden LTI duals
     man.set_options(o); aut.set_options(o);
     const int WMW = 12 + 6 + 9, WAW = 18;
@@ -316,7 +316,7 @@ static void test_mixed() {
     };
     CM::Params pm{}; CD::Params pd{};
     fill(pm); fill(pd);
-    cuda_mpc::SolverOptions o; o.sqp_iterations = 2; o.admm_iterations = 200; o.dt = 0.1f;
+    cuda_mpc::SolverOptions o; o.exit_tol = o.rel_tol = 0.0f; o.sqp_iterations = 2; o.admm_iterations = 200; o.dt = 0.1f;
     man.set_options(o); mix.set_options(o);
     std::vector<float> Q(25, 0.0f), QT(25, 0.0f), lo(25, -1e7f), hi(25, 1e7f);
     Q[0] = Q[1] = 3.0f; Q[2] = 1.0f; Q[4] = Q[5] = 0.1f;

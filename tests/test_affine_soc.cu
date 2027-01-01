@@ -186,7 +186,7 @@ static double run_mpc(bool anisotropic, bool set_params, double* goal_dist) {
         if (set_params) set_cone(cp.template get<1>());
         s.set_constraint_params(cp);
     }
-    cuda_mpc::SolverOptions o; o.sqp_iterations = 2; o.admm_iterations = 1500; o.dt = 0.1f;
+    cuda_mpc::SolverOptions o; o.exit_tol = o.rel_tol = 0.0f; o.sqp_iterations = 2; o.admm_iterations = 1500; o.dt = 0.1f;
     s.set_options(o);
     std::vector<float> Q(NXB, 0.0f), Qf(NXB, 0.0f);
     Q[0] = Q[1] = 10.0f; Q[2] = Q[3] = 1.0f; Q[4] = Q[5] = 0.05f;

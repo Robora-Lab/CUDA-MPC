@@ -30,7 +30,14 @@ Both work with every constraint, with [nonlinear costs](cost.md#nonlinear-costs)
 
 ## Soft limit
 
-*One auxiliary variable.* A cart should stay below `x[0] = 0.3`, but the measured position is already 0.6. No plan can satisfy the limit, so make it soft: allow an excess `s >= 0` at every step, and make it expensive.
+*One auxiliary variable.* A cart should stay below `x[0] = 0.3`, but the measured position is already 0.6. No plan can satisfy the limit, so make it soft: allow an excess `s >= 0` at every step, and make it expensive:
+
+```math
+\min_{x,\,u,\,s} \;\; \sum_{k=1}^{N} \ell_k(x_k, u_{k-1}) + \tfrac12 \, Q_{\mathrm{aux}} \, s_k^2
+\qquad \text{s.t.} \quad p_k - s_k \le 0.3, \quad s_k \ge 0,
+```
+
+where $p_k$ is the position, `x[0]` at step $k$, and $\ell_k$ the [quadratic cost](cost.md#quadratic-cost) of the state and the input.
 
 ```python
 import numpy as np
@@ -64,6 +71,13 @@ s = solver.predicted_aux()[:, 0]                           # one value per step:
 *One global variable, in the dynamics.* A cart should move 1 m and stop as fast as it can, with an acceleration of at most 1 m/s². The best answer is known: full throttle for one second, full brake for one second, so `T = 2`.
 
 The horizon has a fixed number of steps. Let it run over `tau` from 0 to 1 and multiply the dynamics by `T`, the time the move takes:
+
+```math
+\min_{x,\,u,\,T} \;\; 20 \, T
+\qquad \text{s.t.} \quad \frac{dx}{d\tau} = T \, f(x, u), \quad x(0) = (0, 0), \quad x(1) = (1, 0), \quad |u| \le 1
+```
+
+A very small weight on the input is added below.
 
 ```python
 import numpy as np
@@ -120,10 +134,12 @@ Three details matter here:
 
 *One global variable, in the constraints.* A robot drives between two posts and should stay as far from both as it can. The distance `d` that it keeps along the whole plan is the global variable:
 
-```text
-minimize    distance to the target + effort - w * d
-subject to  distance(x_k, post j) >= radius + d      for every step k and both posts j
+```math
+\min_{x,\,u,\,d} \;\; \sum_{k=1}^{N} \ell_k(x_k, u_{k-1}) \; - \; w \, d
+\qquad \text{s.t.} \quad \lVert p_k - c_j \rVert \ge r + d \quad \text{for every step } k \text{ and post } j,
 ```
+
+where $p_k$ is the position of the robot, $c_j$ the center of post $j$ and $r$ its radius.
 
 The posts are 2 m apart and have a radius of 0.3 m, so the best possible answer is `d = 0.7`, through the middle of the gap:
 
@@ -176,7 +192,8 @@ One tight spot limits `d`, so the solver moves the whole plan to widen it. This 
 | `set_cost`: quadratic weight | `Q_global`, for the whole horizon | `Q_aux`, for every step |
 | `set_reference`: target of that weight | `global_ref` | `aux_ref` |
 | `set_options`: ADMM penalty | `rho_global` | `rho_aux` |
-| Result | `solver.predicted_global()` | `solver.predicted_aux()`, one row per step |
+| Names (optional) | `global_names=["T"]`, then `model.idx("T")` | `aux_names=["s"]`, then `model.idx("s")` |
+| Result | `solver.plan().glob` or `predicted_global()` | `solver.plan().aux` or `predicted_aux()`, one row per step |
 | Result of one branch | `solver.branch_global(b)` | in `solver.branch_trajectory(b)` |
 
 **Derivatives.** Without a `jacobian_body`, the solver finds the derivatives by `glob` with finite differences, like all others. If you write one, set them too: the derivative of `dx[r]` by `glob[i]` goes into `Ju[r * NU_JAC + NU_CTRL + i]`.
@@ -358,11 +375,15 @@ Start with `rho`, as in every problem. Then:
 
 An auxiliary variable is part of its time step, like an input, but it is left out of the dynamics. So it does not make the matrices of the dynamics larger.
 
-A global variable is shared, while the solver handles all time steps in parallel. So every step `k` gets its own copy `z_k`, and ADMM makes the copies equal. In each iteration:
+A global variable is shared, while the solver handles all time steps in parallel. So every step $k$ gets its own copy $z_k$, and ADMM makes the copies equal. In each iteration:
 
 1. Every step updates its copy, as it does its state and inputs.
-2. The GPU averages the copies: `p = clamp(mean_k(z_k + psi_k))`, within the bounds of the variable.
-3. Every step corrects its dual variable by the difference: `psi_k += z_k - p`.
+2. The GPU averages the copies and clips the result to the bounds of the variable.
+3. Every step corrects its dual variable $\psi_k$ by the difference.
+
+```math
+p \leftarrow \mathrm{clip}\Big( \frac1N \sum_{k=1}^{N} (z_k + \psi_k),\; p_{\min},\; p_{\max} \Big), \qquad \psi_k \leftarrow \psi_k + z_k - p
+```
 
 When the iterations have converged, all copies are equal and the result is a solution of the original problem.
 

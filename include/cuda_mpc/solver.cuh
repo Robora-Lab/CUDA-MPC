@@ -401,8 +401,7 @@ public:
 
     // Stage-vector cost and bounds (NX + NU values each, Wdu NU) with the ADMM penalty and scaling of
     // SolverOptions (rho, rho_x, rho_u, preconditioning, precond_x, precond_u, scaling, dt). They are
-    // re-applied whenever those options or the model parameters change. This is what set_cost and
-    // the box's parameters use.
+    // re-applied whenever those options change. This is what set_cost and the box's parameters use.
     void set_stage_vector_cost(const std::vector<float>& Q, const std::vector<float>& Q_terminal,
                                const std::vector<float>& x_min, const std::vector<float>& x_max,
                                const std::vector<float>& Wdu = {}) {
@@ -973,6 +972,7 @@ public:
         CUDA_MPC_CHECK(cudaStreamSynchronize(stream_));
         solved_ = false;
         plan_given_ = false;
+        std::fill(u_last_, u_last_ + NU_CTRL, 0.0f);
     }
 
     // ---- Main Solve Entry Point ----
@@ -980,14 +980,20 @@ public:
     std::vector<float> solve(const std::vector<float>& x_curr, const std::vector<float>& u_prev) {
         std::vector<float> u_opt(NU_CTRL);
         solve_into(x_curr, u_prev, u_opt.data());
+        std::copy(u_opt.begin(), u_opt.end(), u_last_);
         return u_opt;
+    }
+
+    // The same, if the input the last solve returned was applied as it is (zeros after reset() and at first)
+    std::vector<float> solve(const std::vector<float>& x_curr) {
+        return solve(x_curr, std::vector<float>(u_last_, u_last_ + NU_CTRL));
     }
 
     // The same, writing the NU_CTRL controls into u_out (resized once; no allocation per solve after
     // that). u_out may be u_prev itself: solver.solve(x, u, u).
     void solve(const std::vector<float>& x_curr, const std::vector<float>& u_prev, std::vector<float>& u_out) {
-        solve_into(x_curr, u_prev, u_scratch_);
-        u_out.assign(u_scratch_, u_scratch_ + NU_CTRL);
+        solve_into(x_curr, u_prev, u_last_);
+        u_out.assign(u_last_, u_last_ + NU_CTRL);
     }
 
 private:
@@ -2168,7 +2174,7 @@ private:
     int  admm_N_L_        = 0;
     bool admm_uses_cache_ = false;
 
-    float u_scratch_[NU_CTRL] = {};
+    float u_last_[NU_CTRL] = {}; // the input the last solve returned
 };
 
 // ============================================
@@ -2259,6 +2265,37 @@ public:
             }
         }
         self().front_stage_cost(rows(Q, Rn, 0.0f, 0.0f, "set_stage_cost"));
+    }
+
+    // The plan branch b starts from: x_traj of (N+1) * NX values and u_traj as in set_reference_trajectory,
+    // or stage vectors. At every solve with BranchSeed::SeedTrajectory, otherwise once, at the next solve.
+    void set_branch_seed_trajectory(int branch, const std::vector<float>& x_traj, const std::vector<float>& u_traj = {}) {
+        if (!state_rows(x_traj, u_traj)) { self().front_branch_seed(branch, x_traj); return; }
+        self().front_branch_seed(branch, rows(x_traj, u_traj, 0.0f, 0.0f, "set_branch_seed_trajectory"));
+    }
+
+    // A reference of its own for branch b, to lead it another way: constant (x_ref of NX values, or a stage
+    // vector) or per node, as in set_reference and set_reference_trajectory. The branches are still
+    // compared on the shared reference.
+    void set_branch_reference(int branch, const std::vector<float>& x_ref, const std::vector<float>& u_ref = {},
+                              const std::vector<float>& global_ref = {}, const std::vector<float>& aux_ref = {}) {
+        check(global_ref, N_GLOBAL, "set_branch_reference: global_ref", "N_GLOBAL");
+        check(aux_ref, N_AUX, "set_branch_reference: aux_ref", "N_AUX");
+        const size_t n = (size_t)self().horizon() + 1;
+        std::vector<float> z;
+        if ((int)x_ref.size() == NX || ((int)x_ref.size() == W && u_ref.empty())) {
+            check_u(u_ref, "set_branch_reference: u_ref");
+            std::vector<float> row = x_ref;
+            if ((int)x_ref.size() == NX) row = stage(x_ref, u_ref, 0.0f, 0.0f);
+            for (size_t k = 0; k < n; ++k) z.insert(z.end(), row.begin(), row.end());
+        } else {
+            z = state_rows(x_ref, u_ref) ? rows(x_ref, u_ref, 0.0f, 0.0f, "set_branch_reference") : x_ref;
+        }
+        for (size_t k = 0; k < n && z.size() == n * W; ++k) {
+            for (size_t g = 0; g < global_ref.size(); ++g) z[k * W + NX + NU_CTRL + g] = global_ref[g];
+            for (size_t a = 0; a < aux_ref.size(); ++a)    z[k * W + NX + NU_CTRL + N_GLOBAL + a] = aux_ref[a];
+        }
+        self().set_branch_reference_trajectory(branch, z);
     }
 
 protected:
@@ -2428,6 +2465,7 @@ public:
 
     using Front::set_reference_trajectory;
     using Front::set_stage_cost;
+    using Front::set_branch_seed_trajectory;
 
     // Constraint parameters; a box's are its bounds (BoxParams), applied with the cost
     void set_constraint_params(const ConstraintParams& p) {
@@ -2484,6 +2522,7 @@ private:
     void front_stage_bounds(const std::vector<float>& lo, const std::vector<float>& hi) { Core::set_stage_bounds(lo, hi); }
     void front_clear_stage_bounds() { Core::clear_stage_bounds(); }
     void front_stage_cost(const std::vector<float>& q) { Core::set_stage_cost(q); }
+    void front_branch_seed(int branch, const std::vector<float>& traj) { Core::set_branch_seed_trajectory(branch, traj); }
 };
 
 template <typename Model, typename Constraint, bool MULTI, typename CostPolicy>
@@ -2632,9 +2671,6 @@ public:
     void set_branch_config(int branch, const BranchConfig& cfg) { core_.set_branch_config(branch, cfg); }
     void set_branch_configs(const std::vector<BranchConfig>& cfgs) { core_.set_branch_configs(cfgs); }
     void set_branch_selector(const BranchSelectorOptions& sel) { core_.set_branch_selector(sel); }
-    void set_branch_seed_trajectory(int branch, const std::vector<float>& traj) {
-        core_.set_branch_seed_trajectory(branch, widen_plan(traj, "set_branch_seed_trajectory"));
-    }
     void set_branch_reference_trajectory(int branch, const std::vector<float>& ref) {
         core_.set_branch_reference_trajectory(branch, widen_rows(ref, 0.0f, false, "set_branch_reference_trajectory", false));
     }
@@ -2667,6 +2703,7 @@ public:
     std::vector<float> solve(const std::vector<float>& x_curr, const std::vector<float>& u_prev) {
         return core_.solve(x_curr, u_prev);
     }
+    std::vector<float> solve(const std::vector<float>& x_curr) { return core_.solve(x_curr); }
     void solve(const std::vector<float>& x_curr, const std::vector<float>& u_prev, std::vector<float>& u_out) {
         core_.solve(x_curr, u_prev, u_out);
     }
@@ -2725,6 +2762,9 @@ private:
     }
     void front_clear_stage_bounds() { core_.clear_stage_bounds(); }
     void front_stage_cost(const std::vector<float>& Q) { core_.set_stage_cost(widen_rows(Q, 0.0f, false, "set_stage_cost", false)); }
+    void front_branch_seed(int branch, const std::vector<float>& traj) {
+        core_.set_branch_seed_trajectory(branch, widen_plan(traj, "set_branch_seed_trajectory"));
+    }
 
     struct CostArgs {
         std::vector<float> Q, QT, x_min, x_max, rho_x, rho_u, Wdu;

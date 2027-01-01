@@ -600,8 +600,10 @@ struct SolverOptions {
     int   sqp_iterations  = 2;
     int   admm_iterations = 200;
     float dt              = 0.05f;
-    float exit_tol        = 0.0f;
-    float rel_tol         = 0.0f;
+    // ADMM stops once its residual is below exit_tol + rel_tol * its first value; 0 for both runs all
+    // admm_iterations
+    float exit_tol        = 1e-3f;
+    float rel_tol         = 1e-3f;
     // Outer SQP/SCP early-exit tolerance on max relative-absolute trajectory step
     // max_{k,i} |w^{j+1} - w^j|_phys / max(1, |w^{j+1}|_phys) across the horizon, gated on inner
     // ADMM convergence. 0 disables early exit (always runs sqp_iterations).

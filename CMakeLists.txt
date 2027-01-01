@@ -112,6 +112,8 @@ if(CUDA_MPC_BUILD_TESTS)
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_constraints_and_python.py)
         add_test(NAME python_complementarity
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_complementarity_python.py)
+        add_test(NAME python_api
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_python_api.py)
         add_test(NAME python_errors
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_python_errors.py)
         add_test(NAME python_help

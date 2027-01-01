@@ -95,7 +95,7 @@ static void test_bicycle() {
     const int N = 30;
     using S = cuda_mpc::MPCSolver<Bicycle>;
     S old_api(N), new_api(N);
-    cuda_mpc::SolverOptions o; o.sqp_iterations = 3; o.admm_iterations = 150; o.dt = 0.1f;
+    cuda_mpc::SolverOptions o; o.exit_tol = o.rel_tol = 0.0f; o.sqp_iterations = 3; o.admm_iterations = 150; o.dt = 0.1f;
 
     old_api.set_options(o);
     old_api.set_cost_and_bounds({3, 3, 1, 0.1f, 0.5f, 2}, {50, 50, 10, 1, 0.5f, 2},
@@ -164,7 +164,7 @@ static void test_pendulum_dt_order() {
     const int N = 40;
     using S = cuda_mpc::MPCSolver<Pendulum>;
     S old_api(N), new_api(N), new_late(N);
-    cuda_mpc::SolverOptions o; o.sqp_iterations = 2; o.admm_iterations = 100; o.dt = 0.02f; o.rho = 300.0f;
+    cuda_mpc::SolverOptions o; o.exit_tol = o.rel_tol = 0.0f; o.sqp_iterations = 2; o.admm_iterations = 100; o.dt = 0.02f; o.rho = 300.0f;
 
     old_api.set_options(o);
     old_api.set_cost_and_bounds({10, 1, 0.1f}, {100, 10, 0.1f}, {-1e7f, -1e7f, -3}, {1e7f, 1e7f, 3},
@@ -216,7 +216,7 @@ static void test_rocket_auto_slacks() {
     cp.get<1>().set_A_row(1, {0, 1, 0}, 0.0f);
     cp.get<1>().set_c({0, 0, 1.4f}, 0.0f);
     cp.get<2>().radius = 16.0f;
-    cuda_mpc::SolverOptions o; o.sqp_iterations = 2; o.admm_iterations = 150; o.dt = 0.1f; o.rho = 40.0f;
+    cuda_mpc::SolverOptions o; o.exit_tol = o.rel_tol = 0.0f; o.sqp_iterations = 2; o.admm_iterations = 150; o.dt = 0.1f; o.rho = 40.0f;
 
     old_api.set_options(o);
     old_api.set_cost_and_bounds({10, 10, 10, 1, 1, 1, 0.2f, 0.2f, 0.2f}, {200, 200, 200, 50, 50, 50, 0.2f, 0.2f, 0.2f},
@@ -307,7 +307,7 @@ static void test_names_and_views() {
     const int N = 30;
     cuda_mpc::MPCSolver<Rocket, Plain> a(N);
     cuda_mpc::MPCSolver<Rocket, Named> b(N);
-    cuda_mpc::SolverOptions o; o.sqp_iterations = 2; o.admm_iterations = 150; o.dt = 0.1f; o.rho = 40.0f;
+    cuda_mpc::SolverOptions o; o.exit_tol = o.rel_tol = 0.0f; o.sqp_iterations = 2; o.admm_iterations = 150; o.dt = 0.1f; o.rho = 40.0f;
     cuda_mpc::Cost c; c.Q = {10, 10, 10, 1, 1, 1}; c.R = {0.2f, 0.2f, 0.2f}; c.Q_terminal = {200, 200, 200, 50, 50, 50};
     rocket_box(pp.get<0>()); rocket_box(pt.get<0>());
     auto setup = [&](auto& s, const auto& p) {
@@ -351,7 +351,7 @@ static void test_names_and_views() {
 static void test_solver_options() {
     const int N = 30;
     using S = cuda_mpc::MPCSolver<Pendulum>;
-    cuda_mpc::SolverOptions o; o.sqp_iterations = 2; o.admm_iterations = 60; o.dt = 0.02f; o.rho = 300.0f;
+    cuda_mpc::SolverOptions o; o.exit_tol = o.rel_tol = 0.0f; o.sqp_iterations = 2; o.admm_iterations = 60; o.dt = 0.02f; o.rho = 300.0f;
     cuda_mpc::Cost c; c.Q = {10, 1}; c.R = {0.1f}; c.Q_terminal = {100, 10};
     S::ConstraintParams b; b.set_u_min({-3}); b.set_u_max({3});
     auto setup = [&](S& s, const cuda_mpc::SolverOptions& opts) {
@@ -502,7 +502,7 @@ static void test_live_params() {
     const int N = 30;
     {   // nonlinear, thread linearization: model parameters
         using S = cuda_mpc::MPCSolver<Pendulum>;
-        cuda_mpc::SolverOptions o; o.dt = 0.02f; o.rho = 300.0f; o.admm_iterations = 60;
+        cuda_mpc::SolverOptions o; o.exit_tol = o.rel_tol = 0.0f; o.dt = 0.02f; o.rho = 300.0f; o.admm_iterations = 60;
         cuda_mpc::Cost c; c.Q = {10, 1}; c.R = {0.1f};
         S a(N), b(N);
         for (S* s : {&a, &b}) { s->set_options(o); s->set_cost(c); s->set_reference({3.14159265f, 0}); }
@@ -516,7 +516,7 @@ static void test_live_params() {
     {   // nonlinear, warp linearization, automatic slacks (lifting data kernel): both kinds, and masked
         using Cons = cuda_mpc::CompositeConstraint<RocketG, cuda_mpc::BoxSet<RocketG>, LiveZone, LiveTilt>;
         using S = cuda_mpc::MPCSolver<RocketG, Cons>;
-        cuda_mpc::SolverOptions o; o.dt = 0.1f; o.rho = 150.0f; o.admm_iterations = 80;
+        cuda_mpc::SolverOptions o; o.exit_tol = o.rel_tol = 0.0f; o.dt = 0.1f; o.rho = 150.0f; o.admm_iterations = 80;
         cuda_mpc::Cost c; c.Q = {2, 2, 4, 4, 4, 6}; c.R = {0.5f, 0.5f, 0.5f};
         auto thrust_box = [](Cons::Params& cp) { cp.get<0>().set_u_min({-1e4f, -1e4f, 3}); cp.get<0>().set_u_max({1e4f, 1e4f, 16}); };
         Cons::Params cp0{}; thrust_box(cp0);
@@ -555,7 +555,7 @@ static void test_live_params() {
     }
     {   // LTI: model parameters go through the host precompute
         using S = cuda_mpc::MPCSolver<DoubleIntegrator>;
-        cuda_mpc::SolverOptions o; o.dt = 0.05f; o.rho = 50.0f; o.admm_iterations = 60;
+        cuda_mpc::SolverOptions o; o.exit_tol = o.rel_tol = 0.0f; o.dt = 0.05f; o.rho = 50.0f; o.admm_iterations = 60;
         cuda_mpc::Cost c; c.Q = {10, 1}; c.R = {0.1f};
         S a(N), b(N);
         for (S* s : {&a, &b}) { s->set_options(o); s->set_cost(c); s->set_reference({1, 0}); }
@@ -592,7 +592,7 @@ static void test_solve_status() {
     using S = cuda_mpc::MPCSolver<Pendulum>;
     cuda_mpc::Cost c; c.Q = {10, 1}; c.R = {0.1f}; c.Q_terminal = {100, 10};
     S::ConstraintParams b; b.set_u_min({-3}); b.set_u_max({3});
-    cuda_mpc::SolverOptions o; o.sqp_iterations = 2; o.admm_iterations = 400; o.dt = 0.02f; o.rho = 300.0f;
+    cuda_mpc::SolverOptions o; o.exit_tol = o.rel_tol = 0.0f; o.sqp_iterations = 2; o.admm_iterations = 400; o.dt = 0.02f; o.rho = 300.0f;
     auto setup_with = [&](const cuda_mpc::SolverOptions& opts) {
         return [&c, &b, opts](S& s) { s.set_options(opts); s.set_cost(c); s.set_constraint_params(b); s.set_reference({3.14159265f, 0}); };
     };
@@ -632,7 +632,7 @@ static void test_solve_status() {
         cp.get<1>().set_c({0, 0, 1.4f}, 0.0f);
         cp.get<2>().radius = 16.0f;
         rocket_box(cp.get<0>());
-        cuda_mpc::SolverOptions ro; ro.sqp_iterations = 2; ro.admm_iterations = 150; ro.dt = 0.1f; ro.rho = 40.0f;
+        cuda_mpc::SolverOptions ro; ro.exit_tol = ro.rel_tol = 0.0f; ro.sqp_iterations = 2; ro.admm_iterations = 150; ro.dt = 0.1f; ro.rho = 40.0f;
         cuda_mpc::Cost rc; rc.Q = {10, 10, 10, 1, 1, 1}; rc.R = {0.2f, 0.2f, 0.2f}; rc.Q_terminal = {200, 200, 200, 50, 50, 50};
         s.set_options(ro); s.set_cost(rc); s.set_constraint_params(cp);
         s.set_reference({0, 0, 0, 0, 0, 0}, {0, 0, 9.81f});
@@ -660,7 +660,7 @@ static void test_merged_box() {
                                cuda_mpc::BoxConstraint<Bicycle, cuda_mpc::EmptyParams>>::value, "the default box runs with no parameters");
 
     const int N = 30;
-    cuda_mpc::SolverOptions o; o.sqp_iterations = 3; o.admm_iterations = 150; o.dt = 0.1f;
+    cuda_mpc::SolverOptions o; o.exit_tol = o.rel_tol = 0.0f; o.sqp_iterations = 3; o.admm_iterations = 150; o.dt = 0.1f;
     Obs::Params obs;
     obs.obs_min[0] = 4.0f; obs.obs_min[1] = -3.0f; obs.obs_max[0] = 6.0f; obs.obs_max[1] = 0.8f;
     obs.ego_g[0] = 1.0f; obs.ego_g[1] = 1.0f; obs.ego_g[2] = 0.5f; obs.ego_g[3] = 0.5f; obs.d_min = 0.2f;
@@ -712,7 +712,68 @@ static void test_merged_box() {
     std::printf("[clean api] box with OBCA: merged into OBCA's box (no extra copy) == OBCA alone; per-node box values hold\n");
 }
 
+// solve without u_prev uses the input the last solve returned, and set_branch_seed_trajectory / set_branch_reference
+// take states and inputs, constant or per node: bit-identical to the long forms, with and without hidden slacks
+template <typename Model, typename Cons>
+static void test_short_forms(const char* name, const cuda_mpc::Cost& c, const typename Cons::Params& cp, std::vector<float> x0) {
+    using S = cuda_mpc::MPCSolver<Model, Cons, true>;
+    constexpr int NX = Model::NX, NU = Model::NU, W = NX + NU;
+    const int N = 20;
+    S a(N, 2), b(N, 2);
+    cuda_mpc::SolverOptions o; o.sqp_iterations = 2; o.admm_iterations = 100; o.dt = 0.1f; o.rho = 40.0f;
+    for (S* s : {&a, &b}) { s->set_options(o); s->set_cost(c); s->set_constraint_params(cp); s->set_reference(std::vector<float>(NX, 0.0f)); }
+    auto run = [&](S& s, bool give_u) {
+        s.reset();
+        std::vector<float> x = x0, u(NU, 0.0f), plans;
+        for (int k = 0; k < 4; ++k) {
+            u = give_u ? s.solve(x, u) : s.solve(x);
+            for (int i = 0; i < NU; ++i) x[NX - NU + i] += 0.02f * u[i];
+            const float* p = s.all_branch_trajectories();
+            plans.insert(plans.end(), p, p + 2 * (N + 1) * W);
+        }
+        return plans;
+    };
+    const auto base = run(a, true);
+    CHECK(base == run(b, false), "%s: solve(x) differs from solve(x, last input)", name);
+
+    std::vector<float> xs, us, rows, xr(NX, 0.0f), ur(NU, 0.5f);
+    xr[0] = 1.0f;
+    for (int k = 0; k <= N; ++k) {
+        std::vector<float> x(NX, 0.1f * k), u(NU, 0.05f * k);
+        xs.insert(xs.end(), x.begin(), x.end()); us.insert(us.end(), u.begin(), u.end());
+        rows.insert(rows.end(), x.begin(), x.end()); rows.insert(rows.end(), u.begin(), u.end());
+    }
+    a.set_branch_config(1, {cuda_mpc::BranchSeed::SeedTrajectory, 1.0f}); b.set_branch_config(1, {cuda_mpc::BranchSeed::SeedTrajectory, 1.0f});
+    a.set_branch_seed_trajectory(1, rows); b.set_branch_seed_trajectory(1, xs, us);
+    const auto seeded = run(a, true);
+    CHECK(seeded == run(b, true) && seeded != base, "%s: set_branch_seed_trajectory(x, u)", name);
+    a.set_branch_reference_trajectory(1, rows); b.set_branch_reference(1, xs, us);
+    const auto led = run(a, true);
+    CHECK(led == run(b, true) && led != seeded, "%s: set_branch_reference per node", name);
+    std::vector<float> row = xr, constant;
+    row.insert(row.end(), ur.begin(), ur.end());
+    for (int k = 0; k <= N; ++k) constant.insert(constant.end(), row.begin(), row.end());
+    a.set_branch_reference_trajectory(1, constant); b.set_branch_reference(1, xr, ur);
+    const auto point = run(a, true);
+    CHECK(point == run(b, true) && point != led, "%s: constant set_branch_reference", name);
+    b.set_branch_reference(1, row);
+    CHECK(point == run(b, true), "%s: set_branch_reference of a stage vector", name);
+    CHECK(throws([&] { b.set_branch_reference(1, {1, 2, 3}); }) && throws([&] { b.set_branch_reference(1, xr, std::vector<float>(NU + 1)); }) &&
+          throws([&] { b.set_branch_reference(1, row, ur); }) && throws([&] { b.set_branch_seed_trajectory(1, xs, {1}); }),
+          "%s: wrong sizes accepted", name);
+    std::printf("[clean api] %s: short forms == long forms (bit-identical)\n", name);
+}
+
 int main() {
+    {
+        cuda_mpc::BoxConstraint<Bicycle>::Params b; b.set_u_min({-2, -0.6f}); b.set_u_max({2, 0.6f});
+        test_short_forms<Bicycle, cuda_mpc::BoxConstraint<Bicycle>>("bicycle", {{3, 3, 1, 0.1f}, {0.5f, 2}, {}, {1, 1}}, b, {2, 1, 0, 1});
+        using Cons = cuda_mpc::CompositeConstraint<Rocket, cuda_mpc::BoxSet<Rocket>, Glide>;
+        Cons::Params cp{};
+        rocket_box(cp.get<0>());
+        cp.get<Glide>().set_A_row(0, {1, 0, 0}, 0.0f); cp.get<Glide>().set_A_row(1, {0, 1, 0}, 0.0f); cp.get<Glide>().set_c({0, 0, 1.4f}, 0.0f);
+        test_short_forms<Rocket, Cons>("rocket (automatic slacks)", {{10, 10, 10, 1, 1, 1}, {0.2f, 0.2f, 0.2f}, {}, {1, 1, 1}}, cp, {30, -20, 50, -4, 3, -8});
+    }
     test_bicycle();
     test_merged_box();
     test_pendulum_dt_order();

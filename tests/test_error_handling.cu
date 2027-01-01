@@ -31,7 +31,7 @@ static void configure(Solver& s) {
     std::vector<float> Q = {10.0f, 1.0f, 0.1f}, xmin(3, -1e7f), xmax(3, 1e7f);
     xmin[2] = -2.0f; xmax[2] = 2.0f;
     s.set_cost_and_bounds(Q, Q, xmin, xmax, {50.0f, 50.0f}, {50.0f}, {0.0f}, 0.05f);
-    cuda_mpc::SolverOptions o;
+    cuda_mpc::SolverOptions o; o.exit_tol = o.rel_tol = 0.0f;
     o.sqp_iterations = 1; o.admm_iterations = 200; o.dt = 0.05f;
     s.set_options(o);
     s.set_constant_reference({0.0f, 0.0f});
