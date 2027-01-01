@@ -5,7 +5,7 @@
 // B. Akbari and M. Greeff, "CUDA MPC: A GPU-Native Solver for Model Predictive Control,"
 // arXiv:2608.03051, 2026.
 //
-// Tests of the extra variables:
+// Tests of the extra optimization variables:
 //   - global variables (N_GLOBAL > 0): one value for the whole horizon
 //   - auxiliary variables (N_AUX > 0): one value per time step
 //   - both together with NonlinearCost, ScalarNonlinearCost, LinearInequality, OBCA auto-lifting (LIFT = true),
@@ -606,7 +606,7 @@ int main() {
     test_obca_lifted_and_multibranch();
 
     if (g_failures == 0) {
-        std::printf("ALL EXTRA VARIABLE TESTS PASSED!\n");
+        std::printf("ALL EXTRA OPTIMIZATION VARIABLE TESTS PASSED!\n");
         return 0;
     }
     std::fprintf(stderr, "FAILED with %d errors.\n", g_failures);

@@ -60,7 +60,7 @@ class SolverOptions:
             previous plan instead of fixing them to u_prev (always on for the inputs the solver adds).
         rho: ADMM penalty of every entry of (x, u), used by set_cost and the Box bounds.
         rho_x, rho_u: the penalty per entry (NX and NU values), instead of rho.
-        rho_global, rho_aux: the same for the extra variables (N_GLOBAL and N_AUX values).
+        rho_global, rho_aux: the same for the extra optimization variables (N_GLOBAL and N_AUX values).
         preconditioning: scaling of (x, u) that ADMM works in: "dynamics" (from the discretized
             dynamics at precond_x, precond_u), "off", or "auto" ("dynamics" if the model sets
             use_preconditioning, otherwise "off"). Results are always unscaled.

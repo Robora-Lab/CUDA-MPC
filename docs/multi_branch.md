@@ -4,6 +4,12 @@ A nonconvex problem can have several good answers: pass an obstacle on the left 
 
 With `num_branches=K` the solver works on **the same problem from `K` starting plans at once** and returns the best result. The branches run side by side on GPU cores that one solve leaves partly idle, so a solve takes little longer than with one branch.
 
+![One branch stops behind the back wall of a parking bay, four branches drive around it and park](../media/u_parking_homotopy_py.gif)
+
+*The same parking problem. One branch gets stuck behind the back wall. With four, one branch finds the way around the bay, and the solver applies it.*
+
+The examples compare one branch with four:
+
 | One branch | Four branches |
 | --- | --- |
 | [U-bay parking](../python/examples/u_parking_homotopy_py.py): stuck behind the back wall, 6.9 m from the target | drives around the bay and parks within 1 cm |
@@ -121,7 +127,7 @@ In the parking example the median rate is about 6,000 Hz with `0`, 290 Hz with `
 
 The last entry shows the limit: all branches together no longer fit in the SMs' fast shared memory (`stats["used_smem_cache"]` is `False`). Use fewer branches or a shorter horizon then. If the branches cannot run at the same time at all, the solver says so with an error.
 
-A solver without branches is compiled without any of this and is as fast as before.
+A solver without branches is compiled without any of this.
 
 ## Solving K problems at once
 

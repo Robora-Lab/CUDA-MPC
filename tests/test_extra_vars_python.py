@@ -9,13 +9,17 @@
 
 import os
 import re
+import subprocess
 import sys
+import tempfile
+
 import numpy as np
 
 ROOT = os.path.abspath(os.path.join(os.path.dirname(__file__), ".."))
 sys.path.insert(0, os.path.join(ROOT, "python"))
 
 import cuda_mpc
+from cuda_mpc.compiler import _find_nvcc
 
 
 def test_free_final_time_python():
@@ -244,15 +248,35 @@ def test_global_bounds_per_node():
 
 
 def test_docs_snippets():
-    """The examples of docs/extra_vars.md give the answers stated there."""
+    """The programs of docs/extra_vars.md give the answers stated there."""
     with open(os.path.join(ROOT, "docs", "extra_vars.md")) as f:
-        code = [c for c in re.findall(r"```python\n(.*?)```", f.read(), re.S) if "solver.solve" in c]
-    shortest, soft = {}, {"np": np, "cuda_mpc": cuda_mpc}
-    exec(code[0], shortest)
-    assert abs(float(shortest["T"]) - 2.0) < 0.02, f"docs: T = {shortest['T']}"
-    exec(code[1], soft)
-    assert abs(soft["s"][0] - 0.3) < 0.02 and abs(soft["s"][-1]) < 0.01, f"docs: s = {soft['s']}"
-    print(f"  [Py Test 5 docs] T={shortest['T']:.4f}, s={soft['s'][0]:.3f} .. {soft['s'][-1]:.3f}")
+        text = f.read()
+    soft, shortest, distance = (c for c in re.findall(r"```python\n(.*?)```", text, re.S) if "solver.solve" in c)
+    out = {}
+    exec(soft, out)
+    assert abs(out["s"][0] - 0.3) < 0.02 and abs(out["s"][-1]) < 0.01, f"docs: s = {out['s']}"
+    exec(shortest, out)
+    assert abs(float(out["T"]) - 2.0) < 0.02, f"docs: T = {out['T']}"
+    exec(distance, out)
+    assert abs(float(out["d"]) - 0.7) < 0.02, f"docs: d = {out['d']}"
+
+    programs = re.findall(r"```cpp\n(.*?)```", text, re.S)
+    with tempfile.TemporaryDirectory() as tmp:
+        builds = []
+        for i, code in enumerate(programs):
+            with open(os.path.join(tmp, f"{i}.cu"), "w") as f:
+                f.write(code)
+            builds.append(subprocess.Popen(
+                [_find_nvcc(), "-std=c++17", "-O3", "--expt-relaxed-constexpr", "--use_fast_math", "--ftz=true",
+                 "-I", os.path.join(ROOT, "include"), f"{i}.cu", "-o", f"{i}.out"], cwd=tmp))
+        assert all([b.wait() == 0 for b in builds]), "docs: a C++ program does not compile"
+        cpp_soft, cpp_time = (subprocess.run([os.path.join(tmp, f"{i}.out")], stdout=subprocess.PIPE, universal_newlines=True,
+                                             check=True).stdout for i in range(len(programs)))
+    excess = [float(line.split()[-1]) for line in cpp_soft.splitlines()]
+    assert abs(excess[0] - 0.3) < 0.02 and abs(excess[-1]) < 0.01, f"docs, C++: s = {excess}"
+    assert abs(float(cpp_time.split()[-1]) - 2.0) < 0.02, f"docs, C++: {cpp_time}"
+    print(f"  [Py Test 5 docs] s={out['s'][0]:.3f} .. {out['s'][-1]:.3f}, T={out['T']:.4f}, d={out['d']:.3f}; "
+          f"C++: s={excess[0]:.3f} .. {excess[-1]:.3f}, {cpp_time.strip()}")
 
 
 if __name__ == "__main__":
@@ -262,5 +286,5 @@ if __name__ == "__main__":
     test_obca_multibranch_and_errors()
     test_global_bounds_per_node()
     test_docs_snippets()
-    print("ALL PYTHON EXTRA VARIABLE TESTS PASSED!")
+    print("ALL PYTHON EXTRA OPTIMIZATION VARIABLE TESTS PASSED!")
 

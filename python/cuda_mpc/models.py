@@ -32,7 +32,7 @@ class ModelSpec:
             Default: nu.
         n_global: number of variables with one value for the whole horizon, e.g. the time a move takes: glob[0],
             glob[1], ... in the dynamics, costs and constraints. Default: 0.
-        n_aux: number of extra variables with one value per time step, e.g. the slack of a soft constraint:
+        n_aux: number of extra optimization variables with one value per time step, e.g. the slack of a soft constraint:
             aux[0], aux[1], ... in costs and constraints, not in the dynamics. Default: 0.
         params_struct: C++ members of the parameters p, with their values.
         exact_rk4_jacobian: derivatives of the full RK4 step instead of a cheaper approximation; more

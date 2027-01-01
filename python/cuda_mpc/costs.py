@@ -54,7 +54,7 @@ class NonlinearCost(CostSpec):
         rows: number of residual entries M (>= 1).
         r_body: C++/CUDA statements that set r[0..M-1]. Available names: w (physical stage vector
             (x_k, u_{k-1}), NX_BAR entries), x = w (state), u = w + NX (inputs), p (params array),
-            glob and aux (the extra variables, if the model has them), the constants NX, NU, NX_BAR,
+            glob and aux (the extra optimization variables, if the model has them), the constants NX, NU, NX_BAR,
             GLOBAL_OFFSET, AUX_OFFSET (where glob and aux start in w), and helper sq(v) = v * v.
         weights: M nonnegative weights (default: all 1.0).
         params: runtime parameters p[0..], changeable without recompiling.

@@ -2,7 +2,11 @@
 
 `set_cost` weighs the distance of each state and input to a reference. That is enough when you know what every state should be. Often you know only the goal: where the hand of a robot arm should be, but not its joint angles; that a car should get far along a track, but not when to brake. A **nonlinear cost** states such a goal directly, as a function of the state and the input.
 
-| Example | The cost says | What the solver finds by itself |
+![A race car on a hairpin circuit finds its own racing line](../media/mpcc_racing_py.gif)
+
+*The cost only rewards progress along the track. The solver finds the racing line, the braking points and the speed.*
+
+| Example | The cost says | What the solver determines |
 | --- | --- | --- |
 | [Franka arm](../python/examples/franka_taskspace_fk_py.py): draw a figure-8 around a moving box | tool tip on the curve, tool pointing down | all seven joint angles, and the way around the box |
 | [Racing](../python/examples/mpcc_racing_py.py) on a hairpin circuit | get far along the track | the racing line, the braking points and the speed |
@@ -44,7 +48,7 @@ The body is C++ code that runs on the GPU. It can use:
 | Name | Meaning |
 | --- | --- |
 | `x`, `u` | state and input. At node `k` they are `x_k` and `u_{k-1}`, the pair that constraints see as well |
-| `glob`, `aux` | global and auxiliary variables, if the model has them ([Extra variables](extra_vars.md)) |
+| `glob`, `aux` | global and auxiliary variables, if the model has them ([Extra optimization variables](extra_vars.md)) |
 | `w` | all of them in one array: `w[i]` is `x[i]`, `w[NX + i]` is `u[i]`, `w[GLOBAL_OFFSET + g]` is `glob[g]`, `w[AUX_OFFSET + a]` is `aux[a]` |
 | `p` | your parameters |
 | `NX`, `NU`, `NX_BAR` | sizes, with `NX_BAR = NX + NU` (plus `NU_CTRL`, `N_GLOBAL`, `N_AUX`, `GLOBAL_OFFSET`, `AUX_OFFSET`) |
@@ -109,7 +113,7 @@ The arrays start at zero, so only nonzero entries have to be set.
 
 ## Changing a cost between solves
 
-The code of a cost is compiled in. Its parameters, weights and `reg` can change at any time, at no cost in speed:
+The code of a cost is compiled in. Its parameters, weights and `reg` can change between solves without recompiling:
 
 ```python
 hand.params = [0.5, 1.3, 1.0, 0.8]               # a new target
@@ -141,7 +145,7 @@ A cost at the last node only, `cost.at_nodes([N])`, is a *terminal cost*. Node 0
 
 ## When it converges poorly
 
-- **Tune `rho` first**, as in every problem: see [Tuning](tuning.md). In the racing example a poor `rho` makes the car spin, and a good one also halves the number of SQP iterations.
+- **Tune `rho` first**, as in every problem. In the racing example a poor `rho` makes the car spin, and a good one also halves the number of SQP iterations.
 - **Scale the weights.** A weight far above `rho` makes ADMM slow. The curvature that a residual adds is about `weight * (its derivative)^2`.
 - **Allow more than one SQP iteration.** The cost is approximated around the last plan, and one iteration follows a strongly curved cost only slowly.
 - **Raise `reg`** of a `ScalarNonlinearCost` if the plan jumps back and forth.

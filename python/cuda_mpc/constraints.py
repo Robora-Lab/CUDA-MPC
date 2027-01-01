@@ -73,7 +73,7 @@ class ConstraintSpec:
 @dataclass
 class Box(ConstraintSpec):
     """Box bounds x_min <= x <= x_max on the state (NX values), u_min <= u <= u_max on the inputs
-    (NU_CTRL or NU values), and the same for the extra variables: global_min, global_max (N_GLOBAL values)
+    (NU_CTRL or NU values), and the same for the extra optimization variables: global_min, global_max (N_GLOBAL values)
     and aux_min, aux_max (N_AUX values).
     A bound left out is open, and |value| >= 1e4 means unbounded. Like any constraint's parameters they
     can change at runtime (set_constraint_params) and per node (set_stage_constraint_params). Listed
@@ -598,7 +598,7 @@ class NonlinearInequality(ConstraintSpec):
         rows: number of inequalities M.
         g_body: C++/CUDA statements that set g[0..M-1]. Available names: w (stage vector (x_k, u_{k-1}),
             physical units, NX_BAR entries), x = w (state), u = w + NX (inputs), p (the params array),
-            glob and aux (the extra variables, if the model has them), the constants NX, NU, NX_BAR,
+            glob and aux (the extra optimization variables, if the model has them), the constants NX, NU, NX_BAR,
             GLOBAL_OFFSET, AUX_OFFSET (where glob and aux start in w), and the helper sq(v) = v * v.
         params: runtime parameters p[0..], changeable with set_constraint_params and per node with
             set_stage_constraint_params without recompiling (e.g. obstacle centers, radii).

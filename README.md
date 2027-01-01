@@ -290,8 +290,8 @@ In a control loop, call `solve` once per step with the measured state: each solv
 | `sqp_iterations` | 2 | Linearizations of the dynamics and constraints per solve |
 | `admm_iterations` | 200 | ADMM iterations per SQP iteration, at most |
 | `dt` | 0.05 | Time step of the horizon (s) |
-| `exit_tol`, `rel_tol` | 0 (off) | Stop ADMM once the residual is below `exit_tol + rel_tol` × its first value |
-| `sqp_tol` | 0 (off) | Stop outer SQP on GPU once ADMM converged and the max relative-absolute physical trajectory step across the horizon is `<= sqp_tol` (reported via `sqp_iters_used`, `sqp_step`) |
+| `exit_tol`, `rel_tol` | C++: 0 (off), Python: 1e-3 | Stop ADMM once the residual is below `exit_tol + rel_tol` × its first value |
+| `sqp_tol` | 0 (off) | Stop SQP once ADMM has converged and the plan's largest relative change is at most `sqp_tol` (`stats` reports `sqp_iters_used` and `sqp_step`) |
 | `rho` | 100 | ADMM penalty; `rho_x`, `rho_u`, `rho_global`, `rho_aux` set it per entry |
 | `warm_start` | `Full` | `Full`: shift the previous plan and ADMM state · `Plan`: the plan only · `Off`: start every solve cold |
 | `initial_guess` | `Zero` | First solve's plan: zeros, or `HoldState` (`x0` and `u_prev` at every node) |
@@ -305,7 +305,7 @@ List constraints in Python, or combine them with `CompositeConstraint<Model, ...
 
 | Constraint | C++ API | Python API | Form |
 | --- | --- | --- | --- |
-| Box bounds | `BoxConstraint<Model>` / `BoxSet<Model>` | `cuda_mpc.Box(x_min, x_max, u_min, u_max)` | `x_min <= x <= x_max`, `u_min <= u <= u_max`; the same for [extra variables](#extra-variables) |
+| Box bounds | `BoxConstraint<Model>` / `BoxSet<Model>` | `cuda_mpc.Box(x_min, x_max, u_min, u_max)` | `x_min <= x <= x_max`, `u_min <= u <= u_max`; the same for [extra optimization variables](#extra-optimization-variables) |
 | Linear inequalities | `LinearInequalitySet<Model, N_ROWS>` | `cuda_mpc.LinearInequality(A, b)` | `A z <= b` |
 | Affine equalities | `AffineEqualitySet<Model, N_ROWS>` | `cuda_mpc.AffineEquality(C, d)` | `C z = d` |
 | Euclidean ball | `L2BallSet<Model, IDX...>` | `cuda_mpc.L2Ball(indices, radius, center)` | `\|\|z[indices] - center\|\|_2 <= radius` |
@@ -374,7 +374,7 @@ solver.set_cost(Q=[0.0, 0.0, 0.3, 0.3], R=[0.1, 0.1])    # added to the nonlinea
 | Any smooth function | `ScalarNonlinearCost<Model, F>` | `cuda_mpc.ScalarNonlinearCost(eval_body, grad_body, hessian_body, reg, params)` | `L(x, u)` |
 | Combination | `CompositeCost<Model, Cs...>` | `costs=[c1, c2, ...]` | their sum |
 
-- **Same speed per iteration.** The cost is approximated by a quadratic one once per SQP iteration, together with the dynamics. The ADMM iterations stay the same, and a solver without nonlinear costs is as fast as before.
+- **Same speed per iteration.** The cost is approximated by a quadratic one once per SQP iteration, together with the dynamics. The ADMM iterations stay the same, and a solver without nonlinear costs is compiled without this code.
 - **Derivatives are optional.** Without them the GPU uses finite differences.
 - **Change it between solves.** `set_cost_params` updates targets and weights without recompiling. They can also differ per node, and `.at_nodes([N])` applies a cost to the last node only.
 
@@ -382,27 +382,41 @@ In C++ the cost is a template argument of the solver. Both kinds, with their opt
 
 ---
 
-## Extra Variables
+## Extra Optimization Variables
 
-Some problems have more to decide than states and inputs. *How much distance* can a drone keep from all obstacles? *How long* does a move take? Each is one number for the whole plan. *How far* is a soft limit exceeded? That is one number per time step. Add such variables with `n_global` (one value for the whole horizon) and `n_aux` (one value per step):
+MPC optimizes a state and an input for every time step. You can add extra optimization variables, which the solver chooses together with them: how far to stay away from obstacles, how long a move takes, or how much a limit may be exceeded.
+
+| | One value for the whole plan | One value per time step |
+| --- | --- | --- |
+| Number of them | `n_global` | `n_aux` |
+| Name in your code | `glob[0]`, `glob[1]`, ... | `aux[0]`, `aux[1]`, ... |
+| May appear in | dynamics, cost, constraints | cost, constraints |
+| Typical use | largest safety distance, shortest time, an unknown parameter | soft limits |
+
+For example, a cart should stay below 0.3 m, but it is already at 0.6 m. With an excess `s` that costs extra, the limit becomes soft, and the cart returns to it as fast as the price demands:
 
 ```python
 cart = cuda_mpc.ModelSpec(
-    name="MinTimeCart", nx=2, nu=1, n_global=1,            # glob[0] = T, the time the move takes
-    dynamics_body="dx[0] = glob[0] * x[1]; dx[1] = glob[0] * u[0];")
+    name="SoftCart", nx=2, nu=1, n_aux=1,                  # aux[0] = s, the excess
+    dynamics_body="dx[0] = x[1]; dx[1] = u[0];")
 
-box = cuda_mpc.Box(u_min=[-1.0], u_max=[1.0], global_min=[0.4], global_max=[10.0])
-# ... solver, cost and reference as usual ...
-T = solver.predicted_global()[0]                           # the time the solver has chosen
+constraints = [
+    cuda_mpc.Box(u_min=[-2.0], u_max=[2.0], aux_min=[0.0]),                      # s >= 0
+    cuda_mpc.NonlinearInequality(rows=1, g_body="g[0] = x[0] - aux[0] - 0.3f;"),  # x[0] <= 0.3 + s
+]
+solver = cuda_mpc.compile_solver(cart, N=30, constraints=constraints)
+solver.set_options(dt=0.05, sqp_iterations=3, admm_iterations=500, rho=50.0)
+solver.set_cost(Q=[2.0, 0.5], R=[0.1], Q_aux=[200.0])      # Q_aux: the price of the excess
+
+u, stats = solver.solve([0.6, 0.0], u_prev=[0.0])
+s = solver.predicted_aux()                                 # 0.3 at first, 0 once the cart is back
 ```
 
-- **Use them where you need them.** `glob` may appear in the dynamics, costs and constraints, `aux` in costs and constraints, also together with collision avoidance, nonlinear costs and branches.
-- **Typical uses.** `n_global`: the best worst case, the shortest time, an unknown parameter. `n_aux`: soft constraints.
-- **Solved together with the rest.** The time steps agree on a global variable within the ADMM iterations. A solver without extra variables is as fast as before.
+- **An input or an extra optimization variable?** What changes at every step *and* moves the system is an input.
+- **Solved together with the rest.** The time steps agree on a global variable within the ADMM iterations. A solver without extra optimization variables is compiled without this code.
+- **Two examples.** A drone [flies between moving obstacles](python/examples/quad_safety_bubble_py.py) with the largest safety bubble that fits along its plan, and another [lands on a moving platform](python/examples/quad_moving_intercept_py.py) in the shortest time.
 
-Two drones show them: one [flies between moving obstacles](python/examples/quad_safety_bubble_py.py) with the largest safety bubble that fits along its plan, the other [lands on a moving platform](python/examples/quad_moving_intercept_py.py) in the shortest time.
-
-In C++ the numbers are members of the model, `N_GLOBAL` and `N_AUX`. Short complete programs, all options and tuning advice are in [`docs/extra_vars.md`](docs/extra_vars.md).
+In C++ the numbers are members of the model, `N_GLOBAL` and `N_AUX`. Complete programs in Python and C++, for a soft limit, the shortest time and the largest distance, are in [`docs/extra_vars.md`](docs/extra_vars.md).
 
 ---
 
@@ -423,7 +437,7 @@ u, stats = solver.solve(x, u)                      # stats["best_branch"]: which
 
 - **The same problem.** All branches have the same model, cost and constraints. Starting plans are only guesses.
 - **A checked winner.** The GPU checks every branch on the nonlinear dynamics and constraints and takes the cheapest feasible one.
-- **Little extra time.** The branches run side by side on GPU cores that one solve leaves partly idle, and by default the solve does not wait for the slower ones. A solver without branches is as fast as before.
+- **Time per solve.** The branches run side by side on GPU cores that one solve leaves partly idle, and by default the solve does not wait for the slower ones. [Measured times](docs/multi_branch.md#speed) for 1 to 8 branches are in the docs.
 
 `solve_batch` uses the branches for `K` separate problems instead, such as several robots. In C++ the solver is `MultiBranchMPCSolver<Model, Constraints> solver(N, K)`. Everything else is in [`docs/multi_branch.md`](docs/multi_branch.md).
 
@@ -499,7 +513,7 @@ python/examples/       18 Python examples
 examples/              8 C++ examples (main.cu, config.yaml, animate.py) and shared helpers
 docs/constraints.md    Every constraint parameter, per-node values and masks
 docs/nonlinear_cost.md Nonlinear costs: hand positions, race progress, any smooth function
-docs/extra_vars.md     Extra variables: a safety distance, the time a move takes, soft constraints
+docs/extra_vars.md     Extra optimization variables: soft limits, the shortest time, the largest distance
 docs/multi_branch.md   Multi-Branch MPC: solving from several starting plans at once, and solve_batch
 tests/                 C++ and Python tests; run_all_tests.py runs them all
 scripts/               generate_gifs.py

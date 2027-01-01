@@ -270,7 +270,7 @@ def render_gif(gif_path, log, show=False):
 
     # Right: 4 stacked plots
     axes = [fig.add_subplot(gs[k]) for k in range(4)]
-    axes[0].set_title(f"Extra Variables, Tilt & Solver Frequency (N = {N})", fontsize=13, fontweight="bold")
+    axes[0].set_title(f"Extra Optimization Variables & Solver Frequency (N = {N})", fontsize=12, fontweight="bold")
     lands, tilt = times + T, tilt_deg(states)
     panels = (("Landing at [s]", "#2ca02c", "Predicted (t + T)", lands), ("Margin Used [m]", "#f59e0b", None, used),
               ("Tilt [deg]", "#9467bd", "Tilt", tilt), ("Freq [Hz]", "#8c564b", None, freqs))
