@@ -1,0 +1,19 @@
+{# Previous and next page as two nodes on one line, then the credits #}
+<footer class="foot">
+  {% if not page.is_homepage and (page.previous_page or page.next_page) %}
+  <nav class="foot__nav md-grid" aria-label="Previous and next page">
+    {% if page.previous_page and not page.previous_page.is_homepage %}
+    <a class="foot__prev" rel="prev" href="{{ page.previous_page.url | url }}"><small>Before this</small>{{ page.previous_page.title }}</a>
+    {% else %}<span></span>{% endif %}
+    {% if page.next_page %}
+    <a class="foot__next" rel="next" href="{{ page.next_page.url | url }}"><small>Next</small>{{ page.next_page.title }}</a>
+    {% endif %}
+  </nav>
+  {% endif %}
+  <div class="foot__credits">
+    <div class="md-grid">
+      <p>{{ config.copyright }}</p>
+      <p><a href="https://arxiv.org/abs/2608.03051">Paper</a> <a href="https://pypi.org/project/cuda-mpc/">PyPI</a> <a href="{{ config.repo_url }}">GitHub</a></p>
+    </div>
+  </div>
+</footer>

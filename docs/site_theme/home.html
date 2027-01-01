@@ -1,0 +1,31 @@
+{% extends "main.html" %}
+
+{# Landing page: a recorded closed loop of the solver, replayed by assets/site.js #}
+{% block hero %}
+<section class="hero">
+  <div class="hero__text md-grid">
+    <div class="hero__logo"><img class="on-light" src="{{ 'assets/logo.png' | url }}" alt="CUDA MPC logo"><img class="on-dark" src="{{ 'assets/logo_dark.png' | url }}" alt="CUDA MPC logo"></div>
+    <div>
+      <h1>A <em>GPU-native</em> solver for model predictive control</h1>
+      <p>A C++ and Python library for nonlinear MPC with constraints, obstacles and contact. It combines sequential quadratic programming (SQP) with ADMM and runs on NVIDIA GPUs.</p>
+      <p class="hero__actions">
+        <a class="primary" href="{{ 'getting_started/' | url }}">Get started</a>
+        <a href="https://arxiv.org/abs/2608.03051">Read the paper</a>
+        <a href="https://pypi.org/project/cuda-mpc/"><code>pip install cuda-mpc</code></a>
+      </p>
+    </div>
+  </div>
+  <figure class="flight" data-src="{{ 'assets/flight.json' | url }}">
+    <canvas role="img" aria-label="A drone flies between four moving obstacles. The dots are the plan it makes at every instant."></canvas>
+    <figcaption class="md-grid">
+      <button type="button" aria-label="Pause">Pause</button>
+      <input type="range" min="0" value="0" aria-label="Time of the flight">
+      <output></output>
+      <p>A drone plans its path between moving obstacles, with the largest safety bubble that fits.</p>
+    </figcaption>
+  </figure>
+</section>
+{% endblock %}
+
+{# The heading of the page is in the hero #}
+{% block content %}{{ page.content }}{% endblock %}

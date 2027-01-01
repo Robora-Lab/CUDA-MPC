@@ -1,0 +1,19 @@
+{# Our own bar: logo, one link per section of the site, search, color mode and repository #}
+<header class="md-header" data-md-component="header">
+  <nav class="md-header__inner md-grid" aria-label="Header">
+    <label class="md-header__button md-icon" for="__drawer">{% include ".icons/material/menu.svg" %}</label>
+    <a href="{{ nav.homepage.url | url }}" class="brand" aria-label="{{ config.site_name }}" data-md-component="logo">
+      <img class="on-light" src="{{ config.theme.logo | url }}" alt=""><img class="on-dark" src="{{ 'assets/logo_bar.svg' | url }}" alt=""><span><b>CUDA</b> MPC</span>
+    </a>
+    <div class="sections">
+      {% for item in nav.items if item.children %}
+      <a href="{{ (item.children | first).url | url }}"{% if item.active %} aria-current="true"{% endif %}>{{ item.title }}</a>
+      {% endfor %}
+    </div>
+    {% include "partials/palette.html" %}
+    {% include "partials/javascripts/palette.html" %}
+    <label class="md-header__button md-icon" for="__search">{% include ".icons/material/magnify.svg" %}</label>
+    {% include "partials/search.html" %}
+    <a class="repo" href="{{ config.repo_url }}">GitHub</a>
+  </nav>
+</header>

@@ -1,0 +1,116 @@
+# CUDA MPC: A GPU-Native Solver for Model Predictive Control
+# https://github.com/Robora-Lab/CUDA-MPC
+# Copyright (c) 2026 Babak Akbari and Melissa Greeff
+# Licensed under the MIT License (see LICENSE). If you use this code in your research, please cite:
+# B. Akbari and M. Greeff, "CUDA MPC: A GPU-Native Solver for Model Predictive Control,"
+# arXiv:2608.03051, 2026.
+#
+# Documentation website. Preview it with:
+#   pip install -r docs/requirements.txt && mkdocs serve
+
+site_name: CUDA MPC
+site_description: A GPU-native solver for nonlinear model predictive control, by Babak Akbari and Melissa Greeff
+site_url: https://robora-lab.github.io/CUDA-MPC/
+site_author: Babak Akbari and Melissa Greeff
+copyright: >-
+  Copyright &copy; 2026 Babak Akbari and Melissa Greeff. MIT License.
+  Please <a href="https://arxiv.org/abs/2608.03051">cite the paper</a> if you use this work.
+repo_url: https://github.com/Robora-Lab/CUDA-MPC
+repo_name: CUDA-MPC
+edit_uri: ""
+
+docs_dir: docs
+site_dir: build/site
+exclude_docs: |
+  requirements.txt
+  /hooks.py
+  /site_theme/
+  __pycache__/
+strict: true
+
+nav:
+  - Home: index.md
+  - Start:
+      - Getting started: getting_started.md
+      - Examples: examples.md
+      - How it works: how_it_works.md
+  - Guides:
+      - Cost function: cost.md
+      - Constraints: constraints_overview.md
+      - Per-node values: per_node.md
+      - Extra optimization variables: extra_vars.md
+      - Python functions: python_functions.md
+      - Multi-Branch MPC: multi_branch.md
+      - Solving in GPU memory: gpu_arrays.md
+      - Neural networks: neural.md
+      - Tuning: tuning.md
+  - Reference:
+      - Python API: python_api.md
+      - Constraint reference: constraints.md
+      - Benchmarks: benchmarks.md
+      - Cite and license: cite.md
+
+theme:
+  name: material
+  custom_dir: docs/site_theme
+  logo: assets/logo_bar_light.svg
+  favicon: assets/logo.png
+  font: {text: Poppins, code: Roboto Mono}
+  palette:
+    - scheme: default
+      primary: black
+      accent: indigo
+      toggle: {icon: material/weather-night, name: Dark mode}
+    - scheme: slate
+      primary: black
+      accent: indigo
+      toggle: {icon: material/weather-sunny, name: Light mode}
+  features:
+    - navigation.sections
+    - navigation.top
+    - navigation.footer
+    - content.code.copy
+    - search.highlight
+
+hooks:
+  - docs/hooks.py
+
+plugins:
+  - search
+  - mkdocstrings:
+      handlers:
+        python:
+          paths: [python]
+          options:
+            docstring_style: google
+            docstring_options: {warn_unknown_params: false, warn_missing_types: false}  # "exit_tol, rel_tol:" documents two at once
+            show_source: false
+            show_root_heading: true
+            show_root_full_path: false
+            show_signature_annotations: false
+            members_order: source
+            separate_signature: true
+            filters: ["!^_"]
+            heading_level: 3
+
+markdown_extensions:
+  - admonition
+  - attr_list
+  - md_in_html
+  - tables
+  - toc: {permalink: true}
+  - pymdownx.highlight: {auto_title: true}
+  - pymdownx.superfences:
+      custom_fences:  # ```math blocks, which GitHub renders as well
+        - name: math
+          class: arithmatex
+          format: !!python/object/apply:pymdownx.arithmatex.arithmatex_fenced_format {kwds: {mode: generic, tag: div}}
+  - pymdownx.arithmatex: {generic: true}
+
+extra_css:
+  - assets/extra.css
+
+extra_javascript:
+  - assets/site.js
+  - assets/mathjax.js
+  - https://cdn.jsdelivr.net/npm/mathjax@3/es5/tex-mml-chtml.js

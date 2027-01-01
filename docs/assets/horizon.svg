@@ -1,0 +1,10 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 760 250" font-family="Poppins, Arial, sans-serif" font-size="14" fill="#7b8296">
+  <!-- Copyright (c) 2026 Babak Akbari and Melissa Greeff -->
+  <text x="4" y="24">The plan: one node per time step</text>
+  <path d="M36 92C130 30 190 40 262 78S420 130 500 88 640 40 724 66" fill="none" stroke="#7b8296" stroke-width="1.5"/>
+  <g fill="#4568ff"><circle cx="36" cy="92" r="6"/><circle cx="92" cy="62" r="6"/><circle cx="148" cy="48" r="6"/><circle cx="204" cy="53" r="6"/><circle cx="262" cy="78" r="6"/><circle cx="320" cy="101" r="6"/><circle cx="378" cy="112" r="6"/><circle cx="436" cy="109" r="6"/><circle cx="494" cy="91" r="6"/><circle cx="552" cy="68" r="6"/><circle cx="610" cy="57" r="6"/><circle cx="667" cy="56" r="6"/><circle cx="724" cy="66" r="6"/></g>
+  <g stroke="#7b8296" stroke-width="1" stroke-dasharray="3 4" opacity=".7"><path d="M36 102V166M92 72V166M148 58V166M204 63V166M262 88V166M320 111V166M378 122V166M436 119V166M494 101V166M552 78V166M610 67V166M667 66V166M724 76V166"/></g>
+  <g fill="none" stroke="#4568ff" stroke-width="2"><rect x="16" y="168" width="208" height="42" rx="5"/><rect x="242" y="168" width="214" height="42" rx="5"/><rect x="474" y="168" width="270" height="42" rx="5"/><path d="M225 183h16M241 195h-16M457 183h16M473 195h-16"/></g>
+  <g text-anchor="middle"><text x="120" y="194">GPU core 1</text><text x="349" y="194">GPU core 2</text><text x="609" y="194">GPU core 3</text></g>
+  <text x="4" y="240">All nodes are solved at the same time. Only neighboring cores exchange values.</text>
+</svg>

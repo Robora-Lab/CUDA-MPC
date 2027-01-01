@@ -1,0 +1,15 @@
+{% extends "base.html" %}
+
+{# Citation data of the paper, which search engines such as Google Scholar read #}
+{% block extrahead %}
+  <meta name="author" content="Babak Akbari and Melissa Greeff">
+  <link rel="license" href="{{ config.repo_url }}/blob/main/LICENSE">
+  {% if page and page.is_homepage %}
+  <meta name="citation_title" content="CUDA MPC: A GPU-Native Solver for Model Predictive Control">
+  <meta name="citation_author" content="Akbari, Babak">
+  <meta name="citation_author" content="Greeff, Melissa">
+  <meta name="citation_publication_date" content="2026/08/04">
+  <meta name="citation_arxiv_id" content="2608.03051">
+  <meta name="citation_pdf_url" content="https://arxiv.org/pdf/2608.03051">
+  {% endif %}
+{% endblock %}

@@ -26,6 +26,7 @@ cuda13 = ["cuda-toolkit[nvcc]>=13,<14"]  # nvcc from pip, for drivers that suppo
 
 [project.urls]
 Homepage = "https://github.com/Robora-Lab/CUDA-MPC"
+Documentation = "https://robora-lab.github.io/CUDA-MPC/"
 Paper = "https://arxiv.org/abs/2608.03051"
 
 # The wheel carries the C++ headers of include/ next to the Python code: solvers are compiled from
