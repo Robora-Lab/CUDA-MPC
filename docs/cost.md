@@ -170,9 +170,61 @@ The solver differentiates both kinds by central finite differences on the GPU. Y
 
 The arrays start at zero, so only nonzero entries have to be set.
 
-### Several costs
+### Several costs: the general case
 
-Several costs are a list in Python, `costs=[hand, upright]`, and a `cuda_mpc::CompositeCost<Model, Cost1, Cost2>` in C++, where `params.get<0>()` are the parameters of the first. They add up: $L = L_1 + L_2 + \dots$
+A solver takes any number of nonlinear costs, of both kinds, and adds them to the quadratic one. In general, the cost of node $k$ is
+
+```math
+\begin{aligned}
+L_k(w) = \; & \tfrac12 \lVert x - x^{\mathrm{ref}} \rVert_Q^2 + \tfrac12 \lVert u - u^{\mathrm{ref}} \rVert_R^2 && \text{the quadratic cost} \\
+& + \sum_{a} \tfrac12 \sum_{i} W_{a,i} \, r_{a,i}(w;\, p_a)^2 && \text{every NonlinearCost } a \\
+& + \sum_{b} \ell_b(w;\, p_b) && \text{every ScalarNonlinearCost } b
+\end{aligned}
+```
+
+where $w = (x, u)$ and every cost has its own parameters $p$ (and the change of the input counts through `Wdu`). Add to the arm above a cost for an elbow that comes near a hot surface at $c$, highest at $c$ and fading over the distance $d$:
+
+```math
+\ell(x) = p_0 \exp\!\left( -\frac{(l_1 \cos x_0 - c_x)^2 + (l_1 \sin x_0 - c_y)^2}{d^2} \right)
+```
+
+In Python, give the costs as a dict, whose names you use later, or as a list:
+
+```python
+heat = cuda_mpc.ScalarNonlinearCost(
+    eval_body="""
+        const float ex = p[4] * cosf(x[0]) - p[1], ey = p[4] * sinf(x[0]) - p[2];
+        cost = p[0] * expf(-(ex * ex + ey * ey) / (p[3] * p[3]));
+    """,
+    params=[5.0, 1.0, 0.0, 0.3, 1.0],    # p: weight, c (2 values), d, link length
+    reg=5.0)
+
+solver = cuda_mpc.compile_solver(arm, N=25, constraints=constraints, costs={"hand": hand, "heat": heat})
+
+# the surface moved, the hand's target did not
+solver.update_cost("heat", params=[5.0, 0.9, 0.3, 0.3, 1.0])
+```
+
+In C++ the list is a type, and each cost finds its parameters by its position:
+
+```cpp
+struct Heat {
+    struct Params { float weight = 5.0f, cx = 1.0f, cy = 0.0f, d = 0.3f, l1 = 1.0f; };
+    __host__ __device__ static float eval(const float* w, const Params& p) {
+        const float ex = p.l1 * cosf(w[0]) - p.cx, ey = p.l1 * sinf(w[0]) - p.cy;
+        return p.weight * expf(-(ex * ex + ey * ey) / (p.d * p.d));
+    }
+    __host__ __device__ static float reg(const Params&) { return 5.0f; }  // default 0
+};
+
+using HeatCost = cuda_mpc::ScalarNonlinearCost<Arm, Heat>;
+using ArmCost = cuda_mpc::CompositeCost<Arm, HandCost, HeatCost>;
+cuda_mpc::MPCSolver<Arm, Constraints, false, ArmCost> solver(25);
+
+ArmCost::Params params;
+params.get<1>().cx = 0.9f;    // get<0>() is Hand, get<1>() is Heat
+solver.set_cost_params(params);
+```
 
 ## Changing a cost between solves
 
