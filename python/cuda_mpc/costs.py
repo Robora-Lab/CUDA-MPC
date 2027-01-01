@@ -6,7 +6,7 @@
 # arXiv:2608.03051, 2026.
 
 """Nonlinear costs for cuda_mpc.compile_solver(..., costs=[...]). They are added to the quadratic cost of set_cost and
-approximated by a quadratic one once per SQP iteration; the ADMM iterations stay the same (docs/nonlinear_cost.md).
+approximated by a quadratic one once per SQP iteration; the ADMM iterations stay the same (docs/cost.md).
 """
 
 from dataclasses import dataclass

@@ -1,6 +1,54 @@
-# Nonlinear costs
+# Cost function
 
-`set_cost` weighs the distance of each state and input to a reference. That is enough when you know what every state should be. Often you know only the goal: where the hand of a robot arm should be, but not its joint angles; that a car should get far along a track, but not when to brake. A **nonlinear cost** states such a goal directly, as a function of the state and the input.
+The cost describes the goal of the plan. It is the sum of a quadratic cost, which compares states and inputs with a reference, and of any nonlinear costs that you write yourself. You can use either or both.
+
+- [Quadratic cost](#quadratic-cost)
+- [Nonlinear costs](#nonlinear-costs)
+- [Changing a cost between solves](#changing-a-cost-between-solves)
+- [Together with other features](#together-with-other-features)
+- [When it converges poorly](#when-it-converges-poorly)
+- [How it works](#how-it-works)
+
+## Quadratic cost
+
+`set_cost` sets the weights and `set_reference` the target. A cart should move to 1 m and stop:
+
+```python
+solver.set_cost(Q=[10.0, 1.0], R=[0.1], Q_terminal=[50.0, 5.0], Wdu=[0.01])
+solver.set_reference([1.0, 0.0])    # target state; u_ref is optional
+```
+
+```cpp
+cuda_mpc::Cost cost;
+cost.Q = {10.0f, 1.0f};
+cost.R = {0.1f};
+cost.Q_terminal = {50.0f, 5.0f};
+cost.Wdu = {0.01f};
+solver.set_cost(cost);
+solver.set_reference({1.0f, 0.0f});
+```
+
+Together they stand for
+
+\[
+\tfrac12 \sum_{k=1}^{N} \Big( \lVert x_k - x^{\mathrm{ref}} \rVert_{Q_k}^2 + \lVert u_{k-1} - u^{\mathrm{ref}} \rVert_{R}^2 + \lVert u_{k-1} - u_{k-2} \rVert_{W_{du}}^2 \Big),
+\]
+
+where \(Q_k\) is `Q`, except at the last step, where it is `Q_terminal`. The input before the first one is `u_prev`.
+
+| Weight | Values | Weighs | Default |
+| --- | --- | --- | --- |
+| `Q` | one per state | distance of the state to the reference | required |
+| `R` | one per input | distance of the input to the reference | 0 |
+| `Q_terminal` | one per state | the same as `Q`, at the last step | `Q` |
+| `Wdu` | one per input | change of the input from one step to the next | 0 |
+| `Q_global`, `Q_aux` | one per variable | [extra optimization variables](extra_vars.md) | 0 |
+
+A weight of 0 leaves an entry free. A reference that changes along the horizon is set with `set_reference_trajectory(x_ref, u_ref)`, one row per node.
+
+## Nonlinear costs
+
+A reference is enough when you know what every state should be. Often you know only the goal: where the hand of a robot arm should be, but not its joint angles; that a car should get far along a track, but not when to brake. A **nonlinear cost** states such a goal directly, as a function of the state and the input.
 
 ![A race car on a hairpin circuit finds its own racing line](../media/mpcc_racing_py.gif)
 
@@ -11,14 +59,7 @@
 | [Franka arm](../python/examples/franka_taskspace_fk_py.py): draw a figure-8 around a moving box | tool tip on the curve, tool pointing down | all seven joint angles, and the way around the box |
 | [Racing](../python/examples/mpcc_racing_py.py) on a hairpin circuit | get far along the track | the racing line, the braking points and the speed |
 
-- [Quick start](#quick-start)
-- [Which cost to use](#which-cost-to-use)
-- [Changing a cost between solves](#changing-a-cost-between-solves)
-- [Together with other features](#together-with-other-features)
-- [When it converges poorly](#when-it-converges-poorly)
-- [How it works](#how-it-works)
-
-## Quick start
+### Quick start
 
 A two-link arm should hold its hand at a point. The cost is the squared distance between the two, written as residuals `r` that should become zero:
 
@@ -75,7 +116,7 @@ solver.set_cost_params(Hand::Params{});
 
 For several branches, use `cuda_mpc::MultiBranchMPCSolver<Arm, Constraints, HandCost>`.
 
-## Which cost to use
+### Which one to use
 
 **`NonlinearCost`: a sum of squares.** Use it whenever something should become zero: a position error, the distance to a path, a difference of angles.
 
@@ -99,7 +140,9 @@ By default the solver knows only the slope of such a cost, not its curvature. Tw
 - `reg` holds each SQP iteration near the previous plan. It makes the steps smaller, not the solution different: the term is zero once the plan stops changing.
 - `hessian_body` gives the second derivatives, `H[i * NX_BAR + j]`. They must not curve downward (positive semidefinite); leave a part that does out, or cover it with `reg`.
 
-**Derivatives.** The solver differentiates both kinds by central finite differences on the GPU. Your own formulas are more accurate and usually faster for long bodies:
+### Derivatives
+
+The solver differentiates both kinds by central finite differences on the GPU. Your own formulas are more accurate and usually faster for long bodies:
 
 | | Python | C++ | Sets |
 | --- | --- | --- | --- |
@@ -109,11 +152,13 @@ By default the solver knows only the slope of such a cost, not its curvature. Tw
 
 The arrays start at zero, so only nonzero entries have to be set.
 
-**Several costs** are a list in Python, `costs=[hand, upright]`, and a `cuda_mpc::CompositeCost<Model, Cost1, Cost2>` in C++, where `params.get<0>()` are the parameters of the first.
+### Several costs
+
+Several costs are a list in Python, `costs=[hand, upright]`, and a `cuda_mpc::CompositeCost<Model, Cost1, Cost2>` in C++, where `params.get<0>()` are the parameters of the first.
 
 ## Changing a cost between solves
 
-The code of a cost is compiled in. Its parameters, weights and `reg` can change between solves without recompiling:
+Call `set_cost` and `set_reference` again at any time. The code of a nonlinear cost is compiled in, but its parameters, weights and `reg` can change too, without recompiling:
 
 ```python
 hand.params = [0.5, 1.3, 1.0, 0.8]               # a new target
@@ -131,6 +176,8 @@ solver.set_stage_cost_params(rows)
 
 | To change | Python | C++ | Undo |
 | --- | --- | --- | --- |
+| Quadratic weights per node | `set_stage_cost(Q, R)` | `set_stage_cost(Q, R)` | `clear_stage_cost()` |
+| Reference per node | `set_reference_trajectory(x_ref, u_ref)` | `set_reference_trajectory(x_ref, u_ref)` | `set_reference(x_ref, u_ref)` |
 | Parameters, the same at all nodes | `set_cost_params(costs)` | `set_cost_params(params)` | |
 | Parameters per node | `set_stage_cost_params(rows)`, or a list of costs per node | `set_stage_cost_params(vector)` | `clear_stage_cost_params()` |
 | Nodes where a cost counts | `cost.at_nodes([N])` before compiling, or `set_stage_cost_mask(mask)` | `set_stage_cost_mask(bits)` | `clear_stage_cost_mask()` |

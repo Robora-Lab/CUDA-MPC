@@ -26,7 +26,7 @@ You can add extra optimization variables on top of the state `x` and the input `
 
 Global variables may appear in the dynamics, the cost and the constraints. Auxiliary variables may appear in the cost and the constraints, but not in the dynamics: leaving them out there is what makes them cheaper than inputs.
 
-Both work with every constraint, with [nonlinear costs](nonlinear_cost.md) and with [Multi-Branch MPC](multi_branch.md). The next three sections are complete programs, from the simplest to the most general.
+Both work with every constraint, with [nonlinear costs](cost.md#nonlinear-costs) and with [Multi-Branch MPC](multi_branch.md). The next three sections are complete programs, from the simplest to the most general.
 
 ## Soft limit
 
