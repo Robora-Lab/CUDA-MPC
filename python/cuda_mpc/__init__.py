@@ -109,7 +109,7 @@ Copyright (c) 2026 Babak Akbari and Melissa Greeff, MIT License
     arXiv:2608.03051, 2026.
 """
 
-__version__ = "1.4.0"  # the version in pyproject.toml
+__version__ = "1.5.0"  # the version in pyproject.toml
 
 from . import models
 from .compiler import BranchConfig, BranchSelectorOptions, MPCSolver, Plan, SolverOptions, compile_solver
