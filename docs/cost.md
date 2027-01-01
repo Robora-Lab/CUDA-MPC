@@ -48,7 +48,7 @@ where $Q_k$ is `Q`, except at the last step, where it is `Q_terminal`. The input
 | `Wdu` | one per input | change of the input from one step to the next | 0 |
 | `Q_global`, `Q_aux` | one per variable | [extra optimization variables](extra_vars.md) | 0 |
 
-A weight of 0 leaves an entry free. A reference that changes along the horizon is set with `set_reference_trajectory(x_ref, u_ref)`, one row per node.
+A weight of 0 leaves an entry free. The weights and the reference can also [change along the horizon](per_node.md).
 
 ## Nonlinear costs
 
@@ -184,30 +184,13 @@ solver.update_cost(0, params=[0.5, 1.3, 1.0, 0.8])    # a new target for the fir
 
 With `costs={"hand": hand}` it is `update_cost("hand", params=...)`. `set_cost_params([hand])` sets all costs at once.
 
-They can also differ along the horizon. This is how the Franka arm follows a moving target:
+| To change | Python | C++ |
+| --- | --- | --- |
+| Quadratic weights | `set_cost(Q, R)` | `set_cost(cost)` |
+| Reference | `set_reference(x_ref, u_ref)` | `set_reference(x_ref, u_ref)` |
+| Parameters, weights and `reg` of a nonlinear cost | `update_cost(name, ...)`, `set_cost_params(costs)` | `set_cost_params(params)` |
 
-```python
-rows = np.tile(solver.pack_cost_params([hand]), (N + 1, 1))    # one row per node: the weights, then p
-for k in range(N + 1):
-    rows[k, 2:4] = target(t + k * dt)            # after the 2 weights: p[0] and p[1]
-solver.set_stage_cost_params(rows)
-```
-
-| To change | Python | C++ | Undo |
-| --- | --- | --- | --- |
-| Quadratic weights per node | `set_stage_cost(Q, R)` | `set_stage_cost(Q, R)` | `clear_stage_cost()` |
-| Reference per node | `set_reference_trajectory(x_ref, u_ref)` | `set_reference_trajectory(x_ref, u_ref)` | `set_reference(x_ref, u_ref)` |
-| Parameters, the same at all nodes | `update_cost(name, ...)`, `set_cost_params(costs)` | `set_cost_params(params)` | |
-| Parameters per node | `set_stage_cost_params(rows)`, or a list of costs per node | `set_stage_cost_params(vector)` | `clear_stage_cost_params()` |
-| Nodes where a cost counts | `cost.at_nodes([N])` before compiling, or `set_stage_cost_mask(mask)` | `set_stage_cost_mask(bits)` | `clear_stage_cost_mask()` |
-
-A cost at the last node only, `cost.at_nodes([N])`, is a *terminal cost*. Node 0 is the present state, which cannot change, so costs count from node 1. With everything that can vary along the horizon written out, the cost is
-
-```math
-J = \sum_{k=1}^{N} \Big( \tfrac12 \lVert x_k - x^{\mathrm{ref}}_k \rVert_{Q_k}^2 + \tfrac12 \lVert u_{k-1} - u^{\mathrm{ref}}_k \rVert_{R_k}^2 + \tfrac12 \lVert u_{k-1} - u_{k-2} \rVert_{W_{du}}^2 + \sum_{c} m_{c,k} \, L_c(x_k, u_{k-1};\, p_{c,k}) \Big),
-```
-
-where $p_{c,k}$ are the parameters of cost $c$ at node $k$, and $m_{c,k}$ is 1 where the cost counts and 0 elsewhere.
+Each of these can also differ along the horizon, for example to follow a moving target or to weigh only the last step: see [Per-node values](per_node.md).
 
 ## Together with other features
 

@@ -7,13 +7,12 @@ Every parameter of every constraint, and how to change it between solves or alon
 - [Your own functions](#your-own-functions): [NonlinearInequality](#nonlinearinequality), [NonlinearEquality](#nonlinearequality)
 - [Contact and switching](#contact-and-switching): [Complementarity](#complementarity), [AffineComplementarity](#affinecomplementarity), [SwitchComplementarity](#switchcomplementarity), [VanishingQuadratic](#vanishingquadratic)
 - [Collision avoidance](#collision-avoidance): [OBCA](#obca), [OBCA3D](#obca3d), [SwarmCollision](#swarmcollision)
-- [Per-node values and masks](#per-node-values-and-masks)
 
 ## Conventions
 
 - **The stage vector.** All constraints act on `z = (x_k, u_{k-1})`, the state at node `k` and the input that leads to it: `NX_BAR = NX + NU` entries in physical units. An index (`iz`, `ix`, `indices`, ...) is a position in `z`, and a matrix row has `NX_BAR` columns. In Python, a model with `state_names` and `control_names` finds it by name: `model.idx("vx")`, `model.idx(["vx", "vy"])`. Code that you write yourself calls the same vector `w`. [Extra optimization variables](extra_vars.md) follow the inputs.
 - **Exact projections.** Each constraint is projected exactly under the ADMM penalty metric. The one exception are the half-planes of `SwarmCollision`, which Hildreth's method projects iteratively.
-- **What can change.** Template arguments in C++ (`IDX...`, `N_ROWS`, ...) are fixed at compile time. All other values can change between solves without recompiling. In Python they are constructor arguments, and `update_constraint(name, radius=2.0)` changes some of one constraint, `set_constraint_params(constraints)` all of them. In C++ they are fields of the constraint's `Params`: in a composite, `cp.get<T>()` is the constraint of type `T`, and `cp.get<i>()` the `i`-th of the list.
+- **What can change.** Template arguments in C++ (`IDX...`, `N_ROWS`, ...) are fixed at compile time. All other values can change between solves without recompiling. In Python they are constructor arguments, and `update_constraint(name, radius=2.0)` changes some of one constraint, `set_constraint_params(constraints)` all of them. They can also differ along the horizon, and a constraint can hold at some nodes only: see [Per-node values](per_node.md). In C++ they are fields of the constraint's `Params`: in a composite, `cp.get<T>()` is the constraint of type `T`, and `cp.get<i>()` the `i`-th of the list.
 
 ## Limits
 
@@ -228,11 +227,3 @@ Keeps every pair of planar agents apart. With $p_i$ the position of agent $i$:
 - `n_agents`: the number of agents. Each agent has state `[px, py, vx, vy]` and control `[ax, ay]`. The method needs `3` dual variables per pair of agents, which the solver adds itself when the model has `NU = 2 * n_agents`. To place them yourself (e.g. to warm-start them through `u_prev`, as the swarm example does), use `NU = 2 * n_agents + 3 * n_agents (n_agents - 1) / 2`.
 - `radius`: each agent's radius (m). `epsilon`: $\varepsilon$, extra safety gap (m).
 - `hildreth_sweeps` (default 3, compile-time) and `hildreth_tol` (default `1e-7`): how many passes the inner solver for the pair constraints makes per ADMM iteration, and the step size at which it stops early.
-
-## Per-node values and masks
-
-Arrays have `N + 1` rows, row `k` for node `k` (`NX` values for the state, `NU` for the inputs, which are optional). Row 0 is the fixed initial node, and row `N` of the cost is the terminal weight. Constraint parameters take `N + 1` entries: a vector of `Constraint::Params` in C++, or in Python one list per node with the same types and shapes as the compiled list. Any parameter can vary along the horizon, so each node $k$ has its own set $z_k \in \mathcal{C}_{1,k} \cap \mathcal{C}_{2,k} \cap \dots$ (`A, b`, `C, d`, cone slopes, ball centers and radii, OBCA obstacle poses), and the projections stay exact at each node.
-
-The constraint list is compiled once with every constraint any node needs. A per-node on/off mask picks which ones apply at each node: bit `c` is the `c`-th constraint of the list (`Params::get<c>()`; in C++, `Constraint::bit<T>()` gives it by type). A constraint that is off at a node is skipped there entirely, so a constraint off everywhere gives the same result as not compiling it. In Python, `.at_nodes(...)` sets the initial mask, and `set_stage_constraint_mask` takes an `(N + 1, n_constraints)` bool table or `N + 1` bitmasks. The lists passed to `set_stage_constraint_params` set the whole mask: a constraint is on at a node unless that node's list gives `None` for it or its `at_nodes` leaves the node out. For updates at every solve, pack each distinct node once with `pack_constraint_params(list)` and pass the stacked `(N + 1, n_params)` rows instead; rows change only the parameter values and leave the mask as it is.
-
-Per-node values and masks can change between solves without recompiling. A mask's first use re-captures the graph once; after that, a change only uploads `N + 1` integers. While none of these are set, the solver runs the default kernels at full speed.

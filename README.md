@@ -385,29 +385,33 @@ In C++, name each constraint with a struct derived from it, as `Glideslope` and 
 
 All indices refer to the stage vector `z = (x_k, u_{k-1})`, with `NX_BAR = NX + NU` entries. [`docs/constraints.md`](docs/constraints.md) describes every parameter of every constraint.
 
-### Per-Node Values
+---
 
-References, costs and constraint parameters (box bounds included) are the same at every node by default. Each can also be set per node, and a mask switches constraints on or off per node:
+## Per-Node Values
 
-| Per node | C++ | Python | Reverts with |
+A *node* is one time step of the horizon: node 0 is the present state, node `N` the last one. By default the cost and the constraints are the same at every node. Both can also change along the horizon: a reference that moves, a higher weight at the end, an obstacle that drives past, or a constraint that holds only at some nodes.
+
+| Per node | Python | C++ | Back to one value |
 | --- | --- | --- | --- |
-| Reference | `set_reference_trajectory(x_ref, u_ref)` | `set_reference_trajectory(x_ref, u_ref)` | `set_reference(x_ref, u_ref)` |
-| Diagonal cost weights | `set_stage_cost(Q, R)` | `set_stage_cost(Q, R)` | `clear_stage_cost()` |
-| Nonlinear cost parameters | `set_stage_cost_params(params)` | `set_stage_cost_params(lists)`, or rows from `pack_cost_params(list)` | `clear_stage_cost_params()` |
-| Which nonlinear costs are on | `set_stage_cost_mask(bits)` | `set_stage_cost_mask(mask)`, `spec.at_nodes(nodes)` | `clear_stage_cost_mask()` |
-| Constraint parameters, box bounds | `set_stage_constraint_params(params)` | `set_stage_constraint_params(lists)`, or rows from `pack_constraint_params(list)` | `clear_stage_constraint_params()` |
-| Which constraints are on | `set_stage_constraint_mask(bits)` | `set_stage_constraint_mask(mask)`, `spec.at_nodes(nodes)` | `clear_stage_constraint_mask()` |
+| **Cost:** reference | `set_reference_trajectory(x_ref, u_ref)` | the same | `set_reference(x_ref, u_ref)` |
+| **Cost:** quadratic weights | `set_stage_cost(Q, R)` | the same | `clear_stage_cost()` |
+| **Cost:** nonlinear cost parameters | `set_stage_cost_params(...)` | the same | `clear_stage_cost_params()` |
+| **Cost:** nodes where a nonlinear cost counts | `cost.at_nodes(nodes)`, `set_stage_cost_mask(mask)` | `set_stage_cost_mask(bits)` | `clear_stage_cost_mask()` |
+| **Constraints:** parameters, box bounds included | `set_stage_constraint_params(...)` | the same | `clear_stage_constraint_params()` |
+| **Constraints:** nodes where a constraint holds | `constraint.at_nodes(nodes)`, `set_stage_constraint_mask(mask)` | `set_stage_constraint_mask(bits)` | `clear_stage_constraint_mask()` |
 
 ```python
-constraints = [
-    cuda_mpc.Box(),
-    cuda_mpc.L2Ball(indices=[3, 4, 5], radius=18.0),
-    cuda_mpc.AffineEquality(C=C_rest, d=d_rest).at_nodes([N]),                 # terminal node only
-    cuda_mpc.LinearInequality(A=A_gate, b=b_gate).at_nodes(range(40, N + 1)),
-]
+# Cost: follow a moving target
+solver.set_reference_trajectory(x_ref)                                         # shape (N + 1, NX)
+
+# Constraints: a gate to pass in the second half, and a full stop at the end
+constraints = {
+    "gate": cuda_mpc.LinearInequality(A=A_gate, b=b_gate).at_nodes(range(N // 2, N + 1)),
+    "stop": cuda_mpc.AffineEquality(C=C_rest, d=d_rest).at_nodes([N]),
+}
 ```
 
-Arrays have `N + 1` rows, one per node. While none of these are set, the solver runs its default kernels at full speed. Details are in [`docs/constraints.md`](docs/constraints.md#per-node-values-and-masks).
+Arrays have `N + 1` rows, one per node. All of it can change between solves without recompiling. While none of it is set, the solver runs its default kernels at full speed. More examples and the details are in [`docs/per_node.md`](docs/per_node.md).
 
 ---
 
@@ -507,7 +511,8 @@ python/examples/       18 Python examples
 examples/              8 C++ examples (main.cu, config.yaml, animate.py) and shared helpers
 docs/benchmarks.md     Solve rate of every example, and how it is measured
 docs/cost.md           Cost function: quadratic cost, nonlinear costs, changing them between solves
-docs/constraints.md    Every constraint parameter, per-node values and masks
+docs/constraints.md    Every constraint parameter
+docs/per_node.md       Costs and constraints that change along the horizon
 docs/extra_vars.md     Extra optimization variables: soft limits, the shortest time, the largest distance
 docs/multi_branch.md   Multi-Branch MPC: solving from several starting plans at once, and solve_batch
 tests/                 C++ and Python tests; run_all_tests.py runs them all
