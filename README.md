@@ -299,6 +299,46 @@ In a control loop, call `solve` once per step with the measured state: each solv
 
 ---
 
+## Cost Function
+
+The cost describes the goal of the plan. It is the sum of two parts, and you can use either or both:
+
+| Cost | C++ API | Python API | Form |
+| --- | --- | --- | --- |
+| Quadratic | `solver.set_cost(cost)` | `solver.set_cost(Q, R, Q_terminal, Wdu)` | weighted distance of `x` and `u` to a reference, and change of `u` |
+| Nonlinear: sum of squares | `NonlinearLeastSquaresCost<Model, R>` | `cuda_mpc.NonlinearCost(rows, r_body, weights, params, jacobian_body)` | `1/2 * sum_i weights[i] * r_i(x, u)^2` |
+| Nonlinear: any smooth function | `ScalarNonlinearCost<Model, F>` | `cuda_mpc.ScalarNonlinearCost(eval_body, grad_body, hessian_body, reg, params)` | `L(x, u)` |
+| Several nonlinear costs | `CompositeCost<Model, Cs...>` | `costs=[c1, c2, ...]` | their sum |
+
+**Quadratic cost.** Each state and input is compared with a reference. `Q_terminal` weighs the last state, and `Wdu` the change of the input from one step to the next:
+
+```python
+solver.set_cost(Q=[10.0, 1.0], R=[0.1], Q_terminal=[50.0, 5.0], Wdu=[0.01])
+solver.set_reference([1.0, 0.0])
+```
+
+**Nonlinear cost.** A function of `x`, `u` and parameters `p`, written as a few lines of CUDA, such as the distance of a robot arm's hand to a point:
+
+```python
+# Hand of a two-link arm at the point (p[0], p[1]); the joint angles are up to the solver
+hand = cuda_mpc.NonlinearCost(
+    rows=2,
+    r_body="r[0] = cosf(x[0]) + 0.8f * cosf(x[0] + x[1]) - p[0];"
+           "r[1] = sinf(x[0]) + 0.8f * sinf(x[0] + x[1]) - p[1];",
+    weights=[25.0, 25.0], params=[1.2, 0.7])
+
+solver = cuda_mpc.compile_solver(arm, N=25, constraints=constraints, costs=[hand])
+solver.set_cost(Q=[0.0, 0.0, 0.3, 0.3], R=[0.1, 0.1])    # added to the nonlinear cost: here only damping
+```
+
+- **Same speed per iteration.** A nonlinear cost is approximated by a quadratic one once per SQP iteration, together with the dynamics. The ADMM iterations stay the same, and a solver without nonlinear costs is compiled without this code.
+- **Derivatives are optional.** Without them the GPU uses finite differences.
+- **Changes between solves.** `set_cost`, `set_reference` and `set_cost_params` change weights and targets without recompiling. All of them can also differ [per node](#per-node-values).
+
+In C++ a nonlinear cost is a template argument of the solver. All options and the math are in [`docs/cost.md`](docs/cost.md).
+
+---
+
 ## Constraints
 
 List constraints in Python, or combine them with `CompositeConstraint<Model, ...>` in C++. Each one is projected exactly (the complementarity constraints are nonconvex: their projection picks the closest of the set's pieces), and its parameters (box bounds, obstacle positions, cone slopes, radii, ...) can change between solves with `set_constraint_params` without recompiling.
@@ -349,46 +389,6 @@ constraints = [
 ```
 
 Arrays have `N + 1` rows, one per node. While none of these are set, the solver runs its default kernels at full speed. Details are in [`docs/constraints.md`](docs/constraints.md#per-node-values-and-masks).
-
----
-
-## Cost Function
-
-The cost describes the goal of the plan. It is the sum of two parts, and you can use either or both:
-
-| Cost | C++ API | Python API | Form |
-| --- | --- | --- | --- |
-| Quadratic | `solver.set_cost(cost)` | `solver.set_cost(Q, R, Q_terminal, Wdu)` | weighted distance of `x` and `u` to a reference, and change of `u` |
-| Nonlinear: sum of squares | `NonlinearLeastSquaresCost<Model, R>` | `cuda_mpc.NonlinearCost(rows, r_body, weights, params, jacobian_body)` | `1/2 * sum_i weights[i] * r_i(x, u)^2` |
-| Nonlinear: any smooth function | `ScalarNonlinearCost<Model, F>` | `cuda_mpc.ScalarNonlinearCost(eval_body, grad_body, hessian_body, reg, params)` | `L(x, u)` |
-| Several nonlinear costs | `CompositeCost<Model, Cs...>` | `costs=[c1, c2, ...]` | their sum |
-
-**Quadratic cost.** Each state and input is compared with a reference. `Q_terminal` weighs the last state, and `Wdu` the change of the input from one step to the next:
-
-```python
-solver.set_cost(Q=[10.0, 1.0], R=[0.1], Q_terminal=[50.0, 5.0], Wdu=[0.01])
-solver.set_reference([1.0, 0.0])
-```
-
-**Nonlinear cost.** A function of `x`, `u` and parameters `p`, written as a few lines of CUDA, such as the distance of a robot arm's hand to a point:
-
-```python
-# Hand of a two-link arm at the point (p[0], p[1]); the joint angles are up to the solver
-hand = cuda_mpc.NonlinearCost(
-    rows=2,
-    r_body="r[0] = cosf(x[0]) + 0.8f * cosf(x[0] + x[1]) - p[0];"
-           "r[1] = sinf(x[0]) + 0.8f * sinf(x[0] + x[1]) - p[1];",
-    weights=[25.0, 25.0], params=[1.2, 0.7])
-
-solver = cuda_mpc.compile_solver(arm, N=25, constraints=constraints, costs=[hand])
-solver.set_cost(Q=[0.0, 0.0, 0.3, 0.3], R=[0.1, 0.1])    # added to the nonlinear cost: here only damping
-```
-
-- **Same speed per iteration.** A nonlinear cost is approximated by a quadratic one once per SQP iteration, together with the dynamics. The ADMM iterations stay the same, and a solver without nonlinear costs is compiled without this code.
-- **Derivatives are optional.** Without them the GPU uses finite differences.
-- **Changes between solves.** `set_cost`, `set_reference` and `set_cost_params` change weights and targets without recompiling. All of them can also differ [per node](#per-node-values).
-
-In C++ a nonlinear cost is a template argument of the solver. All options and the math are in [`docs/cost.md`](docs/cost.md).
 
 ---
 
@@ -487,8 +487,8 @@ python/cuda_mpc/       Python package: ModelSpec, constraint specs, nonlinear co
 python/examples/       18 Python examples
 examples/              8 C++ examples (main.cu, config.yaml, animate.py) and shared helpers
 docs/benchmarks.md     Solve rate of every example, and how it is measured
-docs/constraints.md    Every constraint parameter, per-node values and masks
 docs/cost.md           Cost function: quadratic cost, nonlinear costs, changing them between solves
+docs/constraints.md    Every constraint parameter, per-node values and masks
 docs/extra_vars.md     Extra optimization variables: soft limits, the shortest time, the largest distance
 docs/multi_branch.md   Multi-Branch MPC: solving from several starting plans at once, and solve_batch
 tests/                 C++ and Python tests; run_all_tests.py runs them all
