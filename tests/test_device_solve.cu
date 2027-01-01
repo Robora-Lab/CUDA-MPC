@@ -64,7 +64,10 @@ struct Gpu {
     explicit Gpu(size_t n_) : n(n_) { cudaMalloc(&p, n * sizeof(float)); }
     ~Gpu() { cudaFree(p); }
     Gpu(const Gpu&) = delete;
-    void set(const std::vector<float>& v) { cudaMemcpy(p, v.data(), n * sizeof(float), cudaMemcpyHostToDevice); }
+    void set(const std::vector<float>& v) {
+        cudaMemcpy(p, v.data(), n * sizeof(float), cudaMemcpyHostToDevice);
+        cudaStreamSynchronize(nullptr); // a small copy can return before it has arrived, and other streams do not wait for it
+    }
     std::vector<float> get() const { std::vector<float> v(n); cudaMemcpy(v.data(), p, n * sizeof(float), cudaMemcpyDeviceToHost); return v; }
 };
 

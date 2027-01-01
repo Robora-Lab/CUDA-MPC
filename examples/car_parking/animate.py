@@ -7,7 +7,7 @@
 # arXiv:2608.03051, 2026.
 
 """Animation script for Kinematic Bicycle Car Parking with OBCA (CUDA MPC).
-Layout: 2-column animation + x/y/vel/steer/freq plots.
+Adapted from bicycle_ws/plot_mpc.py (2-column animation + x/y/vel/steer/freq plots).
 """
 
 import argparse

@@ -91,6 +91,7 @@ public:
     static constexpr int  GLOBAL_OFFSET = Traits::GLOBAL_OFFSET;
     static constexpr int  AUX_OFFSET    = Traits::AUX_OFFSET;
     static constexpr int  NX_BAR        = Traits::NX_BAR;
+    static constexpr bool USE_WARP_LIN = Traits::USE_WARP_LIN || (!Traits::IS_LTI && detail::prefers_warp_of<CostPolicy>::value);
     static constexpr bool HAS_NL_COST   = CostPolicy::HAS_NONLINEAR;
     static constexpr int  QNL_WIDTH     = HAS_NL_COST ? CostPolicy::WIDTH : 0;
     static constexpr int  SZ_HI_EFF     = HessianLayout<Model, QNL_WIDTH>::SZ_HI;
@@ -225,7 +226,7 @@ private:
 
         // Configure warp linearization shared memory: opt in when SMEM > 48 KB, and request
         // max shared-memory carveout when SMEM > 16 KB so multiple blocks co-reside per SM.
-        if constexpr (Traits::USE_WARP_LIN) {
+        if constexpr (USE_WARP_LIN) {
             using Layout = WarpLinLayout<Model, CostPolicy>;
             int max_shared_mem = 0;
             CUDA_MPC_CHECK(cudaDeviceGetAttribute(&max_shared_mem, cudaDevAttrMaxSharedMemoryPerBlockOptin, device_));
@@ -519,7 +520,9 @@ private:
         upload_stage_bounds(); // keep previously set per-node bounds and costs consistent with the new scaling E
         upload_stage_cost();
         upload_sv_all();
-        upload_reference(); // keep a previously set reference consistent with the new scaling E
+        // Keep a previously set reference consistent with the new scaling E. One set in GPU memory is not on the CPU if E
+        // has not changed (see set_scaling), and is right as it is
+        if (!ref_on_device_ && !branch_ref_on_device_) upload_reference();
         CUDA_MPC_CHECK(cudaStreamSynchronize(stream_));
         lti_valid_ = false;
         cons_dirty_ = true;
@@ -567,6 +570,7 @@ private:
         for (size_t idx = 0; idx < total; ++idx) h_X_traj_[idx] = h_X_traj_[idx] * E_inv_vec_[idx % NX_BAR] * E[idx % NX_BAR];
         CUDA_MPC_CHECK(cudaMemcpyAsync(cur_traj(), h_X_traj_, total * sizeof(float), cudaMemcpyHostToDevice, stream_));
         if (solved_) clear_admm_state();
+        fetch_device_rows();
         E_vec_ = E;
         E_inv_vec_.resize(NX_BAR);
         for (int i = 0; i < NX_BAR; ++i) E_inv_vec_[i] = 1.0f / E_vec_[i];
@@ -783,6 +787,7 @@ public:
 
     // Set a constant state reference across the entire horizon (uploaded once to GPU)
     void set_constant_reference(const std::vector<float>& x_ref) {
+        fetch_device_rows();
         std::fill(ref_unscaled_.begin(), ref_unscaled_.end(), 0.0f);
         for (int k = 0; k <= N_; ++k) {
             for (int i = 0; i < NX_BAR && i < (int)x_ref.size(); ++i) {
@@ -794,6 +799,7 @@ public:
 
     // Set a time-varying reference trajectory (size (N+1) * NX_BAR, unscaled)
     void set_reference_trajectory(const std::vector<float>& unscaled_ref) {
+        fetch_device_rows();
         const size_t total = (size_t)(N_ + 1) * NX_BAR;
         for (size_t idx = 0; idx < total && idx < unscaled_ref.size(); ++idx) {
             ref_unscaled_[idx] = unscaled_ref[idx];
@@ -892,10 +898,9 @@ public:
                                         std::to_string(total) + " entries, got " + std::to_string(unscaled_ref.size()));
         }
         if constexpr (!MULTI) { set_reference_trajectory(unscaled_ref); return; }
-        if (!d_branch_ref_) {
-            CUDA_MPC_CHECK(cudaMalloc(&d_branch_ref_, (size_t)K_ * total * sizeof(float)));
-            branch_ref_unscaled_.resize((size_t)K_ * total);
-            branch_ref_custom_.assign((size_t)K_, false);
+        fetch_device_rows();
+        allocate_branch_references();
+        if (!branch_ref_active_) { // the other branches follow the shared reference
             for (int b = 0; b < K_; ++b) {
                 std::copy(ref_unscaled_.begin(), ref_unscaled_.end(), branch_ref_unscaled_.begin() + (size_t)b * total);
             }
@@ -911,6 +916,7 @@ public:
 
     void clear_branch_references() {
         if (branch_ref_active_) {
+            fetch_device_rows();
             branch_ref_active_ = false;
             std::fill(branch_ref_custom_.begin(), branch_ref_custom_.end(), false);
             destroy_graph();
@@ -1017,6 +1023,120 @@ public:
         launch_on_device(d_x, d_u_prev, d_u_out, stream, MULTI);
     }
 
+    // ---- References, starting plans and results in GPU memory ----
+    // The same as the functions without _device, from and to the caller's GPU memory: rows of NX_BAR physical values, in
+    // order with the work in stream like solve_device. The arrays are free again for later work in stream.
+
+    // set_reference_trajectory: (N+1) * NX_BAR values
+    void set_reference_device(const float* d_ref, cudaStream_t stream = nullptr) { reference_from<NX_BAR>(d_ref, stream); }
+
+    // set_branch_reference_trajectory for all branches: K * (N+1) * NX_BAR values
+    void set_branch_references_device(const float* d_refs, cudaStream_t stream = nullptr) {
+        branch_references_from<NX_BAR>(d_refs, stream);
+    }
+
+    // set_branch_seed_trajectory for all branches: K * (N+1) * NX_BAR values
+    void set_branch_seeds_device(const float* d_plans, cudaStream_t stream = nullptr) {
+        branch_seeds_from<NX_BAR>(d_plans, stream);
+    }
+
+    // predicted_trajectory: the (N+1) * NX_BAR values of the (winning) plan of the last solve
+    void plan_device(float* d_plan, cudaStream_t stream = nullptr) { plans_to<NX_BAR>(d_plan, stream, false); }
+
+    // all_branch_trajectories: K * (N+1) * NX_BAR values
+    void branch_plans_device(float* d_plans, cudaStream_t stream = nullptr) { plans_to<NX_BAR>(d_plans, stream, true); }
+
+    // New weights of a network (NetworkWeights, neural.cuh) from the caller's GPU memory, for the solves that follow
+    template <typename Weights>
+    void update_weights(Weights& weights, const float* d_weights, cudaStream_t stream = nullptr) {
+        check_device_pointer(d_weights);
+        wait_for(stream);
+        weights.update(d_weights, stream_);
+        let_continue(stream);
+    }
+    // The same from CPU memory, after the last solve is done
+    template <typename Weights>
+    void update_weights(Weights& weights, const std::vector<float>& values) {
+        wait();
+        weights.update(values);
+    }
+
+    // The same with rows of COLS values, without the hidden entries behind them
+    template <int COLS>
+    void reference_from(const float* d_ref, cudaStream_t stream) {
+        check_device_pointer(d_ref);
+        const size_t total = (size_t)(N_ + 1) * NX_BAR;
+        wait_for(stream);
+        launch_rows_in<COLS>(N_ + 1, d_ref, d_Ref_);
+        ref_on_device_ = true;
+        for (int b = 0; branch_ref_active_ && b < K_; ++b) {
+            if (branch_ref_custom_[b]) continue;
+            CUDA_MPC_CHECK(cudaMemcpyAsync(d_branch_ref_ + (size_t)b * total, d_Ref_, total * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+            branch_ref_on_device_ = true;
+        }
+        let_continue(stream);
+    }
+
+    template <int COLS>
+    void branch_references_from(const float* d_refs, cudaStream_t stream) {
+        if constexpr (!MULTI) { reference_from<COLS>(d_refs, stream); return; }
+        check_device_pointer(d_refs);
+        allocate_branch_references();
+        wait_for(stream);
+        launch_rows_in<COLS>(K_ * (N_ + 1), d_refs, d_branch_ref_);
+        let_continue(stream);
+        std::fill(branch_ref_custom_.begin(), branch_ref_custom_.end(), true);
+        branch_ref_on_device_ = true;
+        if (!branch_ref_active_) {
+            branch_ref_active_ = true;
+            destroy_graph();
+        }
+    }
+
+    template <int COLS>
+    void branch_seeds_from(const float* d_plans, cudaStream_t stream) {
+        check_device_pointer(d_plans);
+        const size_t total = (size_t)(N_ + 1) * NX_BAR;
+        const int    rows  = K_ * (N_ + 1);
+        float* const dst   = MULTI ? d_branch_seed_traj_ : cur_traj();
+        wait_for(stream);
+        launch_rows_in<COLS>(rows, d_plans, dst);
+        if constexpr (!MULTI) {
+            branch_start_[0] = BranchStart::Given;
+            first_solve_ = false;
+            plan_given_  = true;
+        } else {
+            seeds_on_device_ = true;
+            // As set_branch_seed_trajectory does for each branch, in one go if it is the same for all
+            int once = 0;
+            for (const BranchConfig& c : branch_configs_) once += c.seed != BranchSeed::SeedTrajectory;
+            if (once == K_) {
+                CUDA_MPC_CHECK(cudaMemcpyAsync(cur_traj(), dst, K_ * total * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+                clear_admm_state();
+            }
+            for (int b = 0; b < K_; ++b) {
+                if (branch_configs_[b].seed == BranchSeed::SeedTrajectory) continue;
+                if (once < K_) {
+                    CUDA_MPC_CHECK(cudaMemcpyAsync(cur_traj() + b * total, dst + b * total, total * sizeof(float), cudaMemcpyDeviceToDevice, stream_));
+                    clear_branch_admm_state(b);
+                }
+                branch_start_[b] = BranchStart::Given;
+            }
+        }
+        let_continue(stream);
+    }
+
+    template <int COLS>
+    void plans_to(float* d_plans, cudaStream_t stream, bool all) {
+        check_device_pointer(d_plans);
+        const int rows = (all ? K_ : 1) * (N_ + 1);
+        wait_for(stream);
+        rows_out_kernel<NX_BAR, COLS, NU><<<(rows * COLS + 255) / 256, 256, 0, stream_>>>(
+            rows, d_sv_, (MULTI && !all && !graphs_for_batch_) ? d_best_branch_ : nullptr, cur_traj(), d_plans);
+        CUDA_MPC_CHECK(cudaGetLastError());
+        let_continue(stream);
+    }
+
     // Wait for the last solve_device or solve_batch_device. Returns its statistics, one entry per problem (solve_ms is
     // 0: the solve is not timed); last_stats() and branch_metrics() then refer to it as well.
     std::vector<SolveStats> wait() {
@@ -1049,6 +1169,50 @@ public:
     }
 
 private:
+    // As in launch_on_device: the work that follows on stream_ starts after what is in stream, ...
+    void wait_for(cudaStream_t stream) {
+        if (!caller_event_) CUDA_MPC_CHECK(cudaEventCreateWithFlags(&caller_event_, cudaEventDisableTiming));
+        CUDA_MPC_CHECK(cudaEventRecord(caller_event_, stream));
+        CUDA_MPC_CHECK(cudaStreamWaitEvent(stream_, caller_event_, 0));
+    }
+    // ... and later work in stream after it
+    void let_continue(cudaStream_t stream) {
+        CUDA_MPC_CHECK(cudaEventRecord(caller_event_, stream_));
+        CUDA_MPC_CHECK(cudaStreamWaitEvent(stream, caller_event_, 0));
+    }
+
+    static void check_device_pointer(const float* p) {
+        if (!p) throw std::invalid_argument("[cuda_mpc] the array in GPU memory must not be null");
+    }
+
+    template <int COLS>
+    void launch_rows_in(int rows, const float* src, float* dst) {
+        rows_in_kernel<NX_BAR, COLS, NU><<<(rows * NX_BAR + 255) / 256, 256, 0, stream_>>>(rows, d_sv_, src, dst);
+        CUDA_MPC_CHECK(cudaGetLastError());
+    }
+
+    // The references and starting plans that were set in GPU memory, for the CPU copies that are scaled and uploaded again
+    void fetch_device_rows() {
+        auto fetch = [&](bool& on_device, const float* src, std::vector<float>& dst) {
+            if (!on_device) return;
+            CUDA_MPC_CHECK(cudaMemcpyAsync(dst.data(), src, dst.size() * sizeof(float), cudaMemcpyDeviceToHost, stream_));
+            CUDA_MPC_CHECK(cudaStreamSynchronize(stream_));
+            for (size_t idx = 0; idx < dst.size(); ++idx) dst[idx] *= E_inv_vec_[idx % NX_BAR];
+            on_device = false;
+        };
+        fetch(ref_on_device_, d_Ref_, ref_unscaled_);
+        fetch(branch_ref_on_device_, d_branch_ref_, branch_ref_unscaled_);
+        fetch(seeds_on_device_, d_branch_seed_traj_, branch_seed_unscaled_);
+    }
+
+    void allocate_branch_references() {
+        if (d_branch_ref_) return;
+        const size_t total = (size_t)K_ * (N_ + 1) * NX_BAR;
+        CUDA_MPC_CHECK(cudaMalloc(&d_branch_ref_, total * sizeof(float)));
+        branch_ref_unscaled_.resize(total);
+        branch_ref_custom_.assign((size_t)K_, false);
+    }
+
     void launch_on_device(const float* d_x, const float* d_u_prev, float* d_u_out, cudaStream_t stream, bool batch) {
         if (!d_x || !d_u_out) throw std::invalid_argument("[cuda_mpc] solve on the GPU: d_x and d_u_out must not be null");
         if (batch != graphs_for_batch_) {
@@ -1935,7 +2099,7 @@ private:
             const CostParams* stage_cost_p = stage_cost_p_set_ ? d_stage_cost_p_ : nullptr;
             const unsigned*   stage_cmask  = stage_cost_mask_set_ ? d_stage_cost_mask_ : nullptr;
             if constexpr (!Traits::IS_LTI) {
-                if constexpr (Traits::USE_WARP_LIN) {
+                if constexpr (USE_WARP_LIN) {
                     using Layout = WarpLinLayout<Model, CostPolicy>;
                     linearization_kernel_warp<Model, PerNode, MULTI, CostPolicy><<<dim3((N_ + Layout::WPB - 1) / Layout::WPB, K_), 32 * Layout::WPB, Layout::SMEM, stream_>>>(
                         N_, opts_.dt, x_traj, d_sv_, model_params_,
@@ -2237,6 +2401,7 @@ private:
     std::vector<float>         branch_ref_unscaled_;
     std::vector<bool>          branch_ref_custom_;
     bool                       branch_ref_active_ = false;
+    bool ref_on_device_ = false, branch_ref_on_device_ = false, seeds_on_device_ = false; // newer than the CPU copies
     std::vector<BranchMetrics> branch_metrics_host_;
 
     // solve_device and solve_batch_device (allocated at the first one)
@@ -2878,6 +3043,22 @@ public:
     void solve_batch_device(const float* d_x, const float* d_u_prev, float* d_u_out, cudaStream_t stream = nullptr) {
         core_.solve_batch_device(d_x, d_u_prev, d_u_out, stream);
     }
+    // References, starting plans and results in the caller's GPU memory, rows of NX_BAR (see MPCSolverCore)
+    void set_reference_device(const float* d_ref, cudaStream_t stream = nullptr) { core_.template reference_from<NX_BAR>(d_ref, stream); }
+    void set_branch_references_device(const float* d_refs, cudaStream_t stream = nullptr) { core_.template branch_references_from<NX_BAR>(d_refs, stream); }
+    void set_branch_seeds_device(const float* d_plans, cudaStream_t stream = nullptr) {
+        if (detail::fills_hidden<detail::device_t<Constraint>>::value) {
+            throw std::invalid_argument("[cuda_mpc] set_branch_seeds_device: the duals of an OBCAConstraint are computed from "
+                                        "the plan on the CPU, use set_branch_seed_trajectory");
+        }
+        core_.template branch_seeds_from<NX_BAR>(d_plans, stream);
+    }
+    void plan_device(float* d_plan, cudaStream_t stream = nullptr) { core_.template plans_to<NX_BAR>(d_plan, stream, false); }
+    template <typename Weights>
+    void update_weights(Weights& weights, const float* d_weights, cudaStream_t stream = nullptr) { core_.update_weights(weights, d_weights, stream); }
+    template <typename Weights>
+    void update_weights(Weights& weights, const std::vector<float>& values) { core_.update_weights(weights, values); }
+    void branch_plans_device(float* d_plans, cudaStream_t stream = nullptr) { core_.template plans_to<NX_BAR>(d_plans, stream, true); }
     std::vector<SolveStats> wait() { return core_.wait(); }
 
     const SolveStats& last_stats() const { return core_.last_stats(); }

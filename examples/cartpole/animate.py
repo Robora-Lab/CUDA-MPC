@@ -7,7 +7,7 @@
 # arXiv:2608.03051, 2026.
 
 """Animation script for Cart-Pole Swing-Up (CUDA MPC).
-Layout: 2-column animation + state/control/frequency plots.
+Adapted from cartpole_ws/plot_mpc.py (2-column animation + state/control/frequency plots).
 """
 
 import argparse

@@ -234,8 +234,9 @@ def render_gif(gif_path, times, one, four, N, show=False):
         med_hz = median_solve_hz(freq_hz=log["freqs"])
         offsets = [(WHEEL_BASE, W_CAR / 2), (WHEEL_BASE, -W_CAR / 2), (0.0, W_CAR / 2), (0.0, -W_CAR / 2)]
 
-        def draw(i):
-            x, y, th, _ = log["states"][i]
+        def draw(t):
+            i = int(t)  # the last control step; the car is drawn between two steps
+            x, y, th, _ = log["states"][i] + (t - i) * (log["states"][min(i + 1, len(times) - 1)] - log["states"][i])
             c, s = np.cos(th), np.sin(th)
             car.set_xy(get_vehicle_corners(x, y, th))
             heading.set_positions((x, y), (x + L_F * c, y + L_F * s))
@@ -246,7 +247,7 @@ def render_gif(gif_path, times, one, four, N, show=False):
                 line.set_data(log["plans"][i, b, :, 0], log["plans"][i, b, :, 1])
                 line.set_alpha(1.0 if b == log["best"][i] else 0.4)
                 line.set_zorder(3.3 if b == log["best"][i] else 3.2)
-            history.set_data(log["states"][:i + 1, 0], log["states"][:i + 1, 1])
+            history.set_data(np.append(log["states"][:i + 1, 0], x), np.append(log["states"][:i + 1, 1], y))
             hud.set_text(f"Time: {times[i]:.2f} s\nSolver: {med_hz:.0f} Hz (med)\nTo target: {np.hypot(x, y):.2f} m")
 
         return ax, draw
@@ -294,21 +295,22 @@ def render_gif(gif_path, times, one, four, N, show=False):
     a.set_yscale("log")
     a.set_xlabel("Time [s]", fontsize=11)
 
-    def draw_frame(i):
-        draw_one(i)
-        draw_four(i)
+    def draw_frame(t):
+        draw_one(t)
+        draw_four(t)
+        i = int(t)
         for line, dot, data in traces:
             line.set_data(times[:i + 1], data[:i + 1])
             dot.set_data([times[i]], [data[i]])
 
-    frame_ids = list(range(len(times)))
+    frame_ids = np.arange(0.0, len(times) - 1 + 1e-9, 1 / 3)  # three frames per control step
     if show:
         from matplotlib.animation import FuncAnimation
-        anim = FuncAnimation(fig, draw_frame, frames=frame_ids, interval=1000.0 / 8, repeat=True)  # noqa: F841
+        anim = FuncAnimation(fig, draw_frame, frames=frame_ids, interval=1000.0 / 25, repeat=True)  # noqa: F841
         plt.show()
         return
     os.makedirs(os.path.dirname(os.path.abspath(gif_path)), exist_ok=True)
-    save_clean_gif(fig, draw_frame, frame_ids, gif_path, fps=8)
+    save_clean_gif(fig, draw_frame, frame_ids, gif_path, fps=25)
     plt.close(fig)
     print(f"Saved U-bay parking animation to {gif_path}")
 

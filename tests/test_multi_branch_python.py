@@ -145,6 +145,22 @@ def test_diverged_branch_restarts():
     print("[ok] a diverged branch starts afresh in the next solve")
 
 
+def test_cleared_branch_references_stay_cleared():
+    other, goal = [3.0, 1.0, 0.0, 0.0], [2.0, -1.0, 0.0, 0.0]
+    used, fresh = _obstacle_solver(3), _obstacle_solver(3)
+    for b in range(3):
+        used.set_branch_reference(b, np.tile([0.0, 3.0, 0.0, 0.0], (used.N + 1, 1)))
+    used.solve(X0, U0)
+    used.clear_branch_references()
+    used.reset()
+    for s in (used, fresh):
+        s.set_reference(other)
+        s.set_branch_reference(1, np.tile(goal, (s.N + 1, 1)))  # the others follow the shared reference
+        s.solve(X0, U0)
+    assert np.array_equal(used.all_branch_trajectories(), fresh.all_branch_trajectories())
+    print("[ok] cleared branch references do not come back with a new one for another branch")
+
+
 def test_seeds_hold_without_warm_start():
     s = _obstacle_solver(3, warm_start="off")
     s.set_branch_configs([cuda_mpc.BranchConfig("shift_best")] + 2 * [cuda_mpc.BranchConfig("seed_trajectory")])
@@ -236,6 +252,7 @@ def main():
     test_obca_plans_and_distance()
     test_switched_off_constraint_does_not_count()
     test_diverged_branch_restarts()
+    test_cleared_branch_references_stay_cleared()
     test_seeds_hold_without_warm_start()
     test_batch_uses_given_plan()
     test_solve_batch_matches_single()

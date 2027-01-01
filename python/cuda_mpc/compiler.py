@@ -29,6 +29,7 @@ from .constraints import Box, ConstraintSpec
 from .costs import CostSpec
 from .functions import StageFunction
 from .models import ModelSpec
+from .neural import TinyMLP, networks
 
 _PACKAGE_DIR = os.path.dirname(os.path.abspath(__file__))
 # The headers installed with the package, or include/ of the repository when run from a checkout
@@ -164,6 +165,8 @@ def _stats_dict(st: "_CSolveStats", cpu_ms: float) -> Dict[str, float]:
 
 def _gpu_array(a, shape: tuple, name: str, written: bool = False) -> Tuple[int, int]:
     """(address, stream) of a dense float32 GPU array of this shape, or with as many values if the shape has one entry."""
+    if hasattr(a, "block_until_ready"):  # JAX computes later and does not say in which stream
+        a.block_until_ready()
     info = getattr(a, "__cuda_array_interface__", None)
     if info is None:
         raise TypeError(f"{name} must be a GPU array (with __cuda_array_interface__, e.g. a PyTorch tensor on a CUDA "
@@ -296,10 +299,11 @@ class MPCSolver:
 
     Set up:            set_options, set_cost, set_reference
     In the loop:       solve, then plan for the planned states and inputs
-    On the GPU:        solve_device, solve_batch_device (PyTorch, JAX, CuPy, Warp, ... arrays), wait
+    On the GPU:        solve_device, solve_batch_device (PyTorch, JAX, CuPy, Warp, ... arrays), wait,
+                       set_reference_device, set_branch_references_device, set_branch_seeds_device, plan_device
     Start over:        reset, set_initial_trajectory
     Change at runtime: update_constraint (moving obstacles, new limits), update_cost, set_model_params (a new mass),
-                       without recompiling
+                       update_weights (neural networks), without recompiling
     Per time step:     set_reference_trajectory, set_stage_cost, set_stage_constraint_params,
                        set_stage_constraint_mask
     """
@@ -474,6 +478,10 @@ class MPCSolver:
         self._lib.cmpc_solve_device.restype = ctypes.c_int
         self._lib.cmpc_wait.argtypes = [vp, ctypes.POINTER(_CSolveStats)]
         self._lib.cmpc_wait.restype = ctypes.c_int
+        self._lib.cmpc_rows_device.argtypes = [vp, ctypes.c_int, vp, vp]
+        self._lib.cmpc_rows_device.restype = ctypes.c_int
+        self._lib.cmpc_update_weights.argtypes = [vp, ctypes.c_int, vp, ctypes.c_int, vp]
+        self._lib.cmpc_update_weights.restype = ctypes.c_int
         self._device_batch = False  # the last solve in GPU memory was a batch
 
         self._opts = SolverOptions()
@@ -499,6 +507,11 @@ class MPCSolver:
         self._handle = self._lib.cmpc_create(self.N, self.num_branches)
         if not self._handle:
             raise RuntimeError(f"Failed to create CUDA MPCSolver instance: {self._last_error()}")
+
+        self._networks = networks(model, *constraints, *self._costs)
+        for net in self._networks:
+            if net.weights is not None:
+                self.update_weights(net.weights, net)
 
         if self._constraints:
             self.set_constraint_params(constraints)
@@ -834,6 +847,7 @@ class MPCSolver:
 
     def _checked_constraint(self, i: int, c: ConstraintSpec, where: str, size: Optional[int] = None) -> np.ndarray:
         """The packed parameters of c, after checking that it has the type (and number of values) compiled at position i."""
+        self._known_network(c, where)
         if c is not self._constraints[i]:
             ta, tb = c.cpp_type(self.model.name, self.nx_bar), self._compiled_types[i]
             if ta != tb:
@@ -1012,6 +1026,7 @@ class MPCSolver:
 
     def _checked_cost(self, i: int, c: CostSpec, where: str) -> np.ndarray:
         """The packed parameters of c, after checking that it has the type compiled at position i."""
+        self._known_network(c, where)
         ta, tb = None if c is self._costs[i] else c.cpp_type(self.model.name, self.nx_bar), self._compiled_cost_types[i]
         if ta not in (None, tb):
             raise ValueError(f"{where}: cost {i} ({type(c).__name__}) has compile-time arguments "
@@ -1398,6 +1413,69 @@ class MPCSolver:
                                                 x_stream if stream is None else int(stream), len(batch)))
         self._device_batch = len(batch) > 0
 
+    def set_reference_device(self, ref, *, stream: Optional[int] = None):
+        """set_reference_trajectory with a GPU array: N + 1 rows of NX + NU values. Row k is the target of the state at time
+        step k and of the input that led to it, as in the plan. See solve_device for arrays and streams.
+
+            solver.set_reference_device(goal.expand(solver.N + 1, -1).contiguous())      # one goal for all steps
+        """
+        self._rows_device(0, ref, (self.N + 1, self.nx_bar), "set_reference_device: ref", stream)
+
+    def set_branch_references_device(self, refs, *, stream: Optional[int] = None):
+        """A reference for every branch from a GPU array of shape (K, N + 1, NX + NU), e.g. the goals of K problems of
+        solve_batch_device."""
+        self._rows_device(1, refs, (self.num_branches, self.N + 1, self.nx_bar), "set_branch_references_device: refs", stream)
+
+    def set_branch_seeds_device(self, plans, *, stream: Optional[int] = None):
+        """A plan to start from for every branch from a GPU array of shape (K, N + 1, NX + NU), e.g. K proposals of a
+        diffusion policy: states and inputs, see set_branch_seed_trajectory."""
+        self._rows_device(2, plans, (self.num_branches, self.N + 1, self.nx_bar), "set_branch_seeds_device: plans", stream)
+
+    def plan_device(self, out, *, stream: Optional[int] = None):
+        """Write the plan of the last solve to a GPU array of shape (N + 1, NX + NU), like predicted_trajectory, or the plans of
+        all branches to one of shape (K, N + 1, NX + NU), like all_branch_trajectories. Returns out."""
+        every = len((getattr(out, "__cuda_array_interface__", None) or {"shape": ()})["shape"]) == 3
+        self._rows_device(4 if every else 3, out, (self.num_branches,) * every + (self.N + 1, self.nx_bar), "plan_device: out", stream)
+        return out
+
+    def _rows_device(self, what: int, a, shape: tuple, name: str, stream: Optional[int]):
+        ptr, own_stream = _gpu_array(a, shape, name, written=what >= 3)
+        self._check(self._lib.cmpc_rows_device(self._handle, what, ptr, own_stream if stream is None else int(stream)))
+
+    def update_weights(self, weights, net: Optional[TinyMLP] = None, *, stream: Optional[int] = None):
+        """New weights for a neural network in this solver (NeuralCost, NeuralInequality, NeuralDynamics), for the solves that
+        follow. Nothing is compiled again.
+
+        Args:
+            weights: net.num_weights values in the order described in help(cuda_mpc.TinyMLP): a GPU array, which is not copied
+                to the CPU, or an array in CPU memory. Or a PyTorch module of the same layout.
+            net: the TinyMLP, needed if the solver has several.
+            stream: as in solve_device, for a GPU array.
+        """
+        if net is None and len(self._networks) != 1:
+            raise ValueError(f"update_weights: the solver has {len(self._networks)} networks, say which one (net=...)")
+        i = 0 if net is None else next((i for i, n in enumerate(self._networks) if n is net), None)
+        if i is None:
+            raise ValueError("update_weights: net is not one of the networks this solver was compiled with")
+        net = self._networks[i]
+        if hasattr(weights, "parameters"):
+            import torch
+            weights = torch.cat([p.detach().reshape(-1) for p in weights.parameters()])
+        on_gpu = not isinstance(weights, np.ndarray) and hasattr(weights, "__cuda_array_interface__") \
+            and getattr(getattr(weights, "device", None), "type", "cuda") == "cuda"
+        if on_gpu:
+            ptr, own_stream = _gpu_array(weights, (net.num_weights,), "update_weights: weights")
+        else:
+            values = net._flat(weights)
+            ptr, own_stream = values.ctypes.data, 0
+        self._check(self._lib.cmpc_update_weights(self._handle, i, ptr, on_gpu, own_stream if stream is None else int(stream)))
+
+    def _known_network(self, spec, where: str):
+        """The network of a spec is part of the solver: other weights go through update_weights"""
+        net = getattr(spec, "net", None)
+        if net is not None and not any(net is n for n in self._networks):
+            raise ValueError(f"{where}: a network cannot be exchanged, give its weights to update_weights")
+
     def wait(self) -> Union[Dict[str, float], List[Dict[str, float]]]:
         """Wait until the last solve_device or solve_batch_device is done. Returns its statistics, as solve (a dict) or
         solve_batch (a list of K dicts), but without solve_ms and freq_hz: the solve is not timed."""
@@ -1512,7 +1590,22 @@ def _generate_wrapper_cu(
     preamble = "\n".join(preambles)
 
     multi_flag = "true" if multi_branch else "false"
-    return f"""
+    nets = networks(model, *constraints, *costs)
+    solver_type = f"cuda_mpc::MPCSolver<{model.name}, PyConstraint, {multi_flag}, PyCost>"
+    solver_def = f"using PySolver     = {solver_type};"
+    weight_cases = ""
+    if nets:  # the solver with the weights of its networks
+        members = "\n".join(f"    cuda_mpc::NetworkWeights<{n.cpp_type()}> net{i};" for i, n in enumerate(nets))
+        set_model = ""
+        if isinstance(getattr(model, "net", None), TinyMLP):
+            set_model = f" {model.name}::Params p{{}}; p.weights = {model.net.cpp_weights}; this->set_model_params(p); "
+        solver_def = f"""struct PySolver : {solver_type} {{
+{members}
+    PySolver(int N, int K) : {solver_type}(N, K) {{ void* h = this; (void)h;{set_model}}}
+}};"""
+        weight_cases = "\n".join(f"        case {i}: cmpc_update(s, s->net{i}, w, on_gpu, stream); break;" for i in range(len(nets)))
+    model_weights = f"\n    p.weights = {model.net.cpp_weights};" if isinstance(getattr(model, "net", None), TinyMLP) else ""
+    src = f"""
 #include <cuda_mpc/cuda_mpc.cuh>
 #include <cstring>
 #include <exception>
@@ -1527,7 +1620,7 @@ using PyConstraint = {cons_alias};
 using PyCost       = {cost_alias};
 constexpr int CMPC_N_PARAMS      = {n_params}; // floats of the packed constraint parameters
 constexpr int CMPC_N_COST_PARAMS = {n_cost_params}; // floats of the packed nonlinear cost parameters
-using PySolver     = cuda_mpc::MPCSolver<{model.name}, PyConstraint, {multi_flag}, PyCost>;
+{solver_def}
 
 struct CSolveStats {{
     double solve_ms;
@@ -1608,6 +1701,12 @@ template <typename T, typename F> static void cmpc_each_value(T& member, F&& f) 
     for (size_t k = 0; k < sizeof(T) / sizeof(cmpc_element<T>); ++k) f(v[k]);
 }}
 
+template <typename S, typename Net>
+static void cmpc_update(S* s, cuda_mpc::NetworkWeights<Net>& net, const float* w, int on_gpu, void* stream) {{
+    if (on_gpu) s->update_weights(net, w, static_cast<cudaStream_t>(stream));
+    else        s->update_weights(net, std::vector<float>(w, w + Net::NUM_WEIGHTS));
+}}
+
 extern "C" {{
 
 int cmpc_num_model_params() {{
@@ -1630,7 +1729,7 @@ int cmpc_set_model_params(void* h, const double* values) {{ return cmpc_guard([&
     {model.name}::Params p{{}};
     cmpc_visit_model_params(p, [&](auto& m) {{
         cmpc_each_value(m, [&](auto& v) {{ v = static_cast<typename std::decay<decltype(v)>::type>(*values++); }});
-    }});
+    }});{model_weights}
     static_cast<PySolver*>(h)->set_model_params(p);
 }}); }}
 
@@ -1925,6 +2024,26 @@ int cmpc_wait(void* h, CSolveStats* st_out) {{ return cmpc_guard([&] {{
     for (const auto& st : static_cast<PySolver*>(h)->wait()) cmpc_fill_stats(st, st_out++);
 }}); }}
 
+int cmpc_rows_device(void* h, int what, float* rows, void* stream) {{ return cmpc_guard([&] {{
+    auto* s = static_cast<PySolver*>(h);
+    auto  q = static_cast<cudaStream_t>(stream);
+    switch (what) {{
+        case 0: s->set_reference_device(rows, q); break;
+        case 1: s->set_branch_references_device(rows, q); break;
+        case 2: s->set_branch_seeds_device(rows, q); break;
+        case 3: s->plan_device(rows, q); break;
+        case 4: s->branch_plans_device(rows, q); break;
+    }}
+}}); }}
+
+int cmpc_update_weights(void* h, int net, const float* w, int on_gpu, void* stream) {{ return cmpc_guard([&] {{
+    auto* s = static_cast<PySolver*>(h);
+    (void)s; (void)w; (void)on_gpu; (void)stream;
+    switch (net) {{
+{weight_cases}
+    }}
+}}); }}
+
 int cmpc_num_hidden() {{ return PySolver::NUM_HIDDEN; }}
 
 int cmpc_set_slack_rho(void* h, float rho) {{ return cmpc_guard([&] {{
@@ -1956,6 +2075,9 @@ int cmpc_predicted_traj(void* h, float* out) {{ return cmpc_guard([&] {{
 
 }} // extern "C"
 """
+    for i, n in enumerate(nets):
+        src = src.replace(n.cpp_weights, f"static_cast<PySolver*>(h)->net{i}.data()")
+    return src
 
 
 def _headers_digest(include_dir: str) -> str:
@@ -2034,6 +2156,42 @@ def _listed(specs, kind: type) -> tuple:
     return list(specs), None
 
 
+def _compiled(src: str, name: str, arch: str, include_dir: Optional[str], cache_dir: Optional[str], verbose: bool) -> ctypes.CDLL:
+    """The library compiled from src with nvcc, or from the cache if it was compiled before"""
+    inc = include_dir or _DEFAULT_INCLUDE_DIR
+    cdir = cache_dir or os.path.join(os.path.expanduser("~"), ".cache", "cuda_mpc_py")
+    os.makedirs(cdir, exist_ok=True)
+
+    # Cached libraries are kept apart by the GPU they were compiled for
+    target = _visible_gpu_archs() if arch == "native" else arch
+    key = hashlib.sha256((src + f"|{target}|{inc}|{_headers_digest(inc)}").encode("utf-8")).hexdigest()[:16]
+    cu_path = os.path.join(cdir, f"{name}_{key}.cu")
+    so_path = os.path.join(cdir, f"{name}_{key}.so")
+
+    if not os.path.exists(so_path):
+        nvcc = _find_nvcc()
+        with open(cu_path, "w") as f:
+            f.write(src)
+        # Compile to a process-unique temporary file and atomically publish it, so concurrent
+        # or interrupted builds never leave a truncated .so at the cached path
+        tmp_so = f"{so_path}.{os.getpid()}.tmp"
+        cmd = [
+            nvcc, "-O3", "-std=c++17", "--expt-relaxed-constexpr",
+            "--use_fast_math", "--ftz=true",
+            f"-arch={arch}", "-shared", "-Xcompiler", "-fPIC",
+            f"-I{inc}", cu_path, "-o", tmp_so,
+        ]
+        if verbose:
+            print("[cuda_mpc] compiling:", " ".join(cmd))
+        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
+        if res.returncode != 0:
+            if os.path.exists(tmp_so):
+                os.remove(tmp_so)
+            raise RuntimeError(f"nvcc compilation failed:\n{res.stdout}")
+        os.replace(tmp_so, so_path)
+    return ctypes.CDLL(so_path)
+
+
 def compile_solver(
     model: ModelSpec,
     N: int,
@@ -2083,39 +2241,7 @@ def compile_solver(
     cons_list = [c.compiled_form() for c in _read_functions(cons_given, model)]
     _read_functions(cost_list, model)
 
-    inc = include_dir or _DEFAULT_INCLUDE_DIR
-    cdir = cache_dir or os.path.join(os.path.expanduser("~"), ".cache", "cuda_mpc_py")
-    os.makedirs(cdir, exist_ok=True)
-
     src = _generate_wrapper_cu(model, cons_list, num_branches > 1, cost_list)
-    # Cached solvers are kept apart by the GPU they were compiled for
-    target = _visible_gpu_archs() if arch == "native" else arch
-    key = hashlib.sha256((src + f"|{target}|{inc}|{_headers_digest(inc)}").encode("utf-8")).hexdigest()[:16]
-    cu_path = os.path.join(cdir, f"solver_{model.name}_{key}.cu")
-    so_path = os.path.join(cdir, f"solver_{model.name}_{key}.so")
-
-    if not os.path.exists(so_path):
-        nvcc = _find_nvcc()
-        with open(cu_path, "w") as f:
-            f.write(src)
-        # Compile to a process-unique temporary file and atomically publish it, so concurrent
-        # or interrupted builds never leave a truncated .so at the cached path
-        tmp_so = f"{so_path}.{os.getpid()}.tmp"
-        cmd = [
-            nvcc, "-O3", "-std=c++17", "--expt-relaxed-constexpr",
-            "--use_fast_math", "--ftz=true",
-            f"-arch={arch}", "-shared", "-Xcompiler", "-fPIC",
-            f"-I{inc}", cu_path, "-o", tmp_so,
-        ]
-        if verbose:
-            print("[cuda_mpc] compiling:", " ".join(cmd))
-        res = subprocess.run(cmd, stdout=subprocess.PIPE, stderr=subprocess.STDOUT, text=True)
-        if res.returncode != 0:
-            if os.path.exists(tmp_so):
-                os.remove(tmp_so)
-            raise RuntimeError(f"nvcc compilation failed:\n{res.stdout}")
-        os.replace(tmp_so, so_path)
-
-    lib = ctypes.CDLL(so_path)
+    lib = _compiled(src, f"solver_{model.name}", arch, include_dir, cache_dir, verbose)
     return MPCSolver(lib, N, model, cons_given, num_branches=num_branches, costs=cost_list,
                      constraint_names=cons_names, cost_names=cost_names)

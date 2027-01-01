@@ -1,6 +1,12 @@
+---
+hide: [toc]
+---
+
 # Benchmarks
 
 Median solve rate of each example, measured in closed loop on an NVIDIA GeForce RTX 3060 Laptop GPU.
+
+<!-- benchmark chart -->
 
 ## How it is measured
 
@@ -32,6 +38,9 @@ Solve time is the CPU wall-clock time of the full synchronous `solver.solve(x, u
 | [`racing_overtake_homotopy_py`](../python/examples/racing_overtake_homotopy_py.py) | Python | 50 | 30 | `Box + OBCA (3 Nearest Cars)`, 4 branches | 3.906 ms | **256 Hz** | Three-lane road with parked, weaving and braking cars: passes 10 of 10 at `11.0 m/s` on average, clearance `+0.369 m`; one branch passes 4 at `7.5 m/s` |
 | [`racing_overtake_curved_homotopy_py`](../python/examples/racing_overtake_curved_homotopy_py.py) | Python | 50 | 30 | `Box + LinearIneq + OBCA (3 Nearest Cars)`, 4 branches | 4.460 ms | **224 Hz** | The same traffic on a curved road, in road (Frenet) coordinates: passes 10 of 10 at `11.0 m/s`, clearance `+0.338 m`; one branch passes 4 at `7.5 m/s` |
 | [`swarm`](../examples/swarm/) | C++ | 100 | 195 | `Box + SwarmCollision (45 Pairs)` | 4.836 ms | **207 Hz** | 10-agent swap (`goal_err = 0.001 m`, `min_sep = 1.589 m`) |
+| [`quad_learned_map_py`](../python/examples/quad_learned_map_py.py) | Python | 40 | 6 | `NeuralInequality (learned map, 2×64) + Box + 2×L2Ball`, 4 branches | 4.065 ms | **246 Hz** | Drone flies `19 m` through an unknown room and learns the distance to the obstacles from a range sensor on the way, with new network weights at every step: target reached in `9.0 s`, never closer than `0.58 m` to an obstacle (drone radius `0.4 m`). Learning takes another `23 ms` per step |
+| [`quad_learned_map_jax_py`](../python/examples/quad_learned_map_jax_py.py) | Python | 40 | 6 | `NeuralInequality (learned map, 2×64) + Box + 2×L2Ball`, 4 branches | 3.691 ms | **271 Hz** | The same flight with a network trained in JAX: target reached in `9.0 s`, never closer than `0.58 m`. Learning takes another `19 ms` per step |
+| [`racing_learned_grip_py`](../python/examples/racing_learned_grip_py.py) | Python | 150 | 11 | `NeuralDynamics (learned grip, 2×32) + NonlinearCost (path) + ScalarNonlinearCost (progress) + Box + NonlinearIneq (soft track edges)` | 6.549 ms | **153 Hz** | The race of `mpcc_racing_py`, but the track gets wet and all tires lose `40 %` of their grip. The car learns the new grip while it drives and never leaves the track in 36 s. Without learning, it slides off in a wet corner and is out of the race. Learning takes another `0.4–0.7 ms` per step |
 | [`quad_moving_intercept_py`](../python/examples/quad_moving_intercept_py.py) | Python | 60 | 14 | `ScalarNonlinearCost (time) + Box + SecondOrderCone (tilt) + 2×L2Ball + NonlinearIneq (tower) + NonlinearEq (touchdown)`, 1 global and 1 auxiliary variable | 5.049 ms | **198 Hz** | Drone lands on a platform moving at `4 m/s` in the shortest time, `5.02 s`, past a tower and through a wind gust: `1.1 cm` off at `0.21 m/s`; the landing time and place are not given |
 | [`unitree_g1_walk_py`](../python/examples/unitree_g1_walk_py.py) | Python | 60 | 56 | `Box + NonlinearEq (4 heel/toe contacts) + AffineEq (4 friction cones) + 12×Complementarity (contact/stick/slide) + 4×VanishingQuadratic (inelastic) + NonlinearIneq (ankle clearance) + LinearIneq (virtual-leg symmetry)` | 7.047 ms | **142 Hz** | Full 7-link, 9-DOF Unitree G1 humanoid (separate left/right hips, knees, ankles & heel/toe contacts) starts flat-footed from rest and walks `5.98 m` at a relaxed pace (`avg_vx = 0.85 m/s`, max pitch `5.79°`) with alternating heel-to-toe steps (`0.07 m` median swing sole clearance, `13%` of stance on the toe alone); no gait clock, phase schedule, footstep plan, or reference trajectory, and every solve, the first included, uses the same problem and `hold_state` initial guess |
 | [`franka_taskspace_fk_py`](../python/examples/franka_taskspace_fk_py.py) | Python | 150 | 45 | `NonlinearCost (tool pose) + Box + 2×OBCA3D (Moving Box)` | 10.363 ms | **97 Hz** | 7-DOF Franka FR3 (full rigid-body dynamics, torque control) draws a figure-8 with its tool tip, without inverse kinematics or a joint reference: `1.3 mm` off the curve while the box is far away; leaves the curve for a box that moves up and down, with `14.1 mm` (forearm) and `12.9 mm` (tool) clearance for a target of `15 mm` |

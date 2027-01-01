@@ -37,9 +37,14 @@ def save_clean_gif(fig, animate_fn, frame_indices, output_path, fps=15):
                  "-vf", "palettegen=stats_mode=diff", pal],
                 check=True,
             )
+            # The palette only comes close to white: make its lightest color white, for a clean background
+            colors = np.array(Image.open(pal).convert("RGBA"))
+            lightest = np.unravel_index(np.argmax(colors[..., :3].sum(-1).astype(int) * (colors[..., 3] > 0)), colors.shape[:2])
+            colors[lightest] = 255
+            Image.fromarray(colors).save(pal)
             subprocess.run(
                 [ffmpeg, "-y", "-v", "error", "-framerate", str(fps), "-i", pattern, "-i", pal,
-                 "-lavfi", "paletteuse=dither=bayer:bayer_scale=3:diff_mode=rectangle", output_path],
+                 "-lavfi", "paletteuse=dither=none:diff_mode=rectangle", output_path],
                 check=True,
             )
         return

@@ -252,7 +252,7 @@ Each of these can also differ along the horizon, for example to follow a moving 
 
 ## When it converges poorly
 
-- **Tune `rho` first**, as in every problem. In the racing example a poor `rho` makes the car spin, and a good one also halves the number of SQP iterations.
+- **Tune `rho` first**, as in every problem: see [Tuning](tuning.md). In the racing example a poor `rho` makes the car spin, and a good one also halves the number of SQP iterations.
 - **Scale the weights.** A weight far above `rho` makes ADMM slow. The curvature that a residual adds is about `weight * (its derivative)^2`.
 - **Allow more than one SQP iteration.** The cost is approximated around the last plan, and one iteration follows a strongly curved cost only slowly.
 - **Raise `reg`** of a `ScalarNonlinearCost` if the plan jumps back and forth.

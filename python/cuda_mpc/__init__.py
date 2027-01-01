@@ -42,6 +42,7 @@ Constraints
     AffineSecondOrderCone   any other second-order cone
     NonlinearInequality     g(w) <= 0, from your own function
     NonlinearEquality       g(w) = 0, from your own function
+    NeuralInequality        a network stays above a margin, e.g. a learned distance to obstacles
     OBCA                    2D collision avoidance between polygons, e.g. a car
     OBCA3D                  3D collision avoidance between boxes, e.g. a drone or a gripper
     SwarmCollision          agents keep apart from each other
@@ -66,6 +67,13 @@ Nonlinear costs
     Pass them as compile_solver(..., costs=[...]); they are added to set_cost. update_cost changes targets and
     weights between solves, cost.at_nodes([N]) applies a cost to the last node only.
 
+Neural networks
+    TinyMLP                 a small network, TinyMLP.from_torch(net) takes one from PyTorch
+    NeuralCost              its output as a cost, e.g. a trained critic at the last node
+    NeuralDynamics          a model plus what a network learned about the real system
+    solver.update_weights(weights) changes the weights from GPU memory, without recompiling.
+    compile_trainer(net)    trains it on the GPU between two control steps
+
 Extra optimization variables
     ModelSpec(..., n_global=1)   one value for the whole horizon, glob[0], e.g. the time a move takes
     ModelSpec(..., n_aux=1)      one value per time step, aux[0], e.g. the slack of a soft constraint
@@ -80,6 +88,8 @@ Python functions instead of C++ code
 States and inputs on the GPU
     solver.solve_device(x, out=u)                       PyTorch, CuPy, JAX, Warp arrays, without copies to the CPU
     solver.solve_batch_device(xs, us, out=us)           K problems. See docs/gpu_arrays.md.
+    set_reference_device, set_branch_references_device, set_branch_seeds_device: goals and starting plans
+    solver.plan_device(out=plan)                        the whole plan
 
 Multi-Branch MPC
     compile_solver(..., num_branches=K) solves the problem from K starting plans at once and returns the best
@@ -127,6 +137,8 @@ from .costs import (
     ScalarNonlinearCost,
 )
 from .models import ModelSpec
+from .neural import NeuralCost, NeuralDynamics, NeuralInequality, TinyMLP
+from .training import NetworkTrainer, compile_trainer
 
 __all__ = [
     "BranchConfig",
@@ -156,4 +168,8 @@ __all__ = [
     "AffineComplementarity",
     "SwitchComplementarity",
     "VanishingQuadratic",
+    "NeuralCost",
+    "NeuralDynamics",
+    "NeuralInequality",
+    "TinyMLP",
 ]

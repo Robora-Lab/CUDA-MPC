@@ -212,23 +212,26 @@ JACOBIAN = """
 """
 
 
-def build_model() -> cuda_mpc.ModelSpec:
-    return cuda_mpc.ModelSpec(name="PyMPCCCar", nx=7, nu=3, params_struct=PARAMS,
-                              dynamics_body=DYNAMICS, jacobian_body=JACOBIAN)
+def build_model(n_aux: int = 0) -> cuda_mpc.ModelSpec:
+    return cuda_mpc.ModelSpec(name="PyMPCCCar", nx=7, nu=3, n_aux=n_aux, params_struct=PARAMS,
+                              dynamics_body=DYNAMICS, jacobian_body=JACOBIAN,
+                              state_names=["X", "Y", "psi", "vx", "vy", "r", "s"], control_names=["kappa", "delta", "v_s"])
 
 
-def f_np(s, u):
+def f_np(s, u, grip=(1.0, 1.0), stiffness=(1.0, 1.0)):
+    """The car of DYNAMICS in NumPy. grip, stiffness: of the front and rear tires, relative to the model."""
     psi, vx, vy, r = s[2], s[3], s[4], s[5]
     kap, de, vs = u
     cd, sd = np.cos(de), np.sin(de)
     vyf = vy + LF * r
     lon_f, lat_f = vx * cd + vyf * sd, -vx * sd + vyf * cd
     a_f = -np.arctan2(lat_f, np.sqrt(lon_f**2 + V0**2))
-    Fyf = MU * FZF * np.sin(C_TIRE * np.arctan(B_TIRE * a_f))
+    Df, Dr = grip[0] * MU * FZF, grip[1] * MU * FZR
+    Fyf = Df * np.sin(C_TIRE * np.arctan(stiffness[0] * B_TIRE * a_f))
     vyr = vy - LR * r
     a_r = -np.arctan2(vyr, np.sqrt(vx**2 + V0**2))
-    Fxr = kap * MU * FZR
-    Fyr = np.sqrt(max(1.0 - kap**2, 1e-4)) * MU * FZR * np.sin(C_TIRE * np.arctan(B_TIRE * a_r))
+    Fxr = kap * Dr
+    Fyr = np.sqrt(np.maximum(1.0 - kap**2, 1e-4)) * Dr * np.sin(C_TIRE * np.arctan(stiffness[1] * B_TIRE * a_r))
     return np.array([
         vx * np.cos(psi) - vy * np.sin(psi),
         vx * np.sin(psi) + vy * np.cos(psi),
@@ -240,13 +243,13 @@ def f_np(s, u):
     ])
 
 
-def rk4(s, u, dt, sub=5):
+def rk4(s, u, dt, sub=5, grip=(1.0, 1.0)):
     h = dt / sub
     for _ in range(sub):
-        k1 = f_np(s, u)
-        k2 = f_np(s + 0.5 * h * k1, u)
-        k3 = f_np(s + 0.5 * h * k2, u)
-        k4 = f_np(s + h * k3, u)
+        k1 = f_np(s, u, grip)
+        k2 = f_np(s + 0.5 * h * k1, u, grip)
+        k3 = f_np(s + 0.5 * h * k2, u, grip)
+        k4 = f_np(s + h * k3, u, grip)
         s = s + (h / 6.0) * (k1 + 2 * k2 + 2 * k3 + k4)
     return s
 
@@ -282,8 +285,10 @@ def wheel_track(x, y, psi, k):
     return np.stack([x + c * wx - s * wy, y + s * wx + c * wy], axis=-1)
 
 
-def run_mpcc_racing(steps: int = 380, N: int = 150, dt: float = 0.05, checks: bool = True, sqp_tol: float = 5e-3):
-    model = build_model()
+def build_solver(model, N, dt, sqp_tol, edge_price=None, **options):
+    """The racing problem for a model of the car: cost, track, limits and solver settings. With edge_price, the model has one
+    auxiliary variable, the distance beyond the track limits, which are then soft."""
+    soft = edge_price is not None
     model.use_preconditioning = True
 
     box = cuda_mpc.Box(
@@ -291,18 +296,19 @@ def run_mpcc_racing(steps: int = 380, N: int = 150, dt: float = 0.05, checks: bo
         x_max=[ 1e4,  1e4,  1e4, VX_MAX,  VY_MAX,  YAW_RATE_MAX,  1e4],
         u_min=[KAPPA_MIN, -STEER_MAX, 0.0],
         u_max=[KAPPA_MAX,  STEER_MAX, VS_MAX],
+        aux_min=[0.0] if soft else None,
     )
     track_bounds = cuda_mpc.NonlinearInequality(
         rows=2,
         g_body=TRACK_CUDA + """
         g[0] =  e_c - p[0];
         g[1] = -e_c - p[0];
-        """,
+        """ + ("g[0] -= aux[0]; g[1] -= aux[0];" if soft else ""),
         jacobian_body=TRACK_CUDA + """
         const float de_c_ds = -darc * kap * e_l;
         J[0 * NX_BAR + 0] =  nx; J[0 * NX_BAR + 1] =  ny; J[0 * NX_BAR + 6] =  de_c_ds;
         J[1 * NX_BAR + 0] = -nx; J[1 * NX_BAR + 1] = -ny; J[1 * NX_BAR + 6] = -de_c_ds;
-        """,
+        """ + ("J[0 * NX_BAR + AUX_OFFSET] = J[1 * NX_BAR + AUX_OFFSET] = -1.0f;" if soft else ""),
         params=[W_EFF],
     )
 
@@ -336,21 +342,26 @@ def run_mpcc_racing(steps: int = 380, N: int = 150, dt: float = 0.05, checks: bo
     solver = cuda_mpc.compile_solver(
         model, N=N, constraints=[box, track_bounds], costs=[mpcc_err_cost, progress_cost], verbose=True
     )
-    solver.set_options(
+    solver.set_options(**{**dict(
         sqp_iterations=3, admm_iterations=500, dt=dt,
         exit_tol=5e-3, rel_tol=5e-3, sqp_tol=sqp_tol,
         rho_x=[300.0, 300.0, 100.0, 30.0, 30.0, 30.0, 30.0],
         rho_u=[1e4, 4e4, 100.0],
-    )
+    ), **options})
     # Light damping on slip/yaw-rate and smooth controls; zero position/progress quadratic cost
     solver.set_cost(
         Q=[0.0, 0.0, 0.0, 0.0, 0.3, 0.3, 0.0],
         R=[0.2, 1.0, 0.05],
         Wdu=[10.0, 60.0, 0.2],
+        Q_aux=[edge_price] if soft else None,
     )
     solver.set_reference([0.0] * 7, [0.0] * 3)
+    return solver
 
-    # Start at s = 0, moving at 10 m/s aligned with the tangent
+
+def start_on_track(solver, dt):
+    """State and input at s = 0, moving at 10 m/s along the track. The solver starts from the centerline at this speed."""
+    N = solver.N
     s0 = 0.0
     cx0, cy0, tx0, ty0, _, _, spd0, _ = track_eval_np(s0)
     psi0 = float(np.arctan2(ty0, tx0))
@@ -359,7 +370,7 @@ def run_mpcc_racing(steps: int = 380, N: int = 150, dt: float = 0.05, checks: bo
     u = np.array([0.0, 0.0, v0_init / (spd0 / R_SCALE)], dtype=np.float64)
 
     # Initial warm-start guess along the centerline at constant speed
-    init = np.zeros((N + 1, 10), dtype=np.float32)
+    init = np.zeros((N + 1, solver.nx_bar), dtype=np.float32)
     sk, psi_prev = s0, psi0
     for k in range(N + 1):
         cx, cy, tx, ty, _, _, spd, _ = track_eval_np(sk)
@@ -370,6 +381,12 @@ def run_mpcc_racing(steps: int = 380, N: int = 150, dt: float = 0.05, checks: bo
         psi_prev = psi_k
         sk += vs_k * dt
     solver.set_initial_trajectory(init)
+    return x, u
+
+
+def run_mpcc_racing(steps: int = 380, N: int = 150, dt: float = 0.05, checks: bool = True, sqp_tol: float = 5e-3):
+    solver = build_solver(build_model(), N, dt, sqp_tol)
+    x, u = start_on_track(solver, dt)
 
     times = np.arange(steps) * dt
     states = np.zeros((steps, 7))

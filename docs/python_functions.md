@@ -9,14 +9,15 @@ The dynamics, a nonlinear constraint or a nonlinear cost can be written in C++ o
 
 ## Example
 
-A pendulum that swings to an angle $\theta^{\mathrm{goal}}$ and never turns faster than $\omega_{\max}$:
+A pendulum swings to an angle $\theta^{\mathrm{goal}}$ with a limited torque, and never turns faster than $\omega_{\max}$:
 
 ```math
-\begin{bmatrix} \dot\theta \\ \dot\omega \end{bmatrix} = \begin{bmatrix} \omega \\ -\frac{g}{l} \sin\theta + u \end{bmatrix},
-\qquad
-g(x) = \omega^2 - \omega_{\max}^2 \le 0,
-\qquad
-r(x) = \sin \tfrac{\theta - \theta^{\mathrm{goal}}}{2}
+\begin{aligned}
+\min_{x,\, u} \quad & \tfrac12 \sum_{k=1}^{N} \Big( 50 \, \sin^2 \tfrac{\theta_k - \theta^{\mathrm{goal}}}{2} + \omega_k^2 + 0.01 \, u_{k-1}^2 \Big) \\
+\text{subject to} \quad & \dot\theta = \omega, \quad \dot\omega = -\tfrac{g}{l} \sin\theta + u \\
+& \omega_k^2 - \omega_{\max}^2 \le 0 \\
+& |u_{k-1}| \le 12
+\end{aligned}
 ```
 
 ```python

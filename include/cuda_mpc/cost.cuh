@@ -84,6 +84,9 @@ struct rebind_cost {
     using type = typename Cost::template Rebind<LiftedModel, W>;
 };
 
+    // PREFERS_WARP = true: the cost is much faster when a warp shares its work, also for a small model
+    template <typename T, typename = void> struct prefers_warp_of : std::false_type {};
+    template <typename T> struct prefers_warp_of<T, std::void_t<decltype(T::PREFERS_WARP)>> : std::bool_constant<T::PREFERS_WARP> {};
 } // namespace detail
 
 // ============================================
@@ -437,6 +440,7 @@ struct CompositeCost {
     static constexpr int  NUM_TERMS        = (int)sizeof...(Cs);
     static constexpr int  WIDTH            = detail::max_int<Cs::WIDTH...>::value;
     static constexpr int  WARP_SMEM_FLOATS = detail::max_int<Cs::WARP_SMEM_FLOATS...>::value;
+    static constexpr bool PREFERS_WARP     = (false || ... || detail::prefers_warp_of<Cs>::value);
 
     using Params = CostParamsTuple<typename Cs::Params...>;
 

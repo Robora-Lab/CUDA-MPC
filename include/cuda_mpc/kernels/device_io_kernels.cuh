@@ -10,9 +10,18 @@
 #pragma once
 
 #include "../common.cuh"
+#include "../constraints/composite_constraint.cuh"
 #include "admm_kernels.cuh"
 
 namespace cuda_mpc {
+
+namespace detail {
+// Does the constraint fill its hidden entries from a given plan (Constraint::aux_guess, on the CPU)?
+template <typename C> struct fills_hidden { static constexpr bool value = has_aux_guess<C>::value && aux_of<C>::value > 0; };
+template <typename M, typename... Cs> struct fills_hidden<CompositeConstraint<M, Cs...>> {
+    static constexpr bool value = (false || ... || fills_hidden<Cs>::value);
+};
+} // namespace detail
 
 // (x, u_prev) of each of the n problems, physical and dense, into the scaled rows x0u0 (the other inputs are 0)
 template <int NX, int NU, int NU_CTRL>
@@ -27,6 +36,30 @@ __global__ void device_input_kernel(
         const float v = (i < NX) ? x[b * NX + i] : (i < NX + NU_CTRL) ? u_prev[b * NU_CTRL + i - NX] : 0.0f;
         x0u0[idx] = v * sv->EVec[i];
     }
+}
+
+// n rows of COLS values (references, plans), physical and dense, into the scaled rows of the solver. Its other entries
+// (the hidden slacks and duals) are 0.
+template <int NX_BAR, int COLS, int NU>
+__global__ void rows_in_kernel(
+    int n, const SolverVectors<NX_BAR, NU>* __restrict__ sv, const float* __restrict__ src, float* __restrict__ dst
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n * NX_BAR) return;
+    const int r = idx / NX_BAR, i = idx % NX_BAR;
+    dst[idx] = (i < COLS) ? src[r * COLS + i] * sv->EVec[i] : 0.0f;
+}
+
+// The other way round. With best, the rows are those of branch *best.
+template <int NX_BAR, int COLS, int NU>
+__global__ void rows_out_kernel(
+    int n, const SolverVectors<NX_BAR, NU>* __restrict__ sv, const int* __restrict__ best,
+    const float* __restrict__ src, float* __restrict__ dst
+) {
+    const int idx = blockIdx.x * blockDim.x + threadIdx.x;
+    if (idx >= n * COLS) return;
+    const int r = idx / COLS + (best ? *best * n : 0), i = idx % COLS;
+    dst[idx] = src[r * NX_BAR + i] * sv->EInvVec[i];
 }
 
 // What MPCSolverCore::read_output does on the CPU: the physical inputs of the n results, or u_prev where a result is

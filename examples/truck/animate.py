@@ -8,7 +8,7 @@
 
 """Animation script for the articulated truck + trailer examples (CUDA MPC): truck, and with
 --name truck_parking --config examples/truck_parking/config.yaml, the loading-bay parking with obstacles.
-Layout: 2-column animation + vel/steer/beta3/beta2/freq plots.
+Adapted from truck_ws/plot_mpc.py (2-column animation + vel/steer/beta3/beta2/freq plots).
 """
 
 import argparse

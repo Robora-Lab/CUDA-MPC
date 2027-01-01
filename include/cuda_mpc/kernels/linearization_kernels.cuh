@@ -16,6 +16,18 @@
 
 namespace cuda_mpc {
 
+// xs = xk + h * k, where the dynamics are evaluated next, by all lanes
+template <typename Model>
+__device__ __forceinline__ void rk4_stage_point_warp(const float* xk, const float* k, float h, float* xs,
+                                                     const typename ModelTraits<Model>::Params& mp, int lane) {
+    for (int i = lane; i < ModelTraits<Model>::NX; i += 32) xs[i] = xk[i] + h * k[i];
+    __syncwarp();
+    if constexpr (ModelTraits<Model>::HAS_STATE_PROJECTION) {
+        if (lane == 0) Model::project_state(xs, mp);
+        __syncwarp();
+    }
+}
+
 // ============================================
 //      THREAD-PER-STAGE LINEARIZATION KERNEL (SMALL MODELS: NX_BAR <= 8)
 // ============================================
@@ -542,7 +554,10 @@ __global__ void __launch_bounds__(32 * WarpLinLayout<Model, Cost>::WPB_MAX) line
             for (int i = lane; i < Layout::NXU; i += 32) Su[i] = (st == 0) ? 0.0f : (a_dt * B2[i]);
             __syncwarp();
 
-            if constexpr (Traits::FINITE_DIFF_JACOBIAN) {
+            if constexpr (Traits::HAS_WARP_DYNAMICS && Traits::HAS_WARP_JACOBIAN) {
+                Model::dynamics_warp(xs, uk, kst, mp, lane);
+                Model::jacobian_warp(xs, uk, J, Ju, mp, lane);
+            } else if constexpr (Traits::FINITE_DIFF_JACOBIAN) {
                 if (lane == 0) Model::dynamics(xs, uk, kst, mp);
                 finite_diff_jacobian_warp<Model>(xs, uk, J, Ju, mp, lane);
             } else if constexpr (Traits::HAS_WARP_JACOBIAN) {
@@ -578,7 +593,14 @@ __global__ void __launch_bounds__(32 * WarpLinLayout<Model, Cost>::WPB_MAX) line
         }
     } else {
         // RK2 midpoint Jacobian + 4-term Taylor discretization + RK4 propagation
-        if (lane == 0) {
+        if constexpr (Traits::HAS_WARP_DYNAMICS) {
+            Model::dynamics_warp(xk, uk, kst, mp, lane);
+            __syncwarp();
+            rk4_stage_point_warp<Model>(xk, kst, 0.5f * dt, xs, mp, lane);
+            if constexpr (!Traits::FINITE_DIFF_JACOBIAN && !Traits::HAS_WARP_JACOBIAN) {
+                if (lane == 0) Model::jacobian(xs, uk, J, Ju, mp);
+            }
+        } else if (lane == 0) {
             Model::dynamics(xk, uk, kst, mp);
             for (int i = 0; i < NX; ++i) xs[i] = xk[i] + 0.5f * dt * kst[i];
             if constexpr (Traits::HAS_STATE_PROJECTION) Model::project_state(xs, mp);
@@ -625,7 +647,24 @@ __global__ void __launch_bounds__(32 * WarpLinLayout<Model, Cost>::WPB_MAX) line
             __syncwarp();
         }
 
-        if (lane == 0) {
+        if constexpr (Traits::HAS_WARP_DYNAMICS) {
+            for (int st = 1; st < 4; ++st) { // k1 is known from the midpoint step
+                rk4_stage_point_warp<Model>(xk, kst + (st - 1) * NX, (st == 3) ? dt : 0.5f * dt, xs, mp, lane);
+                Model::dynamics_warp(xs, uk, kst + st * NX, mp, lane);
+                __syncwarp();
+            }
+            for (int i = lane; i < NX; i += 32) {
+                raw[i] = xk[i] + (dt / 6.0f) * (kst[i] + 2.0f * kst[NX + i] + 2.0f * kst[2 * NX + i] + kst[3 * NX + i]);
+                xn[i]  = raw[i];
+            }
+            if constexpr (Traits::HAS_STATE_PROJECTION) {
+                __syncwarp();
+                if (lane == 0) {
+                    Model::project_state(xn, mp);
+                    Model::project_jacobian(raw, P, mp);
+                }
+            }
+        } else if (lane == 0) {
             float* k1 = kst; // already holds Model::dynamics(xk, uk, kst, mp) from midpoint step
             float* k2 = kst + NX;
             float* k3 = kst + 2 * NX;

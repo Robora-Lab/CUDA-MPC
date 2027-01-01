@@ -347,7 +347,7 @@ int main() {
 }
 ```
 
-Compile either program with `nvcc`:
+Compile either program with `nvcc` (see [Getting started](getting_started.md)):
 
 ```bash
 nvcc -std=c++17 -O3 --expt-relaxed-constexpr --use_fast_math --ftz=true -I cuda_mpc/include shortest_time.cu -o shortest_time
@@ -355,7 +355,7 @@ nvcc -std=c++17 -O3 --expt-relaxed-constexpr --use_fast_math --ftz=true -I cuda_
 
 ## Tuning
 
-Start with `rho`, as in every problem. Then:
+Start with `rho`, as in every problem (see [Tuning](tuning.md)). Then:
 
 - **`rho_global` counts once per step.** With twice as many steps, halve it to keep the same effect.
 - **Long horizons need more iterations** to agree on one value. Use no more steps than the problem needs: 40 to 60 are often enough for a shortest-time problem.

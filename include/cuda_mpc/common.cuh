@@ -192,6 +192,15 @@ namespace detail {
                          static_cast<float*>(nullptr), static_cast<float*>(nullptr),
                          std::declval<const typename params_type<T>::type&>(), 0)
     )>> : std::true_type {};
+
+    // dynamics_warp(x, u, dx, p, lane): dynamics for models that share its work among the 32 lanes of a warp. x, u and dx are in
+    // shared memory; the kernel waits for all lanes before and after.
+    template <typename T, typename = void> struct has_warp_dynamics_of : std::false_type {};
+    template <typename T>
+    struct has_warp_dynamics_of<T, std::void_t<decltype(
+        T::dynamics_warp(static_cast<const float*>(nullptr), static_cast<const float*>(nullptr), static_cast<float*>(nullptr),
+                         std::declval<const typename params_type<T>::type&>(), 0)
+    )>> : std::true_type {};
 } // namespace detail
 
 template <typename Model>
@@ -220,9 +229,10 @@ struct ModelTraits {
     static constexpr bool USE_SMEM_CACHE       = detail::use_smem_cache_of<Model>::value;
     static constexpr bool FINITE_DIFF_JACOBIAN = detail::fd_jacobian_of<Model>::value;
     static constexpr bool HAS_WARP_JACOBIAN    = detail::has_warp_jacobian_of<Model>::value;
+    static constexpr bool HAS_WARP_DYNAMICS    = detail::has_warp_dynamics_of<Model>::value;
     // The thread-per-stage kernel only emits the full row-major layout, so compact
     // block-diagonal and transposed BIG_LAYOUT models always use the warp kernel.
-    static constexpr bool USE_WARP_LIN         = !IS_LTI && (NX_BAR > 8 || BLOCK_DIAGONAL_DUALS || BIG_LAYOUT);
+    static constexpr bool USE_WARP_LIN         = !IS_LTI && (NX_BAR > 8 || BLOCK_DIAGONAL_DUALS || BIG_LAYOUT || HAS_WARP_DYNAMICS);
 
     // Jacobian input-column stride expected from Model::jacobian (Ju is NX x NU_JAC)
     static constexpr int NU_JAC = BLOCK_DIAGONAL_DUALS ? NU_DYN : NU;
@@ -975,6 +985,16 @@ struct WithPassiveInputs {
                 for (int c = 0; c < NU_JAC_THIS; ++c)
                     Ju[r * NU_JAC_THIS + c] = (c < NU_JAC_BASE) ? Jb[r * NU_JAC_BASE + c] : 0.0f;
         }
+    }
+    // Only for a base whose dynamics are shared by a warp
+    template <typename B = Base, std::enable_if_t<ModelTraits<B>::HAS_WARP_DYNAMICS, int> = 0>
+    __device__ static void dynamics_warp(const float* x, const float* u, float* dx, const Params& p, int lane) {
+        B::dynamics_warp(x, u, dx, p, lane);
+    }
+    template <typename B = Base, std::enable_if_t<ModelTraits<B>::HAS_WARP_DYNAMICS && ModelTraits<B>::HAS_WARP_JACOBIAN &&
+                                                  NU_JAC_BASE == NU_JAC_THIS, int> = 0>
+    __device__ static void jacobian_warp(const float* x, const float* u, float* Jx, float* Ju, const Params& p, int lane) {
+        B::jacobian_warp(x, u, Jx, Ju, p, lane);
     }
     template <typename B = Base>
     __host__ __device__ static void project_state(float* x, const Params& p) { B::project_state(x, p); }

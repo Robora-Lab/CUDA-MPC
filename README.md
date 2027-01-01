@@ -44,6 +44,18 @@ Closed-loop simulations from [`examples/`](examples/) (C++) and [`python/example
   </tr>
   <tr>
     <td align="center" width="50%">
+      <strong>Learning the Map While Flying: a Neural Network as Constraint (Python)</strong><br/>
+      <sub><code>N = 40</code> · <code>NX_BAR = 6</code> · <code>NeuralInequality (Learned Map) + Box + 2×L2Ball</code> · <code>4 Branches</code> · <strong>246 Hz</strong></sub><br/><br/>
+      <img src="media/quad_learned_map_py.gif" alt="Quadrotor Learns the Map While Flying Neural Network CUDA MPC" width="100%" />
+    </td>
+    <td align="center" width="50%">
+      <strong>Learning the Grip in the Rain: a Neural Network in the Dynamics (Python)</strong><br/>
+      <sub><code>N = 150</code> · <code>NX_BAR = 11</code> · <code>NeuralDynamics (Learned Grip) + Nonlinear Costs + Box + NonlinearIneq</code> · <strong>153 Hz</strong></sub><br/><br/>
+      <img src="media/racing_learned_grip_py.gif" alt="Race Car Learns the Tire Grip in the Rain Neural Network CUDA MPC" width="100%" />
+    </td>
+  </tr>
+  <tr>
+    <td align="center" width="50%">
       <strong>Autonomous Racing on a Hairpin Circuit (Python)</strong><br/>
       <sub><code>N = 150</code> · <code>NX_BAR = 10</code> · <code>Nonlinear Costs (path, progress) + Box + NonlinearIneq</code> · <strong>292 Hz</strong></sub><br/><br/>
       <img src="media/mpcc_racing_py.gif" alt="Autonomous Racing on a Hairpin Circuit CUDA MPC" width="100%" />
@@ -213,26 +225,6 @@ solver.set_reference([0, 0, 0, 0, 0, 0], u_ref=[0, 0, 9.81])                    
 u, stats = solver.solve(x_curr=[35, -25, 60, -4, 3, -8], u_prev=[0, 0, 9.81])
 plan = solver.plan()                                                              # plan.x: N + 1 states, plan.u: N inputs
 ```
-
-The dynamics, and nonlinear constraints and costs, can also be Python functions. They are turned into C++ with exact derivatives when the solver is compiled ([`docs/python_functions.md`](docs/python_functions.md)):
-
-```python
-def dynamics(x, u, p):
-    return [x[3], x[4], x[5], u[0], u[1], u[2] - p.g]      # np.sin, np.where, @, ... work too
-
-rocket = cuda_mpc.ModelSpec(name="PointMassRocket", nx=6, nu=3, params_struct="float g = 9.81f;", dynamics_body=dynamics)
-```
-
-If your simulation or policy runs on the GPU, `solver.solve_device(x, out=u)` takes and fills PyTorch, CuPy, JAX or Warp arrays directly, without copies to the CPU ([`docs/gpu_arrays.md`](docs/gpu_arrays.md)).
-
-The Python examples come with the package (animations need `matplotlib`):
-
-```python
-from cuda_mpc import examples
-examples.run("rocket_landing")   # solve it and save the animation
-```
-
-`help(examples)` lists them all, and `help(cuda_mpc)` is a one-page guide to the library. To try it without installing anything, open the [Colab notebook](https://colab.research.google.com/github/Robora-Lab/CUDA-MPC/blob/main/notebooks/cuda_mpc_colab.ipynb).
 
 ### C++
 
@@ -488,11 +480,33 @@ u, stats = solver.solve(x, u)                      # stats["best_branch"]: which
 
 ---
 
+## Neural Networks
+
+A small neural network can be a part of the problem where a formula is missing but data is available:
+
+| The network knows | Use it as | Class |
+| --- | --- | --- |
+| how good a state is, e.g. the critic of a trained policy | a cost | `NeuralCost` |
+| how far away the obstacles are | a constraint | `NeuralInequality` |
+| what the model gets wrong, e.g. grip or wind | a correction that is added to the dynamics | `NeuralDynamics` |
+
+```python
+net = cuda_mpc.TinyMLP.from_torch(torch_net)                                 # or only the sizes, without PyTorch
+constraints["clear"] = cuda_mpc.NeuralInequality(net, inputs=[0, 1], margin=0.3)   # net(x, y) >= 0.3 m
+solver = cuda_mpc.compile_solver(model, N=50, constraints=constraints)
+
+solver.update_weights(new_weights)                                           # between solves, without recompiling
+```
+
+New weights can come straight from GPU memory, so a network can keep learning while it controls the robot. Everything else is in [`docs/neural.md`](docs/neural.md).
+
+---
+
 ## Running the Examples and Tests
 
 ```bash
 ./build/examples/example_rocket --config examples/rocket/config.yaml --log-dir logs/rocket   # any of the 8 C++ examples
-python3 python/examples/orbital_docking_py.py --gif media/orbital_docking_py.gif           # any of the 18 Python examples
+python3 python/examples/orbital_docking_py.py --gif media/orbital_docking_py.gif           # any of the 21 Python examples
 python3 tests/run_all_tests.py                                                              # build and run the whole test suite on the GPU
 python3 scripts/generate_gifs.py                                                            # re-render the 8 C++ GIFs into media/
 ```
@@ -518,7 +532,7 @@ include/cuda_mpc/      Header-only library: solver.cuh (MPCSolver), cost.cuh (no
   constraints/         one file per kind: box, linear, ball, cone, nonlinear, complementarity, OBCA, swarm; composite combines them
   kernels/             linearization, trajectory and fused ADMM kernels
 python/cuda_mpc/       Python package: ModelSpec, constraint specs, nonlinear cost specs, cached nvcc compiler
-python/examples/       18 Python examples
+python/examples/       21 Python examples
 examples/              8 C++ examples (main.cu, config.yaml, animate.py) and shared helpers
 docs/benchmarks.md     Solve rate of every example, and how it is measured
 docs/cost.md           Cost function: quadratic cost, nonlinear costs, changing them between solves
@@ -526,10 +540,11 @@ docs/constraints.md    Every constraint parameter
 docs/per_node.md       Costs and constraints that change along the horizon
 docs/extra_vars.md     Extra optimization variables: soft limits, the shortest time, the largest distance
 docs/python_functions.md   Dynamics, constraints and costs as Python functions
-docs/gpu_arrays.md     solve_device: states and inputs in GPU memory, e.g. PyTorch tensors
 docs/multi_branch.md   Multi-Branch MPC: solving from several starting plans at once, and solve_batch
+docs/gpu_arrays.md     solve_device: states, references and plans in GPU memory, e.g. PyTorch tensors
+docs/neural.md         Neural networks as costs, constraints and dynamics, with weights that change at any time
 tests/                 C++ and Python tests; run_all_tests.py runs them all
-scripts/               generate_gifs.py
+scripts/               generate_gifs.py, and generate_docs_assets.py for the documentation website
 media/                 Example GIFs
 .github/workflows/     CI: compile-only build of the examples and tests
 ```

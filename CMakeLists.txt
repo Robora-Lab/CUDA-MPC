@@ -26,7 +26,7 @@ set(CMAKE_CXX_STANDARD_REQUIRED ON)
 set(CMAKE_CUDA_STANDARD 17)
 set(CMAKE_CUDA_STANDARD_REQUIRED ON)
 
-option(CUDA_MPC_BUILD_EXAMPLES "Build all 9 CUDA MPC examples" ON)
+option(CUDA_MPC_BUILD_EXAMPLES "Build all 8 CUDA MPC examples" ON)
 
 # ============================================
 #      HEADER-ONLY CUDA MPC LIBRARY TARGET
@@ -101,11 +101,17 @@ if(CUDA_MPC_BUILD_TESTS)
         test_nonlinear_cost
         test_extra_vars
         test_device_solve
+        test_device_rows
+        test_neural_network
+        test_neural_solver
     )
     foreach(T ${CUDA_MPC_TESTS})
         cuda_mpc_add_executable(${T} tests/${T}.cu "${CMAKE_BINARY_DIR}/tests")
         add_test(NAME ${T} COMMAND ${T})
     endforeach()
+    cuda_mpc_add_executable(test_neural_solver_2 tests/test_neural_solver.cu "${CMAKE_BINARY_DIR}/tests")
+    target_compile_definitions(test_neural_solver_2 PRIVATE PART=2) # the other half, built in parallel
+    add_test(NAME test_neural_solver_2 COMMAND test_neural_solver_2)
 
     find_package(Python3 COMPONENTS Interpreter)
     if(Python3_FOUND)
@@ -129,6 +135,8 @@ if(CUDA_MPC_BUILD_TESTS)
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_extra_vars_python.py)
         add_test(NAME python_device_solve
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_device_solve_python.py)
+        add_test(NAME python_neural
+                 COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_neural_python.py)
         add_test(NAME python_functions
                  COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/tests/test_python_functions.py)
         add_test(NAME python_max_horizon
@@ -139,6 +147,20 @@ if(CUDA_MPC_BUILD_TESTS)
             add_test(NAME python_example_${PYEX}
                      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/python/examples/${PYEX}.py)
         endforeach()
+        execute_process(COMMAND ${Python3_EXECUTABLE} -c "import torch; assert torch.cuda.is_available()"
+                        RESULT_VARIABLE NO_TORCH OUTPUT_QUIET ERROR_QUIET)
+        if(NO_TORCH EQUAL 0)
+            foreach(PYEX quad_learned_map_py racing_learned_grip_py)
+                add_test(NAME python_example_${PYEX}
+                         COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/python/examples/${PYEX}.py)
+            endforeach()
+        endif()
+        execute_process(COMMAND ${Python3_EXECUTABLE} -c "import jax; assert jax.default_backend() == 'gpu'"
+                        RESULT_VARIABLE NO_JAX OUTPUT_QUIET ERROR_QUIET)
+        if(NO_JAX EQUAL 0)
+            add_test(NAME python_example_quad_learned_map_jax_py
+                     COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/python/examples/quad_learned_map_jax_py.py)
+        endif()
         foreach(FLIP back front)
             add_test(NAME python_example_unitree_g1_${FLIP}flip_py
                      COMMAND ${Python3_EXECUTABLE} ${CMAKE_CURRENT_SOURCE_DIR}/python/examples/unitree_g1_flip_py.py --flip ${FLIP})
