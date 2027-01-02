@@ -1,0 +1,2 @@
+# Leave the notebooks, which store recorded flights, out of the language statistics on GitHub
+*.ipynb linguist-documentation
