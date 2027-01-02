@@ -9,6 +9,7 @@
 # files of the repository work on the website. The example gallery is built from the README, and the
 # benchmark chart from the table of its page.
 
+import hashlib
 import html
 import math
 import os
@@ -19,6 +20,20 @@ from mkdocs.structure.files import File
 ROOT = os.path.dirname(os.path.dirname(os.path.abspath(__file__)))
 # README sections that have a page of their own here
 PAGE_OF = {"constraints": "constraints_overview.md", "per-node-values": "per_node.md", "extra-optimization-variables": "extra_vars.md", "citation": "cite.md"}
+
+
+def on_config(config):
+    """Give our styles and scripts an address that changes with their content, so browsers never show an old copy."""
+    def versioned(path):
+        file = os.path.join(config["docs_dir"], path)
+        if not os.path.isfile(file):  # from another site or made by a plugin
+            return path
+        with open(file, "rb") as f:
+            return f"{path}?v={hashlib.sha256(f.read()).hexdigest()[:8]}"
+
+    for key in ("extra_css", "extra_javascript"):
+        config[key] = [versioned(path) for path in config[key]]
+    return config
 
 
 def on_files(files, config):
