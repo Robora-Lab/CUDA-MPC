@@ -3,7 +3,7 @@
   <nav class="md-header__inner md-grid" aria-label="Header">
     <label class="md-header__button md-icon" for="__drawer">{% include ".icons/material/menu.svg" %}</label>
     <a href="{{ nav.homepage.url | url }}" class="brand" aria-label="{{ config.site_name }}" data-md-component="logo">
-      <img class="on-light" src="{{ config.theme.logo | url }}" alt=""><img class="on-dark" src="{{ 'assets/logo_bar.svg' | url }}" alt=""><span><b>CUDA</b> MPC</span>
+      {% include "partials/logo.html" %}<span><b>CUDA</b> MPC</span>
     </a>
     <div class="sections">
       {% for item in nav.items if item.children %}

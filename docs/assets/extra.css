@@ -45,6 +45,7 @@
 .md-search__form, .md-search__form:hover { border-radius: 0.2rem; background: var(--panel); }
 .md-search__input, .md-search__input::placeholder, .md-search__icon { color: var(--quiet); }
 @media (max-width: 59.9375em) { .sections, .repo { display: none; } }
+html [data-md-color-primary="black"] .md-nav--primary .md-nav__title[for="__drawer"], [data-md-color-primary="black"] .md-nav__source { background: var(--md-primary-fg-color); color: var(--md-primary-bg-color); }
 
 /* Landing page */
 .hero { overflow: hidden; border-bottom: 1px solid var(--line); }
